@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Mezcla 7.1 a 5.1 para televisores y receptores que solo admiten PCM 5.1. No afecta a la transferencia directa.",
     "audioChannelLimitStereo": "Estéreo",
     "audioChannelLimitStereoDescription": "Mezcla a dos canales para altavoces estéreo o auriculares. Desactiva la transferencia directa.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Realce del canal central",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Realce (dB)",

@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Смесва 7.1 до 5.1 за телевизори и приемници, които приемат само 5.1 PCM. Директното предаване не се засяга.",
     "audioChannelLimitStereo": "Стерео",
     "audioChannelLimitStereoDescription": "Смесва до два канала за стерео тонколони или слушалки. Изключва директното предаване.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Усилване на централния канал",
     "downmixCenterBoostValue": "${db} дБ",
     "downmixCenterBoostLabel": "Усилване (дБ)",

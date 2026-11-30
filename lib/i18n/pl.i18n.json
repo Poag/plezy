@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Miksuje 7.1 do 5.1 dla telewizorów i amplitunerów, które przyjmują tylko 5.1 PCM. Nie wpływa na przekazywanie dźwięku.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Miksuje do dwóch kanałów dla głośników stereo lub słuchawek. Wyłącza przekazywanie dźwięku.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Wzmocnienie kanału centralnego",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Wzmocnienie (dB)",

@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Yalnızca 5.1 PCM kabul eden TV ve alıcılar için 7.1'i 5.1'e indirger. Doğrudan geçiş etkilenmez.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Stereo hoparlörler veya kulaklıklar için iki kanala indirger. Doğrudan geçişi kapatır.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Merkez Kanal Yükseltme",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Yükseltme (dB)",

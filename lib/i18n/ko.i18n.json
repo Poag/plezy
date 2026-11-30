@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "5.1 PCM만 지원하는 TV와 리시버를 위해 7.1을 5.1로 다운믹스합니다. 패스스루에는 영향을 주지 않습니다.",
     "audioChannelLimitStereo": "스테레오",
     "audioChannelLimitStereoDescription": "스테레오 스피커나 헤드폰에 맞게 2채널로 다운믹스합니다. 패스스루가 꺼집니다.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "센터 채널 부스트",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "부스트 (dB)",

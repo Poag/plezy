@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "7.1 auf 5.1 heruntermischen für Fernseher und Receiver, die nur 5.1-PCM annehmen. Die Durchleitung ist davon nicht betroffen.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Auf zwei Kanäle für Stereolautsprecher oder Kopfhörer heruntermischen. Deaktiviert die Durchleitung.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Verstärkung des Center-Kanals",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Verstärkung (dB)",

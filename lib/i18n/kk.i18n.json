@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Тек 5.1 PCM қабылдайтын теледидарлар мен ресиверлер үшін 7.1-ді 5.1-ге түрлендіру. Тікелей өткізуге әсер етпейді.",
     "audioChannelLimitStereo": "Стерео",
     "audioChannelLimitStereoDescription": "Стерео динамиктер немесе құлаққаптар үшін екі арнаға түрлендіру. Тікелей өткізуді өшіреді.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Орталық арнаны күшейту",
     "downmixCenterBoostValue": "${db} дБ",
     "downmixCenterBoostLabel": "Күшейту (дБ)",

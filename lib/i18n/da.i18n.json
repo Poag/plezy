@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Mix 7.1 ned til 5.1 til tv'er og receivere, der kun understøtter 5.1 PCM. Passthrough påvirkes ikke.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Mix ned til to kanaler til stereohøjttalere eller hovedtelefoner. Slår passthrough fra.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Forstærkning af centerkanal",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Forstærkning (dB)",

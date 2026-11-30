@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "5.1chのPCMにしか対応していないテレビやレシーバー向けに、7.1chを5.1chにダウンミックスします。パススルーには影響しません。",
     "audioChannelLimitStereo": "ステレオ",
     "audioChannelLimitStereoDescription": "ステレオスピーカーやヘッドホン向けに2チャンネルにダウンミックスします。パススルーはオフになります。",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "センターチャンネルブースト",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "ブースト (dB)",

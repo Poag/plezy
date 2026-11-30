@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Mixa ned 7.1 till 5.1 för TV-apparater och receivrar som bara tar emot 5.1 PCM. Genomströmning påverkas inte.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Mixa ned till två kanaler för stereohögtalare eller hörlurar. Stänger av genomströmning.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Förstärkning av centerkanal",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Förstärkning (dB)",

@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "7.1 lekeverése 5.1-re olyan TV-khez és erősítőkhöz, amelyek csak 5.1-es PCM-et fogadnak. A hangtovábbítást nem érinti.",
     "audioChannelLimitStereo": "Sztereó",
     "audioChannelLimitStereoDescription": "Lekeverés két csatornára sztereó hangszórókhoz vagy fejhallgatóhoz. Kikapcsolja a hangtovábbítást.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Középső csatorna kiemelése",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Kiemelés (dB)",
