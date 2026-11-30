@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Convertir le 7.1 en 5.1 pour les téléviseurs et amplis qui n’acceptent que le PCM 5.1. La transmission directe n’est pas affectée.",
     "audioChannelLimitStereo": "Stéréo",
     "audioChannelLimitStereoDescription": "Convertir en deux canaux pour des enceintes stéréo ou un casque. Désactive la transmission directe.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Renforcement du canal central",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Renforcement (dB)",

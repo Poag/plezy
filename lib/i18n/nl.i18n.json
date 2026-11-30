@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Downmix 7.1 naar 5.1 voor tv's en receivers die alleen 5.1-PCM accepteren. Doorvoer wordt niet beïnvloed.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Downmix naar twee kanalen voor stereoluidsprekers of koptelefoons. Schakelt doorvoer uit.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Versterking middenkanaal",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Versterking (dB)",

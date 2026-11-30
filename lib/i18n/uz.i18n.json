@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Faqat 5.1 PCM qabul qiladigan televizor va resiverlar uchun 7.1 ni 5.1 ga tushirish. Toʻgʻridan-toʻgʻri oʻtkazishga taʼsir qilmaydi.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Stereo karnaylar yoki quloqchinlar uchun ikki kanalga tushirish. Toʻgʻridan-toʻgʻri oʻtkazishni oʻchiradi.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Markaziy kanalni kuchaytirish",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Kuchaytirish (dB)",

@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Esegui il downmix da 7.1 a 5.1 per televisori e ricevitori che accettano solo PCM 5.1. Il passthrough non viene modificato.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Esegui il downmix a due canali per altoparlanti stereo o cuffie. Disattiva il passthrough.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Amplificazione canale centrale",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Amplificazione (dB)",

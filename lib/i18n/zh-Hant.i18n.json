@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "將 7.1 下混為 5.1，適用於僅支援 5.1 PCM 的電視與擴大機。不影響直通。",
     "audioChannelLimitStereo": "立體聲",
     "audioChannelLimitStereoDescription": "下混為雙聲道，適用於立體聲喇叭或耳機。會關閉直通。",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "中置聲道增強",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "增強（dB）",

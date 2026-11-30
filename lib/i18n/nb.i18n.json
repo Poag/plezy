@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Miks 7.1 ned til 5.1 for TV-er og mottakere som bare støtter 5.1 PCM. Direkte lydutgang påvirkes ikke.",
     "audioChannelLimitStereo": "Stereo",
     "audioChannelLimitStereoDescription": "Miks ned til to kanaler for stereohøyttalere eller hodetelefoner. Slår av direkte lydutgang.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Forsterkning av senterkanal",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Forsterkning (dB)",

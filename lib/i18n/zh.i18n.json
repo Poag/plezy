@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "为仅支持 5.1 PCM 的电视和功放将 7.1 下混为 5.1。不影响直通。",
     "audioChannelLimitStereo": "立体声",
     "audioChannelLimitStereoDescription": "下混为双声道，适用于立体声扬声器或耳机。将关闭直通。",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "中置声道增强",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "增强（dB）",

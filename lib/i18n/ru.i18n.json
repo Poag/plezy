@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Сводить 7.1 в 5.1 для телевизоров и ресиверов, принимающих только 5.1 PCM. На сквозной вывод не влияет.",
     "audioChannelLimitStereo": "Стерео",
     "audioChannelLimitStereoDescription": "Сводить в два канала для стереоколонок или наушников. Отключает сквозной вывод.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Усиление центрального канала",
     "downmixCenterBoostValue": "${db} дБ",
     "downmixCenterBoostLabel": "Усиление (дБ)",

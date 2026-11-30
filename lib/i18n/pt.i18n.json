@@ -426,6 +426,8 @@
     "audioChannelLimitSurround51Description": "Mixar 7.1 em 5.1 para TVs e receptores que só aceitam PCM 5.1. A passagem direta não é afetada.",
     "audioChannelLimitStereo": "Estéreo",
     "audioChannelLimitStereoDescription": "Mixar em dois canais para alto-falantes estéreo ou fones de ouvido. Desativa a passagem direta.",
+    "forceAc3SurroundAudio": "",
+    "forceAc3SurroundAudioDescription": "",
     "downmixCenterBoost": "Reforço do canal central",
     "downmixCenterBoostValue": "${db} dB",
     "downmixCenterBoostLabel": "Reforço (dB)",
