@@ -9,6 +9,7 @@ import com.edde746.plezy.data.downloads.SyncRuleRepository
 import com.edde746.plezy.data.downloads.SyncRuleTarget
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.SpecialsOrdering
 import com.edde746.plezy.model.buildGlobalKey
@@ -38,6 +39,12 @@ typealias AssociateSyncRuleDownload = suspend (rule: SyncRule, downloadGlobalKey
  */
 typealias QueueSyncRuleDownload = suspend (item: MediaItem, client: MediaBackend, config: DownloadVersionConfig) -> Boolean
 
+/**
+ * Removes the download of [downloadGlobalKey] that [rule] queued and no longer covers. Only a Continue Watching rule
+ * removes downloads: the other rules only ever top up.
+ */
+typealias RemoveSyncRuleDownload = suspend (rule: SyncRule, downloadGlobalKey: String) -> Unit
+
 /** What one rule run queued: [queuedCount] downloads for the rule [globalKey], titled [title] when known. */
 data class SyncRuleResult(val globalKey: String, val title: String?, val queuedCount: Int)
 
@@ -52,7 +59,9 @@ interface SyncRuleServers {
  * Evaluates sync rules and queues downloads so the device matches each rule's target.
  *
  * Show and season rules keep N unwatched episodes queued (0 = every unwatched one). Collection and playlist rules mirror
- * the list's current contents, shows and seasons expanded to episodes, filtered by the rule's download filter.
+ * the list's current contents, shows and seasons expanded to episodes, filtered by the rule's download filter. A
+ * Continue Watching rule mirrors its server's Continue Watching shelf: items on it are queued (a few per pass), items
+ * that left it are removed when the rule alone kept them.
  *
  * [connectivity] is read once per full run, for the Wi-Fi-only gate ([cellularBlocked]) and the cooldown pick. [clock]
  * is epoch milliseconds.
@@ -64,6 +73,8 @@ class SyncRuleExecutor(
     private val cellularBlocked: suspend (Connectivity) -> Boolean,
     private val ordering: () -> SpecialsOrdering,
     private val clock: () -> Long,
+    /** The ids of the libraries of [ServerId] the profile hid; the Continue Watching rules leave them out. */
+    private val hiddenLibraryIds: suspend (ServerId) -> Set<String> = { emptySet() },
 ) {
     private val executing = Mutex()
 
@@ -92,6 +103,7 @@ class SyncRuleExecutor(
         metadata: Map<String, MediaItem>,
         associateDownload: AssociateSyncRuleDownload,
         queueSingleDownload: QueueSyncRuleDownload,
+        removeDownload: RemoveSyncRuleDownload,
         isOffline: Boolean,
         force: Boolean = false,
     ): List<SyncRuleResult> {
@@ -114,7 +126,7 @@ class SyncRuleExecutor(
             for (rule in all) {
                 if (!rule.enabled) continue
                 try {
-                    val result = executeRule(rule, servers, downloads, metadata, associateDownload, queueSingleDownload)
+                    val result = executeRule(rule, servers, downloads, metadata, associateDownload, queueSingleDownload, removeDownload)
                     if (result != null && result.queuedCount > 0) results += result
                 } catch (e: CancellationException) {
                     throw e
@@ -139,6 +151,7 @@ class SyncRuleExecutor(
         metadata: Map<String, MediaItem>,
         associateDownload: AssociateSyncRuleDownload,
         queueSingleDownload: QueueSyncRuleDownload,
+        removeDownload: RemoveSyncRuleDownload,
         isOffline: Boolean,
     ): SyncRuleResult? {
         if (executing.isLocked || isOffline) return null
@@ -147,7 +160,7 @@ class SyncRuleExecutor(
         if (rule == null || !rule.enabled || rule.profileId != profileId) return null
         if (!executing.tryLock()) return null
         return try {
-            executeRule(rule, servers, downloads, metadata, associateDownload, queueSingleDownload)
+            executeRule(rule, servers, downloads, metadata, associateDownload, queueSingleDownload, removeDownload)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -198,9 +211,16 @@ class SyncRuleExecutor(
         metadata: Map<String, MediaItem>,
         associateDownload: AssociateSyncRuleDownload,
         queueSingleDownload: QueueSyncRuleDownload,
+        removeDownload: RemoveSyncRuleDownload,
     ): SyncRuleResult? {
         val serverId = ServerId(rule.serverId)
         val client = servers.client(serverId)?.takeIf { servers.isServerOnline(serverId) } ?: return null
+        if (rule.target == SyncRuleTarget.CONTINUE_WATCHING) {
+            // No target item to title or fetch: the rule's rating key is a placeholder.
+            val result = executeContinueWatchingRule(rule, client, downloads, associateDownload, queueSingleDownload, removeDownload)
+            _failures.update { it - rule.globalKey }
+            return result
+        }
         // Rules made without the target's metadata fetch its title once, so the result is not untitled.
         var resolved = metadata
         if (metadata[rule.globalKey]?.title == null) {
@@ -218,6 +238,7 @@ class SyncRuleExecutor(
                 executeEpisodeRule(rule, client, scope, downloads, resolved, associateDownload, queueSingleDownload)
             SyncRuleTarget.COLLECTION, SyncRuleTarget.PLAYLIST ->
                 executeListRule(rule, client, scope, downloads, resolved, associateDownload, queueSingleDownload)
+            SyncRuleTarget.CONTINUE_WATCHING -> error("Continue Watching rules run before the target's title is fetched")
         }
         _failures.update { it - rule.globalKey }
         return result
@@ -273,6 +294,66 @@ class SyncRuleExecutor(
         }
         rules.completeExecution(rule.globalKey)
         return SyncRuleResult(rule.globalKey, metadata[rule.globalKey]?.title, queued)
+    }
+
+    /**
+     * Mirrors the server's Continue Watching shelf. Its membership shrinks, unlike an episode rule's deficit: an item
+     * watched through, or replaced by the next episode of its show, leaves the shelf. So this is a set difference. New
+     * shelf items are queued ([CONTINUE_WATCHING_MAX_QUEUE_PER_PASS] per pass); items the rule queued earlier that are no
+     * longer on the shelf are removed, when no other rule of the profile covers them either.
+     *
+     * Only downloads the rule queued itself are linked to it: a download that already exists when its item shows up on
+     * the shelf (a manual one, another rule's) is left alone, so it is never removed just because the item leaves.
+     */
+    private suspend fun executeContinueWatchingRule(
+        rule: SyncRule,
+        client: MediaBackend,
+        downloads: Map<String, DownloadedMediaStatus>,
+        associateDownload: AssociateSyncRuleDownload,
+        queueSingleDownload: QueueSyncRuleDownload,
+        removeDownload: RemoveSyncRuleDownload,
+    ): SyncRuleResult {
+        val serverId = ServerId(rule.serverId)
+        val clientScopeId = client.cacheServerId.takeUnless { it == serverId.value || it.isEmpty() }
+        // Throws before anything is queued or removed: a failed fetch must not read as an empty shelf.
+        val shelf = client.fetchContinueWatching(CONTINUE_WATCHING_LIMIT, hiddenLibraryIds(serverId))
+            .filter { it.kind == MediaKind.MOVIE || it.kind == MediaKind.EPISODE }
+        val shelfKeys = shelf.mapTo(mutableSetOf()) { buildGlobalKey(serverId, it.id) }
+
+        // Items marked watched on this device are still on the server's shelf until the offline queue replays.
+        val candidates = excludeLocallyWatched(shelf, serverId, rule.profileId, clientScopeId)
+        val config = rule.versionConfig
+        var queued = 0
+        for (item in candidates) {
+            if (queued >= CONTINUE_WATCHING_MAX_QUEUE_PER_PASS) break
+            val key = buildGlobalKey(serverId, item.id)
+            if (isActiveDownload(downloads[key])) continue
+            val withServer = if (item.serverId != null) item else item.copy(serverId = rule.serverId)
+            val ok = queueSingleDownload(withServer, client, config)
+            associateDownload(rule, key)
+            if (ok) {
+                queued++
+                Log.i(TAG) { "Sync rule ${rule.globalKey}: queued ${item.title ?: item.id}" }
+            }
+        }
+
+        val dropped = rules.linkedDownloadKeys(rule).filter { it !in shelfKeys }
+        var removed = 0
+        if (dropped.isNotEmpty()) {
+            val exclusive = rules.exclusiveDownloadKeys(rule).toSet()
+            for (key in dropped) {
+                if (key in exclusive) {
+                    removeDownload(rule, key)
+                    removed++
+                    Log.i(TAG) { "Sync rule ${rule.globalKey}: removed $key, left Continue Watching" }
+                }
+                // Removed or kept for another rule, it is no longer this rule's.
+                rules.unlinkDownload(rule, key)
+            }
+        }
+        rules.completeExecution(rule.globalKey)
+        Log.d(TAG) { "Sync rule ${rule.globalKey}: queued $queued, removed $removed, shelf of ${shelf.size}" }
+        return SyncRuleResult(rule.globalKey, null, queued)
     }
 
     /**
@@ -364,6 +445,16 @@ class SyncRuleExecutor(
         private val COOLDOWN_CELLULAR: Duration = 3.hours
         const val PLAYLIST_PAGE_SIZE = 200
         const val COLLECTION_PAGE_SIZE = 100
+
+        /** How much of a server's Continue Watching shelf a Continue Watching rule reads. */
+        const val CONTINUE_WATCHING_LIMIT = 20
+
+        /**
+         * New downloads one Continue Watching pass queues. Queuing a download takes several round trips (metadata of the
+         * item and its parents, artwork), so a freshly adopted shelf of a dozen shows queued at once would stall the pass
+         * for most of a minute. What doesn't fit stays on the shelf and the next pass queues it.
+         */
+        const val CONTINUE_WATCHING_MAX_QUEUE_PER_PASS = 3
 
         /** A download a rule counts as present: completed, or on its way. */
         fun isActiveDownload(status: DownloadedMediaStatus?): Boolean = status == DownloadedMediaStatus.COMPLETED ||

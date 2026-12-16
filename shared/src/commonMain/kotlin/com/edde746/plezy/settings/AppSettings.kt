@@ -397,6 +397,12 @@ object AppSettings {
     val downloadOnWifiOnly = bool("download_on_wifi_only", false, R_E)
     val autoRemoveWatchedDownloads = bool("auto_remove_watched_downloads", false, E)
 
+    /**
+     * Keeps what is on each server's Continue Watching shelf downloaded: new items are queued, items that leave the shelf
+     * are removed unless something else still needs them. Runs through one system-managed sync rule per server.
+     */
+    val autoDownloadContinueWatching = bool("auto_download_continue_watching", false, E)
+
     /** The "background downloads are blocked" dialog was shown. */
     val backgroundDownloadWarningAck = bool("background_download_warning_ack", false, R_E)
 
@@ -542,7 +548,7 @@ object AppSettings {
             resumeMusicOnLaunch, subtitleFontSize, subtitleTextColor, subtitleBorderSize, subtitleBorderColor,
             subtitleBackgroundColor, subtitleBackgroundOpacity, subAssOverride, subtitleRenderResolution, subtitleBold,
             subtitleItalic, subtitleUseMargins, subtitlePosition, subtitleFont, customDownloadPath,
-            customDownloadPathType, downloadOnWifiOnly, autoRemoveWatchedDownloads, backgroundDownloadWarningAck,
+            customDownloadPathType, downloadOnWifiOnly, autoRemoveWatchedDownloads, autoDownloadContinueWatching, backgroundDownloadWarningAck,
             downloadIncludeSpecials, downloadPathsNormalizedVersion, enableTraktWatchedSync, animeMappingsEtag,
             animeMappingsLastCheck, cleanedOldImageCache, supporterEntitlementCached, updateSkippedVersion,
             updateLastCheckTime, clientIdentifier, activeAppProfileId, profileMigrationDone, currentUserUuid,

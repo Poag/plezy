@@ -9,6 +9,7 @@ import com.edde746.plezy.data.db.Downloaded_media
 import com.edde746.plezy.data.downloads.DownloadCollectionRepository
 import com.edde746.plezy.data.downloads.DownloadLibraryRepository
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
+import com.edde746.plezy.data.downloads.CONTINUE_WATCHING_RATING_KEY
 import com.edde746.plezy.data.downloads.SyncRule
 import com.edde746.plezy.data.downloads.SyncRuleFilter
 import com.edde746.plezy.data.downloads.SyncRuleRepository
@@ -41,6 +42,8 @@ import com.edde746.plezy.servers.WatchStateEvent
 import com.edde746.plezy.servers.WatchStateNotifier
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -73,7 +76,10 @@ import kotlin.time.Duration.Companion.seconds
 data class DownloadedLibrary(val serverId: String, val libraryId: String?, val title: String)
 
 /** The servers downloads and rules reach: the active client of a server and whether it is online. */
-interface DownloadServers : SyncRuleServers
+interface DownloadServers : SyncRuleServers {
+    /** The servers that are online now: those that get a Continue Watching rule while that is on. */
+    fun onlineServerIds(): Set<ServerId> = emptySet()
+}
 
 /** Thrown when a sync-rule edit or cleanup meets a cleanup or rule pass in progress. */
 class SyncRuleCleanupBusyException : IllegalStateException("A sync rule pass or cleanup is in progress")
@@ -108,6 +114,10 @@ class DownloadsController internal constructor(
     caches: (BackendKind) -> BackendCache?,
     private val specialsOrdering: () -> SpecialsOrdering,
     private val autoRemoveWatchedDownloads: () -> Boolean,
+    /** Whether Continue Watching is kept downloaded: one rule per online server while it is on. */
+    private val autoDownloadContinueWatching: () -> Boolean = { false },
+    /** The ids of the libraries of a server the active profile hid, left out of the Continue Watching downloads. */
+    hiddenLibraryIds: suspend (ServerId) -> Set<String> = { emptySet() },
     /** The global key of the item playing now, protected from auto-removal and watch-event runs. */
     private val playingItemKey: () -> String?,
     private val clock: () -> Long,
@@ -138,6 +148,7 @@ class DownloadsController internal constructor(
         cellularBlocked = manager::shouldBlockDownloadOnCellularWith,
         ordering = specialsOrdering,
         clock = clock,
+        hiddenLibraryIds = hiddenLibraryIds,
     )
 
     private val downloadsMap = mutableMapOf<String, DownloadProgress>()
@@ -1677,7 +1688,8 @@ class DownloadsController internal constructor(
     fun syncRuleKeysForWatchEvent(event: WatchStateEvent): Set<String> {
         val profileId = activeProfileId
         if (profileId.isNullOrEmpty()) return emptySet()
-        return (listOf(event.itemId) + event.parentChain).mapTo(mutableSetOf()) { syncRuleKeyFor(event.serverId, it, profileId) }
+        // Any such event can change the server's Continue Watching shelf; the key counts only where the server has a rule.
+        return (listOf(event.itemId, CONTINUE_WATCHING_RATING_KEY) + event.parentChain).mapTo(mutableSetOf()) { syncRuleKeyFor(event.serverId, it, profileId) }
     }
 
     fun hasSyncRule(globalKey: String) = globalKey in syncRulesMap
@@ -1777,7 +1789,7 @@ class DownloadsController internal constructor(
         val ownership = captureQueueOwnership()
         val existing = syncRuleRepository.rule(globalKey)
         if (existing == null || existing.profileId != profileId) return
-        require(existing.target == SyncRuleTarget.COLLECTION || existing.target == SyncRuleTarget.PLAYLIST) { "Only collection/playlist rules support cleanup" }
+        require(existing.target != SyncRuleTarget.SHOW && existing.target != SyncRuleTarget.SEASON) { "Only collection, playlist and Continue Watching rules support cleanup" }
         var changed = false
         syncRuleCleanupInProgress = true
         try {
@@ -1821,6 +1833,8 @@ class DownloadsController internal constructor(
                     for (key in keys) syncRuleRepository.linkDownload(rule, key)
                     syncRuleRepository.markDownloadLinksInitialized(rule.globalKey)
                 }
+                // Linked as it queues: nothing exists that the rule did not link itself.
+                SyncRuleTarget.CONTINUE_WATCHING -> syncRuleRepository.markDownloadLinksInitialized(rule.globalKey)
                 SyncRuleTarget.COLLECTION, SyncRuleTarget.PLAYLIST -> {
                     val backfilled = syncRuleExecutor.backfillListRuleDownloadLinks(rule, servers, statusSnapshot(), metadataMap.toMap()) { resolved, key ->
                         if (isCurrent(ownership) && hasActiveOwnedDownload(key)) syncRuleRepository.linkDownload(resolved, key)
@@ -1866,19 +1880,83 @@ class DownloadsController internal constructor(
             isCurrent(ownership) &&
                 queueSingleDownload(item, client, ownership, config.mediaIndex, config, context, config.quality, automatic = true)
         }
-        return if (singleKey != null) {
+        // A Continue Watching rule drops the downloads of items that left the shelf; a profile switch mid-pass stops it.
+        val removeLeft: RemoveSyncRuleDownload = { _, key ->
+            if (isCurrent(ownership)) deleteDownload(key, notify = true, generation = ownership.generation)
+        }
+        val results = if (singleKey != null) {
             listOfNotNull(
                 syncRuleExecutor.executeSingleRule(
                     profileId, singleKey, servers, statusSnapshot(), metadataMap.toMap(),
-                    associateDownload = associate, queueSingleDownload = queueSingle, isOffline = isOffline,
+                    associateDownload = associate, queueSingleDownload = queueSingle, removeDownload = removeLeft, isOffline = isOffline,
                 ),
             )
         } else {
             syncRuleExecutor.executeSyncRules(
                 profileId, servers, statusSnapshot(), metadataMap.toMap(),
-                associateDownload = associate, queueSingleDownload = queueSingle, isOffline = isOffline, force = force,
+                associateDownload = associate, queueSingleDownload = queueSingle, removeDownload = removeLeft, isOffline = isOffline, force = force,
             ).filter { it.queuedCount > 0 }
         }
+        // The Continue Watching rule has no target item to name its toast after.
+        return results.map { result ->
+            if (result.title == null && syncRulesMap[result.globalKey]?.target == SyncRuleTarget.CONTINUE_WATCHING) result.copy(title = T.discover.continueWatching) else result
+        }
+    }
+
+    private val continueWatchingRulesLock = Mutex()
+
+    /**
+     * Brings the active profile's Continue Watching rules in step with the setting: while it is on, each online server
+     * has one (made as servers come online); once it is off they go, with the downloads only they kept. A rule that
+     * cannot be removed now (a pass is running) stays off until the next call.
+     */
+    suspend fun syncContinueWatchingRules(): Unit = continueWatchingRulesLock.withLock {
+        val profileId = activeProfileId
+        if (profileId.isNullOrEmpty() || !manager.downloadsSupported) return@withLock
+        val enabled = autoDownloadContinueWatching()
+        val existing = syncRulesMap.values.filter { it.target == SyncRuleTarget.CONTINUE_WATCHING }
+        if (!enabled) {
+            for (rule in existing) {
+                try {
+                    // Off first, so a pass that starts before the cleanup finishes does not queue more.
+                    if (rule.enabled) {
+                        syncRuleRepository.setEnabled(rule.globalKey, false)
+                        syncRulesMap[rule.globalKey] = rule.copy(enabled = false)
+                    }
+                    deleteSyncRuleAndDownloads(rule.globalKey)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, e) { "Failed to remove Continue Watching rule ${rule.globalKey}" }
+                }
+            }
+            return@withLock
+        }
+        var changed = false
+        for (rule in existing) {
+            if (rule.enabled) continue
+            syncRuleRepository.setEnabled(rule.globalKey, true)
+            syncRulesMap[rule.globalKey] = rule.copy(enabled = true)
+            changed = true
+        }
+        val covered = existing.mapTo(mutableSetOf()) { it.serverId }
+        for (serverId in servers.onlineServerIds()) {
+            if (serverId.value in covered) continue
+            val rule = syncRuleRepository.upsert(profileId, serverId, CONTINUE_WATCHING_RATING_KEY, SyncRuleTarget.CONTINUE_WATCHING, episodeCount = 0)
+            // Nothing to link yet: the rule links what it queues.
+            syncRuleRepository.markDownloadLinksInitialized(rule.globalKey)
+            syncRulesMap[rule.globalKey] = rule.copy(downloadLinksInitialized = true)
+            changed = true
+            Log.i(TAG) { "Created Continue Watching rule for server $serverId" }
+        }
+        if (changed) notifyChanged()
+    }
+
+    /** The Continue Watching setting changed, or a server came online: the rules follow it and the shelves are read now. */
+    suspend fun onContinueWatchingChanged() {
+        syncContinueWatchingRules()
+        val keys = syncRulesMap.values.filter { it.target == SyncRuleTarget.CONTINUE_WATCHING && it.enabled }.map { it.globalKey }
+        if (keys.isNotEmpty()) autoDeleteAndSync(targetKeys = keys)
     }
 
     // endregion
@@ -1908,7 +1986,9 @@ class DownloadsController internal constructor(
 
     /** A watched mark (not of the item playing) runs the rules covering the item or its parents, debounced. */
     private fun onWatchEvent(event: WatchStateEvent) {
-        if (event.changeType != WatchStateChangeType.WATCHED) return
+        // Only these two can shrink a rule's target: an episode rule's deficit, or the Continue Watching shelf. Progress
+        // updates fire with every playback tick and would turn this into a poll.
+        if (event.changeType != WatchStateChangeType.WATCHED && event.changeType != WatchStateChangeType.REMOVED_FROM_CONTINUE_WATCHING) return
         if (playingItemKey() == event.globalKey) return
         pendingSyncKeys += syncRuleKeysForWatchEvent(event)
         watchDebounce?.cancel()
@@ -1931,6 +2011,7 @@ class DownloadsController internal constructor(
         }
         val run = CompletableDeferred<Unit>().also { autoDeleteRun = it }
         try {
+            syncContinueWatchingRules()
             refreshMetadataFromCache()
             if (autoRemoveWatchedDownloads()) {
                 val deleted = autoDeleteWatchedDownloads(playingItemKey())
@@ -1984,6 +2065,9 @@ class DownloadsController internal constructor(
             includeSpecials: Boolean? = null,
             mediaIndex: Int? = null,
         ) {
+            if (rule.target == SyncRuleTarget.CONTINUE_WATCHING && (episodeCount != null || downloadFilter != null || includeSpecials != null || mediaIndex != null)) {
+                throw UnsupportedOperationException("Continue Watching rules have no options")
+            }
             val isList = rule.target == SyncRuleTarget.COLLECTION || rule.target == SyncRuleTarget.PLAYLIST
             if (episodeCount != null) {
                 if (isList) throw UnsupportedOperationException("List rules do not use episode counts")

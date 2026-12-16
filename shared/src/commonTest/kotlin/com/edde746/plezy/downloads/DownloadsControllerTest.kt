@@ -237,7 +237,41 @@ class DownloadsControllerTest {
                 isNowWatched = true,
             ),
         )
-        assertEquals(setOf("test-profile|jf-machine:episode-1", "test-profile|jf-machine:season-1", "test-profile|jf-machine:show-1"), keys)
+        // The server's Continue Watching rule is a candidate for every watch event.
+        assertEquals(
+            setOf(
+                "test-profile|jf-machine:episode-1", "test-profile|jf-machine:season-1", "test-profile|jf-machine:show-1",
+                "test-profile|jf-machine:__continue_watching__",
+            ),
+            keys,
+        )
+    }
+
+    @Test
+    fun continueWatchingRulesFollowTheSettingAndTheOnlineServers() = runTest {
+        val h = harness()
+        val c = h.controller
+        val key = "test-profile|jf-machine:__continue_watching__"
+        h.servers.register(FakeMediaBackend("jf-machine", BackendKind.JELLYFIN))
+
+        c.syncContinueWatchingRules()
+        assertTrue(c.syncRules.isEmpty(), "no rule while the setting is off")
+
+        h.autoDownloadContinueWatching = true
+        c.syncContinueWatchingRules()
+        c.syncContinueWatchingRules()
+        assertEquals(listOf(key), c.syncRules.keys.toList())
+        assertEquals(SyncRuleTarget.CONTINUE_WATCHING, c.getSyncRule(key)?.target)
+        assertTrue(c.getSyncRule(key)!!.downloadLinksInitialized)
+
+        // A server that comes online later gets its own.
+        h.servers.register(FakeMediaBackend("srv-2", BackendKind.PLEX))
+        c.syncContinueWatchingRules()
+        assertEquals(2, c.syncRules.size)
+
+        h.autoDownloadContinueWatching = false
+        c.syncContinueWatchingRules()
+        assertTrue(c.syncRules.isEmpty())
     }
 
     @Test

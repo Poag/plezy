@@ -377,6 +377,8 @@
     "downloadOnWifiOnlyDescription": "Prevent downloads when on cellular data",
     "autoRemoveWatchedDownloads": "Auto-remove watched downloads",
     "autoRemoveWatchedDownloadsDescription": "A download is deleted once it's watched, never while it plays",
+    "autoDownloadContinueWatching": "Auto-download Continue Watching",
+    "autoDownloadContinueWatchingDescription": "Keep what's on your Continue Watching shelf downloaded, and remove it once it's no longer there",
     "cellularDownloadBlocked": "Downloads are blocked on cellular. Use Wi-Fi or change the setting.",
     "maxVolume": "Maximum Volume",
     "maxVolumePercent": "${percent}%",

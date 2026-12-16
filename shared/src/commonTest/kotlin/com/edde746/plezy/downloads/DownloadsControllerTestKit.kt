@@ -47,6 +47,8 @@ internal class FakeDownloadServers : DownloadServers {
     override fun client(serverId: ServerId): MediaBackend? = clients[serverId]
 
     override fun isServerOnline(serverId: ServerId): Boolean = serverId in clients && serverId !in offline
+
+    override fun onlineServerIds(): Set<ServerId> = clients.keys.filterTo(mutableSetOf()) { it !in offline }
 }
 
 /** Counts how often the notification permission was asked for; [gate] holds the ask while set. */
@@ -78,6 +80,7 @@ internal class ControllerHarness(
     val permission = RecordingNotificationPermission()
     var connectivity: Connectivity = Connectivity.of(ConnectivityLink.WIFI)
     var autoRemove = false
+    var autoDownloadContinueWatching = false
     var playingKey: String? = null
     var now = 1_790_000_000_000L
     val manager: DownloadManagerService =
@@ -102,6 +105,7 @@ internal class ControllerHarness(
         caches = { dms.caches[it] },
         specialsOrdering = { SpecialsOrdering.SPECIALS_LAST },
         autoRemoveWatchedDownloads = { autoRemove },
+        autoDownloadContinueWatching = { autoDownloadContinueWatching },
         playingItemKey = { playingKey },
         clock = { now },
         parentScope = CoroutineScope(dms.scope.coroutineContext + controllerParent),

@@ -7,7 +7,7 @@ CREATE TABLE sync_rules (
     rating_key TEXT NOT NULL,
     -- `<profileId>|<serverId>:<ratingKey>` (the public `<serverId>:<ratingKey>` on rows from before profiles).
     global_key TEXT NOT NULL UNIQUE,
-    -- `show`, `season`, `collection` or `playlist`.
+    -- `show`, `season`, `collection`, `playlist` or `continueWatching`.
     target_type TEXT NOT NULL,
     episode_count INTEGER NOT NULL,
     enabled INTEGER AS kotlin.Boolean NOT NULL DEFAULT 1,
@@ -136,6 +136,9 @@ DELETE FROM sync_rules;
 
 linkDownload:
 INSERT OR REPLACE INTO sync_rule_downloads(sync_rule_id, profile_id, download_global_key) VALUES (?, ?, ?);
+
+unlinkDownload:
+DELETE FROM sync_rule_downloads WHERE sync_rule_id = ? AND download_global_key = ?;
 
 selectLinkedKeys:
 SELECT download_global_key FROM sync_rule_downloads WHERE sync_rule_id = ? ORDER BY download_global_key;

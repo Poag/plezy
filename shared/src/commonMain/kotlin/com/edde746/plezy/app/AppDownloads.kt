@@ -82,6 +82,8 @@ class AppDownloads internal constructor(
 
     private val specialsOrdering = data.deviceSettings.observe(AppSettings.specialsOrdering).current(AppSettings.specialsOrdering.default)
     private val autoRemoveWatched = data.deviceSettings.observe(AppSettings.autoRemoveWatchedDownloads).current(AppSettings.autoRemoveWatchedDownloads.default)
+    private val autoDownloadContinueWatching =
+        data.deviceSettings.observe(AppSettings.autoDownloadContinueWatching).current(AppSettings.autoDownloadContinueWatching.default)
 
     /** The servers' names as the saved connections list them, for servers that aren't connected. */
     private val knownServerNames: StateFlow<Map<String, String>> = servers.connections.observeSummaries().map { connections ->
@@ -137,6 +139,8 @@ class AppDownloads internal constructor(
             override fun client(serverId: ServerId): MediaBackend? = servers.manager.client(serverId)
 
             override fun isServerOnline(serverId: ServerId): Boolean = servers.manager.isServerOnline(serverId)
+
+            override fun onlineServerIds(): Set<ServerId> = servers.store.state.value.onlineServerIds.toSet()
         },
         watchStateNotifier = servers.watchStates,
         deletionNotifier = servers.deletions,
@@ -147,6 +151,11 @@ class AppDownloads internal constructor(
         caches = servers.caches::get,
         specialsOrdering = { specialsOrdering.value },
         autoRemoveWatchedDownloads = { autoRemoveWatched.value },
+        autoDownloadContinueWatching = { autoDownloadContinueWatching.value },
+        hiddenLibraryIds = { serverId ->
+            servers.hiddenLibraries.ensureInitialized()
+            servers.hiddenLibraries.hiddenLibraryKeys.mapNotNullTo(mutableSetOf()) { key -> parseGlobalKey(key)?.takeIf { it.first == serverId }?.second }
+        },
         playingItemKey = playingItemKey,
         clock = { graph.clock.now().toEpochMilliseconds() },
         parentScope = scope,
@@ -198,6 +207,9 @@ class AppDownloads internal constructor(
             data.deviceSettings.observe(AppSettings.downloadOnWifiOnly).distinctUntilChanged().drop(1).collect { controller.applyDownloadOnWifiOnly(it) }
         }
         scope.launch {
+            data.deviceSettings.observe(AppSettings.autoDownloadContinueWatching).distinctUntilChanged().drop(1).collect { controller.onContinueWatchingChanged() }
+        }
+        scope.launch {
             servers.store.state.map { it.onlineServerIds.toSet() }.distinctUntilChanged().collect(::onServersOnline)
         }
         scope.launch { graph.foreground.filter { it }.collect { downloader.retryUnreachable() } }
@@ -221,6 +233,8 @@ class AppDownloads internal constructor(
             controller.ensureInitialized()
             controller.resumeQueuedDownloads(client)
             controller.syncDownloadCollections(newlyOnline)
+            // A server that just came online gets its Continue Watching rule, and its shelf is read.
+            if (autoDownloadContinueWatching.value) controller.onContinueWatchingChanged()
         }
     }
 
