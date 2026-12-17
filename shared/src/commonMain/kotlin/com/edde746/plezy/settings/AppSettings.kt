@@ -446,6 +446,20 @@ object AppSettings {
     /** This device's identity to servers: Plex's client identifier, Jellyfin's and Emby's device id (a UUID). */
     val clientIdentifier = nullableString("client_identifier", SettingPolicy.NONE)
 
+    // ---- Cloud backup state: this device's own, never exported and not cleared by Reset All Settings ----------------
+
+    /** Cloud backup is on (opt-in, off by default). */
+    val cloudBackupEnabled = bool("cloud_backup_enabled", false, SettingPolicy.NONE)
+
+    /** A random id of this install for the cloud backup's conflict check; not [clientIdentifier]. */
+    val cloudBackupDeviceId = nullableString("cloud_backup_device_id", SettingPolicy.NONE)
+
+    /** When this device last wrote the cloud backup, ISO-8601. */
+    val cloudBackupLastBackupAt = nullableString("cloud_backup_last_backup_at", SettingPolicy.NONE)
+
+    /** The `writtenAt` of the newest cloud copy this device wrote or restored: anything newer is unseen. */
+    val cloudBackupLastSeenAt = nullableString("cloud_backup_last_seen_at", SettingPolicy.NONE)
+
     /** The active profile's id (`local-…`, `plex-home-{connectionId}-{uuid}`), or null for none. */
     val activeAppProfileId = nullableString("active_app_profile_id", SettingPolicy.NONE)
 
@@ -569,7 +583,8 @@ object AppSettings {
             customDownloadPathType, downloadOnWifiOnly, autoRemoveWatchedDownloads, backgroundDownloadWarningAck,
             downloadIncludeSpecials, downloadPathsNormalizedVersion, enableTraktWatchedSync, animeMappingsEtag,
             animeMappingsLastCheck, cleanedOldImageCache, supporterEntitlementCached, updateSkippedVersion,
-            updateLastCheckTime, clientIdentifier, activeAppProfileId, profileMigrationDone, currentUserUuid,
+            updateLastCheckTime, clientIdentifier, cloudBackupEnabled, cloudBackupDeviceId, cloudBackupLastBackupAt,
+            cloudBackupLastSeenAt, activeAppProfileId, profileMigrationDone, currentUserUuid,
             homeUsersCache, homeUsersCacheExpiry, serversList, serverOrder,
         ) + TrackerService.entries.flatMap { listOf(scrobble(it), trackerFilterMode(it), trackerFilterIds(it)) }
 
