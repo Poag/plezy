@@ -6,8 +6,10 @@ import com.edde746.plezy.data.db.Device_setting
 import com.edde746.plezy.data.db.Profile_setting
 import com.edde746.plezy.data.settings.DeviceSetting
 import com.edde746.plezy.data.settings.settingsJson
+import com.edde746.plezy.settings.AppSetting
 import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.LibraryPrefs
+import com.edde746.plezy.settings.Portability
 import com.edde746.plezy.settings.isBuiltInShaderPreset
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerializationException
@@ -27,8 +29,25 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlin.time.Instant
 
-/** What an import did: the settings it wrote and the entries it passed over. */
-data class ImportResult(val keysImported: Int, val keysSkipped: Int)
+/**
+ * What an import did: the settings it wrote and the entries it passed over. [keysKeptForDevice] counts the entries of
+ * another form factor's device settings that were left alone on purpose ([Portability.SAME_FORM_FACTOR]); they are not
+ * in [keysSkipped].
+ */
+data class ImportResult(val keysImported: Int, val keysSkipped: Int, val keysKeptForDevice: Int = 0)
+
+/**
+ * What importing a file would do, without writing: [willChange] entries differ from what is stored, [unchanged] already
+ * match, [keptForDevice] belong to another form factor and stay as they are, [skipped] this build doesn't read
+ * (unknown, newer or invalid). [willChangeKeys] names the settings, never their values.
+ */
+data class ImportPreview(
+    val willChange: Int,
+    val unchanged: Int,
+    val keptForDevice: Int,
+    val skipped: Int,
+    val willChangeKeys: List<String>,
+)
 
 /** A settings file that can't be imported, or an import that can't run. */
 open class SettingsBackupException(message: String) : Exception(message)
@@ -103,12 +122,49 @@ class SettingsBackup internal constructor(private val db: Db) {
      * @throws NoActiveProfileException without [profileScope], before the file is read.
      * @throws InvalidExportFileException when [bytes] aren't a settings file this build reads.
      */
-    suspend fun import(bytes: ByteArray, profileScope: String?): ImportResult =
-        import(bytes, profileScope) {}
+    suspend fun import(bytes: ByteArray, profileScope: String?, keepOtherFormFactor: Boolean = false): ImportResult =
+        import(bytes, profileScope, {}, keepOtherFormFactor)
 
-    /** [import], with [beforeWrite] called with each key just before it is written or removed. */
-    internal suspend fun import(bytes: ByteArray, profileScope: String?, beforeWrite: (String) -> Unit): ImportResult {
+    /**
+     * [import], with [beforeWrite] called with each key just before it is written or removed. With
+     * [keepOtherFormFactor] the entries tagged [Portability.SAME_FORM_FACTOR] are left alone and counted in
+     * [ImportResult.keysKeptForDevice].
+     */
+    internal suspend fun import(
+        bytes: ByteArray,
+        profileScope: String?,
+        beforeWrite: (String) -> Unit,
+        keepOtherFormFactor: Boolean = false,
+    ): ImportResult {
         if (profileScope.isNullOrEmpty()) throw NoActiveProfileException()
+        return apply(parseFile(bytes), profileScope, keepOtherFormFactor, beforeWrite)
+    }
+
+    /**
+     * What [import] of [bytes] would change, from the stored values, with nothing written. [profileScope] (none is
+     * fine) is where the library settings are compared.
+     *
+     * @throws InvalidExportFileException when [bytes] aren't a settings file this build reads.
+     */
+    suspend fun preview(bytes: ByteArray, profileScope: String?, keepOtherFormFactor: Boolean): ImportPreview {
+        val plan = plan(parseFile(bytes), keepOtherFormFactor)
+        val (device, profile) = db.read {
+            val device = deviceSettingQueries.selectAll().executeAsList().associate { it.setting_key to it.value_json }
+            val profile = profileScope?.takeIf { it.isNotEmpty() }
+                ?.let { scope -> deviceSettingQueries.selectProfileSettings(scope).executeAsList() }
+                .orEmpty().associate { it.setting_key to it.value_json }
+            device to profile
+        }
+        val changed = mutableListOf<String>()
+        var same = 0
+        for (write in plan.pending) {
+            val current = (if (write.profile) profile else device)[write.key]?.let(::parseOrNull)
+            if (current == write.value) same++ else changed += write.key
+        }
+        return ImportPreview(changed.size, same, plan.keptForDevice, plan.skipped, changed)
+    }
+
+    private fun parseFile(bytes: ByteArray): JsonObject {
         val text = try {
             bytes.decodeToString(throwOnInvalidSequence = true)
         } catch (e: CharacterCodingException) {
@@ -119,11 +175,31 @@ class SettingsBackup internal constructor(private val db: Db) {
         } catch (e: SerializationException) {
             throw InvalidExportFileException("The file is not JSON: ${e.message}")
         }
-        val file = parsed as? JsonObject ?: throw InvalidExportFileException("The file is not a JSON object")
-        return apply(file, profileScope, beforeWrite)
+        return parsed as? JsonObject ?: throw InvalidExportFileException("The file is not a JSON object")
     }
 
-    private suspend fun apply(file: JsonObject, scope: String, beforeWrite: (String) -> Unit): ImportResult {
+    private suspend fun apply(file: JsonObject, scope: String, keepOtherFormFactor: Boolean, beforeWrite: (String) -> Unit): ImportResult {
+        val plan = plan(file, keepOtherFormFactor)
+        db.write {
+            for (write in plan.pending) {
+                beforeWrite(write.key)
+                if (write.profile) {
+                    q.deviceSettingQueries.upsertProfileSetting(Profile_setting(scope, write.key, write.value.toString()))
+                } else {
+                    q.deviceSettingQueries.upsert(Device_setting(write.key, write.value.toString()))
+                }
+                write.obsoleteKey?.let { obsolete ->
+                    beforeWrite(obsolete)
+                    q.deviceSettingQueries.delete(obsolete)
+                }
+            }
+        }
+        return ImportResult(keysImported = plan.pending.size, keysSkipped = plan.skipped, keysKeptForDevice = plan.keptForDevice)
+    }
+
+    private class Plan(val pending: List<PendingWrite>, val skipped: Int, val keptForDevice: Int)
+
+    private fun plan(file: JsonObject, keepOtherFormFactor: Boolean): Plan {
         val version = (file["formatVersion"] as? JsonPrimitive)?.int()
             ?: throw InvalidExportFileException("Missing formatVersion")
         if (version > FORMAT_VERSION) throw InvalidExportFileException("Unsupported formatVersion: $version")
@@ -131,6 +207,7 @@ class SettingsBackup internal constructor(private val db: Db) {
 
         val pending = mutableListOf<PendingWrite>()
         var skipped = 0
+        var kept = 0
         for ((fileKey, rawEntry) in prefs) {
             if (rawEntry !is JsonObject) {
                 skipped++
@@ -159,6 +236,10 @@ class SettingsBackup internal constructor(private val db: Db) {
                 skipped++
                 continue
             }
+            if (setting != null && keepOtherFormFactor && setting.portability == Portability.SAME_FORM_FACTOR) {
+                kept++
+                continue
+            }
             // The first format-1 files wrote these two JSON lists as native string lists.
             if (version == 1L && key in JSON_LIST_PROFILE_KEYS && type == TYPE_STRING_LIST && value.isStringList()) {
                 type = TYPE_STRING
@@ -185,22 +266,7 @@ class SettingsBackup internal constructor(private val db: Db) {
             }
             pending += PendingWrite(key, stored, profile = false, obsoleteKey = legacyBySettingKey[key]?.legacyKey)
         }
-
-        db.write {
-            for (write in pending) {
-                beforeWrite(write.key)
-                if (write.profile) {
-                    q.deviceSettingQueries.upsertProfileSetting(Profile_setting(scope, write.key, write.value.toString()))
-                } else {
-                    q.deviceSettingQueries.upsert(Device_setting(write.key, write.value.toString()))
-                }
-                write.obsoleteKey?.let { obsolete ->
-                    beforeWrite(obsolete)
-                    q.deviceSettingQueries.delete(obsolete)
-                }
-            }
-        }
-        return ImportResult(keysImported = pending.size, keysSkipped = skipped)
+        return Plan(pending, skipped, kept)
     }
 
     /**
@@ -269,7 +335,7 @@ class SettingsBackup internal constructor(private val db: Db) {
             prettyPrintIndent = "  "
         }
 
-        private val portableSettings: Map<String, DeviceSetting<*>> by lazy {
+        private val portableSettings: Map<String, AppSetting<*>> by lazy {
             AppSettings.all
                 .filter { it.policy.export }
                 .filterNot { it.key.startsWith(TVOS_RECOVERY_PREFIX) || it.key in DEVICE_LOCAL_KEYS }

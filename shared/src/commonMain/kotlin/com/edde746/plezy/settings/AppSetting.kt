@@ -24,6 +24,13 @@ class AppSetting<T>(
 ) : DeviceSetting<T>(key, default, serializer) {
     private val normalizeValue = normalize
 
+    /**
+     * Whether a settings file's value for this setting suits any device ([Portability.ANYWHERE]) or only one of the
+     * form factor it was written on. Tagged in [AppSettings.all]; a restore from another form factor skips the latter.
+     */
+    var portability: Portability = Portability.ANYWHERE
+        internal set
+
     override fun normalize(value: T): T = normalizeValue(value)
 
     override fun toString(): String = "AppSetting($key)"
@@ -42,6 +49,15 @@ enum class SettingPolicy(val reset: Boolean, val export: Boolean) {
     /** Carried by the settings file, but kept by a reset (patterns, quality presets, opt-in toggles). */
     EXPORT(reset = false, export = true),
     NONE(reset = false, export = false),
+}
+
+/** Where a setting's exported value makes sense: see [AppSetting.portability]. */
+enum class Portability {
+    /** A preference of the person, right on any device. */
+    ANYWHERE,
+
+    /** Right for the device class it was chosen on (TV, phone, desktop): hardware, output, layout, device state. */
+    SAME_FORM_FACTOR,
 }
 
 /**

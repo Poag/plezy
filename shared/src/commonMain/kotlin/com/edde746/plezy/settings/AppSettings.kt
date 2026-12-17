@@ -514,6 +514,30 @@ object AppSettings {
      * [plexHomeUsers]) aren't in it.
      */
     val all: List<AppSetting<*>> by lazy {
+        allSettings().also { settings ->
+            for (setting in settings) if (setting.key in SAME_FORM_FACTOR_KEYS) setting.portability = Portability.SAME_FORM_FACTOR
+        }
+    }
+
+    /**
+     * The settings whose exported value belongs to the device class it was written on ([Portability.SAME_FORM_FACTOR]):
+     * a restore from a phone onto a TV, or the reverse, leaves them as they are.
+     */
+    val SAME_FORM_FACTOR_KEYS: Set<String> = setOf(
+        // Form factor and layout.
+        "force_tv_mode", "allow_casting", "video_player_navigation_enabled", "tv_full_card_layout", "focus_glow",
+        "tv_corner_spotlight_backdrop", "show_nav_bar_labels", "visual_effects",
+        // Hardware and output.
+        "enable_hardware_decoding", "enable_hdr", "hdr_tone_mapping", "audio_passthrough", "match_content_frame_rate",
+        "match_content_resolution", "match_refresh_rate", "match_dynamic_range", "dv_conversion_mode",
+        "disable_dolby_vision", "hdr_sdr_conversion",
+        // Desktop only.
+        "start_in_fullscreen", "player_always_on_top", "enable_discord_rpc", "exit_fullscreen_on_player_close",
+        // This device's own state.
+        "volume", "max_volume", "sleep_timer_duration", "download_on_wifi_only", "auto_pip", "rotation_locked",
+    )
+
+    private fun allSettings(): List<AppSetting<*>> =
         listOf(
             enableDebugLogging, crashReporting, startupSection, appLocale, requireProfileSelectionOnOpen, forceTvMode,
             visualEffects, autoCheckUpdatesOnStartup, startInFullscreen, enableDiscordRpc, allowCasting,
@@ -548,7 +572,6 @@ object AppSettings {
             updateLastCheckTime, clientIdentifier, activeAppProfileId, profileMigrationDone, currentUserUuid,
             homeUsersCache, homeUsersCacheExpiry, serversList, serverOrder,
         ) + TrackerService.entries.flatMap { listOf(scrobble(it), trackerFilterMode(it), trackerFilterIds(it)) }
-    }
 
 
     /**
