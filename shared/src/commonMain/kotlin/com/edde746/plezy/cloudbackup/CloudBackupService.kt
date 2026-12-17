@@ -144,7 +144,7 @@ class CloudBackupService internal constructor(
         val deviceId = settings.value(AppSettings.cloudBackupDeviceId) ?: return BackupOutcome.NotEnabled
         try {
             if (!overwrite) {
-                when (val state = peek(null)) {
+                when (val state = open(null).first) {
                     is RemoteState.Readable ->
                         if (!state.info.fromThisDevice && state.info.unseen) return BackupOutcome.Conflict(state.info)
                     RemoteState.None -> Unit
