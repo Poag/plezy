@@ -108,7 +108,7 @@ internal class HeldDispatcher(private val inner: CoroutineDispatcher) : Coroutin
     }
 }
 
-/** The OS side of the tests' downloader: directories under [root], a volume whose room the test sets ([capacity]). */
+/** The OS side of the tests' downloader: directories under [root], a volume whose room the test sets ([capacity], [volumes]). */
 internal class FakeDownloadPlatform(val root: Path, override val transport: DownloadTransport) : DownloadPlatform {
     var capacity: VolumeCapacity? = VolumeCapacity(available = 1L shl 40, total = 1L shl 41)
     val active = mutableListOf<Pair<Boolean, Boolean>>()
@@ -122,7 +122,11 @@ internal class FakeDownloadPlatform(val root: Path, override val transport: Down
 
     override val tempDirectory: String = Path(root, "temp").toString()
 
-    override fun capacity(path: String): VolumeCapacity? = capacity
+    /** Volumes of their own: the room of every path under a key (the longest key wins), else [capacity]. */
+    val volumes = mutableMapOf<String, VolumeCapacity>()
+
+    override fun capacity(path: String): VolumeCapacity? =
+        volumes.keys.filter { path.startsWith(it) }.maxByOrNull { it.length }?.let { volumes[it] } ?: capacity
 
     override fun onActive(active: Boolean, wifiOnly: Boolean) {
         this.active += active to wifiOnly

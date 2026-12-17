@@ -599,6 +599,107 @@ class TaskDownloaderTest {
         assertTrue(isStorageFullMessage(h.callbacks.statuses.last().exception?.description))
     }
 
+    /** The documents directory, where the tests' files go, on a volume of its own: bigger than the temporary one. */
+    private fun FakeDownloadPlatform.putFilesOnAnotherVolume(available: Long = 1L shl 40) {
+        volumes[baseDirectoryPath(BaseDirectory.APPLICATION_DOCUMENTS)] = VolumeCapacity(available = available, total = 5L shl 40)
+    }
+
+    @Test
+    fun aFileOnAnotherVolumeIsWrittenBesideItAndRenamedIntoPlace() = downloadsTest { h ->
+        val downloader = h.start()
+        h.platform.putFilesOnAnotherVolume()
+        val task = task()
+        val beside = "${downloader.filePath(task)}.film.partial"
+
+        downloader.enqueue(task)
+        h.settle()
+
+        val request = h.fakeTransport.started.single()
+        assertEquals(beside, request.partPath)
+        writePart(request, 5000)
+        h.fakeTransport.finish("film", TransferResult.Completed(5000, null))
+        h.settle()
+
+        assertEquals(TaskStatus.COMPLETE, h.callbacks.statuses.last().status)
+        assertEquals(5000, read(Path(downloader.filePath(task))).size)
+        assertFalse(SystemFileSystem.exists(Path(beside)), "renamed, not copied")
+        assertFalse(SystemFileSystem.exists(h.temp("film")))
+    }
+
+    @Test
+    fun aFileOnTheTemporaryVolumeKeepsUsingTheTemporaryFile() = downloadsTest { h ->
+        val downloader = h.start()
+
+        downloader.enqueue(task())
+        h.settle()
+
+        assertEquals(h.temp("film").toString(), h.fakeTransport.started.single().partPath)
+    }
+
+    @Test
+    fun aTemporaryVolumeTooSmallForTheFileDoesNotRefuseAFileOnABiggerVolume() = downloadsTest { h ->
+        val downloader = h.start()
+        downloader.enqueue(task())
+        h.settle()
+        h.fakeTransport.progress("film", 0, 900L shl 20)
+        h.fakeTransport.finish("film", TransferResult.Network("Reset"))
+        h.settle()
+        // The temporary volume has 1 GiB free of 10 GiB (not room for 900 MiB more over the floor), the files' has 1 TiB.
+        h.platform.capacity = VolumeCapacity(available = 1L shl 30, total = 10L shl 30)
+        h.platform.putFilesOnAnotherVolume()
+
+        h.advance(2.seconds)
+
+        assertEquals(2, h.fakeTransport.started.size)
+        assertEquals(TaskStatus.RUNNING, h.callbacks.statuses.last().status)
+        assertTrue(h.fakeTransport.started.last().partPath.endsWith(".film.partial"))
+    }
+
+    @Test
+    fun aFileOnAnotherVolumeIsStillRefusedWhenThatVolumeIsFull() = downloadsTest { h ->
+        val downloader = h.start()
+        h.platform.putFilesOnAnotherVolume(available = 300L shl 20)
+
+        downloader.enqueue(task(retries = 5))
+        h.settle()
+
+        assertTrue(h.fakeTransport.started.isEmpty())
+        assertTrue(isStorageFullMessage(h.callbacks.statuses.last().exception?.description))
+    }
+
+    @Test
+    fun bytesAnEarlierRunLeftInTheTemporaryDirectoryAreResumedThere() = downloadsTest { h ->
+        val downloader = h.start()
+        downloader.enqueue(task())
+        h.settle()
+        writePart(h.fakeTransport.started.single(), 5000)
+        h.fakeTransport.progress("film", 5000, 9000)
+        h.fakeTransport.finish("film", TransferResult.Network("Reset"))
+        h.settle()
+        h.platform.putFilesOnAnotherVolume()
+
+        h.advance(2.seconds)
+
+        assertEquals(2, h.fakeTransport.started.size)
+        assertEquals(h.temp("film").toString(), h.fakeTransport.started.last().partPath)
+    }
+
+    @Test
+    fun cancellingATaskDeletesAPartBesideItsFile() = downloadsTest { h ->
+        val downloader = h.start()
+        h.platform.putFilesOnAnotherVolume()
+        val task = task()
+        downloader.enqueue(task)
+        h.settle()
+        val request = h.fakeTransport.started.single()
+        writePart(request, 5000)
+
+        downloader.cancelTasksWithIds(listOf("film"))
+        h.settle()
+
+        assertFalse(SystemFileSystem.exists(Path(request.partPath)))
+    }
+
     @Test
     fun aMissingFileIsNotFoundWithoutRetries() = downloadsTest { h ->
         val downloader = h.start()

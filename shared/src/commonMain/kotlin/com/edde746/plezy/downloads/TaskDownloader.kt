@@ -458,7 +458,7 @@ class TaskDownloader internal constructor(
                 createDirectories(Path(platform.tempDirectory)) && createDirectories(Path(filePath(task)).parent)
             }
             if (!created) return Outcome.Failed(TaskException.FileSystem("the download's directories can't be created"), retryable = true)
-            tempPath(id)
+            withContext(io) { partPath(task) }
         }
         var pending = attached
         var restarts = 0
@@ -540,6 +540,10 @@ class TaskDownloader internal constructor(
             }
         }
         if (moved == null) {
+            // A part beside the file is its own staging file: nothing to copy, and copying it onto itself would empty it.
+            if (Path(part) == stagingPath(target, stored.task.taskId)) {
+                return Outcome.Failed(TaskException.FileSystem("moving the file into place failed"), retryable = true)
+            }
             if (StorageFloor.refuses(platform.capacity(target.toString()), result.bytes)) return Outcome.Storage
             if (!withContext(io) { copyThenDelete(Path(part), target, stored.task.taskId) }) {
                 return Outcome.Failed(TaskException.FileSystem("moving the file into place failed"), retryable = true)
@@ -689,13 +693,38 @@ class TaskDownloader internal constructor(
     /** Whether [required] more bytes for [task] would leave its volumes below [StorageFloor]. */
     private suspend fun refused(part: String, task: DownloadTask, required: Long): Boolean = withContext(io) {
         if (isDocumentUri(part)) return@withContext StorageFloor.refuses(platform.documents?.capacity(part), required)
+        // A part beside the file shares its volume, so one check covers the transfer and the move.
+        if (part != tempPath(task.taskId)) return@withContext StorageFloor.refuses(platform.capacity(part), required)
         StorageFloor.refuses(platform.capacity(platform.tempDirectory), required) ||
             StorageFloor.refuses(platform.capacity(filePath(task)), required)
     }
 
     private fun tempPath(taskId: String): String = Path(platform.tempDirectory, tempName(taskId)).toString()
 
-    private fun part(stored: StoredTask): String = stored.documentUri ?: tempPath(stored.task.taskId)
+    /**
+     * Where a file task's bytes are written: its temporary file in [DownloadPlatform.tempDirectory], or, when the file
+     * belongs on another volume, beside it (named as [copyThenDelete]'s staging file). The bytes then never take room on
+     * the temporary directory's volume (Android: the app's internal storage, a few GB on a TV box that keeps downloads
+     * on an adopted drive), and the final move is a rename, not a copy that needs the file's size twice over.
+     *
+     * Two volumes are told apart by their total size, the one fact [DownloadPlatform.capacity] gives; volumes of one size
+     * count as one and keep today's temporary file. Bytes an earlier run left in the temporary directory stay where they
+     * are, so a download resumes across an update.
+     */
+    private fun partPath(task: DownloadTask): String {
+        val temp = tempPath(task.taskId)
+        if (fileSystem.exists(Path(temp))) return temp
+        val target = filePath(task)
+        val targetVolume = platform.capacity(target) ?: return temp
+        val tempVolume = platform.capacity(platform.tempDirectory) ?: return temp
+        return if (targetVolume.total != tempVolume.total) stagingPath(Path(target), task.taskId).toString() else temp
+    }
+
+    /** [partPath] for a stored task: a document task's document. */
+    private fun part(stored: StoredTask): String = stored.documentUri ?: partPath(stored.task)
+
+    /** A file's staging file beside it, while the bytes arrive or are copied in. */
+    private fun stagingPath(to: Path, taskId: String): Path = Path("$to.${DownloadNames.clean(taskId)}.partial")
 
     private fun partSize(part: String): Long? =
         if (isDocumentUri(part)) platform.documents?.size(part) else fileSystem.metadataOrNull(Path(part))?.size
@@ -715,8 +744,12 @@ class TaskDownloader internal constructor(
             platform.documents?.delete(document)
             return
         }
-        val temp = tempPath(stored.task.taskId)
-        (listOf("") + DownloadNames.PART_SIDECARS.map { it.removePrefix(DownloadNames.PART) }).forEach { delete(Path(temp + it)) }
+        val sidecars = listOf("") + DownloadNames.PART_SIDECARS.map { it.removePrefix(DownloadNames.PART) }
+        // Both places [partPath] chooses between: the bytes may have been started in the other before the setting changed.
+        val task = stored.task
+        listOf(tempPath(task.taskId), stagingPath(Path(filePath(task)), task.taskId).toString()).forEach { part ->
+            sidecars.forEach { delete(Path(part + it)) }
+        }
     }
 
     private fun delete(path: Path): Boolean = try {
@@ -741,7 +774,7 @@ class TaskDownloader internal constructor(
 
     /** Copies [from] to a staging file beside [to], renames that onto [to] and deletes [from]; false when it fails. */
     private fun copyThenDelete(from: Path, to: Path, taskId: String): Boolean {
-        val staging = Path("$to.${DownloadNames.clean(taskId)}.partial")
+        val staging = stagingPath(to, taskId)
         return try {
             fileSystem.source(from).buffered().use { source -> fileSystem.sink(staging).buffered().use { source.transferTo(it) } }
             fileSystem.atomicMove(staging, to)
