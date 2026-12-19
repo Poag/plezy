@@ -544,7 +544,7 @@ class TaskDownloader internal constructor(
             if (Path(part) == stagingPath(target, stored.task.taskId)) {
                 return Outcome.Failed(TaskException.FileSystem("moving the file into place failed"), retryable = true)
             }
-            if (StorageFloor.refuses(platform.capacity(target.toString()), result.bytes)) return Outcome.Storage
+            if (StorageFloor.refuses(withContext(io) { platform.capacity(target.toString()) }, result.bytes)) return Outcome.Storage
             if (!withContext(io) { copyThenDelete(Path(part), target, stored.task.taskId) }) {
                 return Outcome.Failed(TaskException.FileSystem("moving the file into place failed"), retryable = true)
             }
@@ -715,9 +715,15 @@ class TaskDownloader internal constructor(
         val temp = tempPath(task.taskId)
         if (fileSystem.exists(Path(temp))) return temp
         val target = filePath(task)
+        val staging = stagingPath(Path(target), task.taskId)
+        // Bytes already beside the file stay there, whatever the volumes measure now (a volume unmeasurable for a moment
+        // would otherwise restart the download in the temporary directory and strand them).
+        if (fileSystem.exists(staging)) return staging.toString()
+        // The suffix lengthens the file's name: past one path component's limit the part could not be created at all.
+        if (staging.name.encodeToByteArray().size > MAX_NAME_BYTES) return temp
         val targetVolume = platform.capacity(target) ?: return temp
         val tempVolume = platform.capacity(platform.tempDirectory) ?: return temp
-        return if (targetVolume.total != tempVolume.total) stagingPath(Path(target), task.taskId).toString() else temp
+        return if (targetVolume.total != tempVolume.total) staging.toString() else temp
     }
 
     /** [partPath] for a stored task: a document task's document. */
@@ -833,6 +839,9 @@ class TaskDownloader internal constructor(
         /** Tasks running at once, overall and per host (the holding queue's limits). */
         const val MAX_RUNNING = 1
         const val MAX_PER_HOST = 1
+
+        /** The longest file name, in bytes, the platforms' file systems take (ext4, APFS, NTFS in UTF-16 units: 255). */
+        const val MAX_NAME_BYTES = 255
 
         /** A task's progress is written to the database at most this often while it runs. */
         val PERSIST_INTERVAL: Duration = 2.seconds

@@ -65,7 +65,7 @@ class SyncRuleExecutorTest {
         metadata: Map<String, MediaItem> = emptyMap(),
         associated: MutableList<String> = mutableListOf(),
         queue: QueueSyncRuleDownload = { _, _, _ -> true },
-        remove: RemoveSyncRuleDownload = { _, _ -> },
+        remove: RemoveSyncRuleDownload = { _, _ -> true },
         force: Boolean = true,
     ) = executor.executeSyncRules(profileId, servers, downloads, metadata, { _, key -> associated += key }, queue, remove, isOffline = false, force = force)
 
@@ -439,7 +439,7 @@ class SyncRuleExecutorTest {
         // Links are recorded by the controller's associate callback; here, straight into the repository.
         suspend fun pass() = executor.executeSyncRules(
             "profile-a", Servers(client), downloads, emptyMap(), { r, key -> data.syncRules.linkDownload(r, key) }, queue,
-            { _, key -> removed += key; downloads -= key }, isOffline = false, force = true,
+            { _, key -> removed += key; downloads -= key; true }, isOffline = false, force = true,
         )
 
         pass()
@@ -464,7 +464,7 @@ class SyncRuleExecutorTest {
         val removed = mutableListOf<String>()
 
         executor.executeSingleRule(
-            "profile-a", cw.globalKey, Servers(client), downloads, emptyMap(), { _, _ -> }, { _, _, _ -> true }, { _, key -> removed += key }, isOffline = false,
+            "profile-a", cw.globalKey, Servers(client), downloads, emptyMap(), { _, _ -> }, { _, _, _ -> true }, { _, key -> removed += key; true }, isOffline = false,
         )
 
         assertTrue(removed.isEmpty())
@@ -495,7 +495,7 @@ class SyncRuleExecutorTest {
         data.syncRules.linkDownload(rule, "plex-machine:movie-1")
         fail = true
 
-        val results = run("profile-a", Servers(client), downloads = downloads, remove = { _, key -> removed += key })
+        val results = run("profile-a", Servers(client), downloads = downloads, remove = { _, key -> removed += key; true })
 
         assertTrue(results.isEmpty())
         assertTrue(removed.isEmpty())
@@ -515,7 +515,7 @@ class SyncRuleExecutorTest {
         val queued = mutableListOf<String>()
 
         hidingExecutor.executeSyncRules(
-            "profile-a", Servers(client), emptyMap(), emptyMap(), { _, _ -> }, { item, _, _ -> queued += item.id; true }, { _, _ -> }, isOffline = false, force = true,
+            "profile-a", Servers(client), emptyMap(), emptyMap(), { _, _ -> }, { item, _, _ -> queued += item.id; true }, { _, _ -> true }, isOffline = false, force = true,
         )
 
         assertEquals(listOf(setOf("lib-9")), seen)
@@ -532,6 +532,77 @@ class SyncRuleExecutorTest {
         run("profile-a", Servers(client), queue = { item, _, _ -> queued += item.id; true })
 
         assertTrue(queued.isEmpty())
+    }
+
+    @Test
+    fun aKeptContinueWatchingDownloadStaysLinkedForTheNextPass() = runTest {
+        val client = shelfClient({ emptyList() })
+        val rule = continueWatchingRule()
+        data.syncRules.linkDownload(rule, "plex-machine:movie-1")
+        var keep = true
+        val removed = mutableListOf<String>()
+        val remove: RemoveSyncRuleDownload = { _, key -> if (keep) false else { removed += key; true } }
+        val downloads = mapOf("plex-machine:movie-1" to DownloadedMediaStatus.COMPLETED)
+
+        // Playing, or the profile changed mid-pass: not removed, and still the rule's.
+        run("profile-a", Servers(client), downloads = downloads, remove = remove)
+        assertTrue(removed.isEmpty())
+        assertEquals(listOf("plex-machine:movie-1"), data.syncRules.linkedDownloadKeys(rule))
+
+        keep = false
+        run("profile-a", Servers(client), downloads = downloads, remove = remove)
+        assertEquals(listOf("plex-machine:movie-1"), removed)
+        assertEquals(emptyList(), data.syncRules.linkedDownloadKeys(rule))
+    }
+
+    @Test
+    fun aContinueWatchingRuleRetriesOnlyTheFailedDownloadsItQueued() = runTest {
+        val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE), item("movie-2", MediaKind.MOVIE)) })
+        val rule = continueWatchingRule()
+        data.syncRules.linkDownload(rule, "plex-machine:movie-2")
+        val queued = mutableListOf<String>()
+        val downloads = mapOf(
+            // Failed by hand before it reached the shelf: someone else's, never adopted.
+            "plex-machine:movie-1" to DownloadedMediaStatus.FAILED,
+            "plex-machine:movie-2" to DownloadedMediaStatus.FAILED,
+        )
+
+        run("profile-a", Servers(client), downloads = downloads, queue = { item, _, _ -> queued += item.id; true })
+
+        assertEquals(listOf("movie-2"), queued)
+    }
+
+    @Test
+    fun aContinueWatchingItemThatCannotBeQueuedDoesNotStopThePass() = runTest {
+        val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE), item("movie-2", MediaKind.MOVIE)) })
+        val rule = continueWatchingRule()
+        data.syncRules.linkDownload(rule, "plex-machine:gone")
+        val queued = mutableListOf<String>()
+        val removed = mutableListOf<String>()
+
+        val results = run(
+            "profile-a", Servers(client),
+            downloads = mapOf("plex-machine:gone" to DownloadedMediaStatus.COMPLETED),
+            queue = { item, _, _ -> if (item.id == "movie-1") error("metadata unavailable"); queued += item.id; true },
+            remove = { _, key -> removed += key; true },
+        )
+
+        assertEquals(listOf("movie-2"), queued)
+        assertEquals(listOf("plex-machine:gone"), removed)
+        assertEquals(1, results.single().queuedCount)
+        assertFalse(rule.globalKey in executor.failures.value)
+    }
+
+    @Test
+    fun failedQueueAttemptsCountTowardTheContinueWatchingCap() = runTest {
+        val shelf = (1..5).map { item("movie-$it", MediaKind.MOVIE) }
+        val client = shelfClient({ shelf })
+        continueWatchingRule()
+        val attempted = mutableListOf<String>()
+
+        run("profile-a", Servers(client), queue = { item, _, _ -> attempted += item.id; false })
+
+        assertEquals(listOf("movie-1", "movie-2", "movie-3"), attempted)
     }
 
     // endregion

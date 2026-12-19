@@ -685,6 +685,42 @@ class TaskDownloaderTest {
     }
 
     @Test
+    fun bytesBesideTheFileAreResumedThereWhenTheVolumesNoLongerMeasureApart() = downloadsTest { h ->
+        val downloader = h.start()
+        h.platform.putFilesOnAnotherVolume()
+        val task = task()
+        val beside = "${downloader.filePath(task)}.film.partial"
+        downloader.enqueue(task)
+        h.settle()
+        writePart(h.fakeTransport.started.single(), 5000)
+        h.fakeTransport.listener?.onResponse("film", "\"e1\"")
+        h.fakeTransport.progress("film", 5000, 9000)
+        h.settle()
+        h.fakeTransport.finish("film", TransferResult.Network("Reset"))
+        h.settle()
+        // Both volumes now read alike (a drive unmeasurable for a moment): the bytes already beside the file are kept.
+        h.platform.volumes.clear()
+
+        h.advance(2.seconds)
+
+        assertEquals(2, h.fakeTransport.started.size)
+        assertEquals(beside, h.fakeTransport.started.last().partPath)
+        assertEquals(5000L, h.fakeTransport.started.last().offset)
+    }
+
+    @Test
+    fun aNameTooLongForThePartSuffixKeepsUsingTheTemporaryFile() = downloadsTest { h ->
+        val downloader = h.start()
+        h.platform.putFilesOnAnotherVolume()
+
+        // 250 bytes is a valid name; with ".film.partial" it would not be.
+        downloader.enqueue(task().copy(filename = "a".repeat(246) + ".mkv"))
+        h.settle()
+
+        assertEquals(h.temp("film").toString(), h.fakeTransport.started.single().partPath)
+    }
+
+    @Test
     fun cancellingATaskDeletesAPartBesideItsFile() = downloadsTest { h ->
         val downloader = h.start()
         h.platform.putFilesOnAnotherVolume()

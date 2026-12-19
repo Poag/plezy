@@ -3,6 +3,7 @@ package com.edde746.plezy.data.downloads
 import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.data.Db
 import com.edde746.plezy.data.db.Sync_rules
+import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.buildProfileScopedKey
@@ -90,7 +91,7 @@ class SyncRuleRepository internal constructor(private val db: Db) {
     /** Every rule, or [profileId]'s, in creation order. */
     suspend fun rules(profileId: String? = null): List<SyncRule> = db.read {
         if (profileId == null) syncRuleQueries.selectAll().executeAsList() else syncRuleQueries.selectForProfile(profileId).executeAsList()
-    }.map { it.toModel() }
+    }.mapNotNull { it.toModelOrNull() }
 
     suspend fun rule(globalKey: String): SyncRule? =
         db.read { syncRuleQueries.selectByKey(globalKey).executeAsOneOrNull() }?.toModel()
@@ -174,7 +175,7 @@ class SyncRuleRepository internal constructor(private val db: Db) {
      * rules not linked yet, and every show and season rule (their links follow the downloads' parents).
      */
     suspend fun rulesNeedingLinks(profileId: String, serverId: ServerId): List<SyncRule> =
-        db.read { syncRuleQueries.selectNeedingLinks(profileId, serverId.value).executeAsList() }.map { it.toModel() }
+        db.read { syncRuleQueries.selectNeedingLinks(profileId, serverId.value).executeAsList() }.mapNotNull { it.toModelOrNull() }
 
     /** Records that [rule] covers the download [downloadGlobalKey]. */
     suspend fun linkDownload(rule: SyncRule, downloadGlobalKey: String) {
@@ -248,6 +249,17 @@ class SyncRuleRepository internal constructor(private val db: Db) {
     suspend fun clearAll() {
         db.write { q.syncRuleQueries.deleteAll() }
     }
+}
+
+/**
+ * [toModel], or null for a row whose target this build does not know (written by a newer build, then downgraded or
+ * restored from a backup): one such row must not stop every other rule from loading.
+ */
+private fun Sync_rules.toModelOrNull(): SyncRule? = if (SyncRuleTarget.entries.none { it.id == target_type }) {
+    Log.w("SyncRuleRepository") { "Skipping sync rule $global_key: unknown target '$target_type'" }
+    null
+} else {
+    toModel()
 }
 
 private fun Sync_rules.toModel() = SyncRule(

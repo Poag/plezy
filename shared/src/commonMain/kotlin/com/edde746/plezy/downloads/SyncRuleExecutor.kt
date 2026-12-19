@@ -40,10 +40,11 @@ typealias AssociateSyncRuleDownload = suspend (rule: SyncRule, downloadGlobalKey
 typealias QueueSyncRuleDownload = suspend (item: MediaItem, client: MediaBackend, config: DownloadVersionConfig) -> Boolean
 
 /**
- * Removes the download of [downloadGlobalKey] that [rule] queued and no longer covers. Only a Continue Watching rule
- * removes downloads: the other rules only ever top up.
+ * Removes the download of [downloadGlobalKey] that [rule] queued and no longer covers; false when it was kept (the item is
+ * playing, or the pass no longer belongs to the active profile), so the rule keeps its link and tries again next pass.
+ * Only a Continue Watching rule removes downloads: the other rules only ever top up.
  */
-typealias RemoveSyncRuleDownload = suspend (rule: SyncRule, downloadGlobalKey: String) -> Unit
+typealias RemoveSyncRuleDownload = suspend (rule: SyncRule, downloadGlobalKey: String) -> Boolean
 
 /** What one rule run queued: [queuedCount] downloads for the rule [globalKey], titled [title] when known. */
 data class SyncRuleResult(val globalKey: String, val title: String?, val queuedCount: Int)
@@ -322,14 +323,29 @@ class SyncRuleExecutor(
 
         // Items marked watched on this device are still on the server's shelf until the offline queue replays.
         val candidates = excludeLocallyWatched(shelf, serverId, rule.profileId, clientScopeId)
+        val linked = rules.linkedDownloadKeys(rule).toSet()
         val config = rule.versionConfig
         var queued = 0
+        var attempts = 0
         for (item in candidates) {
-            if (queued >= CONTINUE_WATCHING_MAX_QUEUE_PER_PASS) break
+            // Every attempt costs round trips, failed or not: the cap bounds the pass, not only what it adds.
+            if (attempts >= CONTINUE_WATCHING_MAX_QUEUE_PER_PASS) break
             val key = buildGlobalKey(serverId, item.id)
-            if (isActiveDownload(downloads[key])) continue
+            val status = downloads[key]
+            if (isActiveDownload(status)) continue
+            // A failed or cancelled download the rule did not queue is someone else's: never adopted, so never removed.
+            if (status != null && key !in linked) continue
+            attempts++
             val withServer = if (item.serverId != null) item else item.copy(serverId = rule.serverId)
-            val ok = queueSingleDownload(withServer, client, config)
+            val ok = try {
+                queueSingleDownload(withServer, client, config)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // One item that can't be queued must not stop the rest of the shelf, or the removals below.
+                Log.w(TAG, e) { "Sync rule ${rule.globalKey}: queueing ${item.title ?: item.id} failed" }
+                false
+            }
             associateDownload(rule, key)
             if (ok) {
                 queued++
@@ -337,13 +353,14 @@ class SyncRuleExecutor(
             }
         }
 
-        val dropped = rules.linkedDownloadKeys(rule).filter { it !in shelfKeys }
+        val dropped = linked.filter { it !in shelfKeys }
         var removed = 0
         if (dropped.isNotEmpty()) {
             val exclusive = rules.exclusiveDownloadKeys(rule).toSet()
             for (key in dropped) {
                 if (key in exclusive) {
-                    removeDownload(rule, key)
+                    // Kept (playing, or the profile changed mid-pass): still this rule's, so the link stays for next pass.
+                    if (!removeDownload(rule, key)) continue
                     removed++
                     Log.i(TAG) { "Sync rule ${rule.globalKey}: removed $key, left Continue Watching" }
                 }

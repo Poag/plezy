@@ -1880,9 +1880,15 @@ class DownloadsController internal constructor(
             isCurrent(ownership) &&
                 queueSingleDownload(item, client, ownership, config.mediaIndex, config, context, config.quality, automatic = true)
         }
-        // A Continue Watching rule drops the downloads of items that left the shelf; a profile switch mid-pass stops it.
+        // A Continue Watching rule drops the downloads of items that left the shelf; a profile switch mid-pass stops it,
+        // and the item playing now is kept until a later pass (it leaves the shelf as its last minutes play).
         val removeLeft: RemoveSyncRuleDownload = { _, key ->
-            if (isCurrent(ownership)) deleteDownload(key, notify = true, generation = ownership.generation)
+            if (!isCurrent(ownership) || key == playingItemKey()) {
+                false
+            } else {
+                deleteDownload(key, notify = true, generation = ownership.generation)
+                true
+            }
         }
         val results = if (singleKey != null) {
             listOfNotNull(
