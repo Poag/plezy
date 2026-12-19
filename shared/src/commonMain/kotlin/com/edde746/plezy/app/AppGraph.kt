@@ -106,8 +106,8 @@ class AppGraph internal constructor(
     internal val buildLabel: String = appVersion,
     /** Where the cloud backup lives on this platform ([com.edde746.plezy.cloudbackup.CloudBackupStore]); null where there is none. */
     internal val cloudBackupStore: com.edde746.plezy.cloudbackup.CloudBackupStore? = null,
-    /** This start is the first of an install whose data came from a backup ([com.edde746.plezy.cloudbackup.RestoredInstallCleanup]). Android only. */
-    internal val restoredInstall: Boolean = false,
+    /** Tells whether this start is the first after a restore ([com.edde746.plezy.cloudbackup.RestoredInstallCleanup]). Android only. */
+    internal val restoreMarker: com.edde746.plezy.cloudbackup.RestoreMarker? = null,
 ) : AutoCloseable {
     constructor(
         database: DatabaseFactory,

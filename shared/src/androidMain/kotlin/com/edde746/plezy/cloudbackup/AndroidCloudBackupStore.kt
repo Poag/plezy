@@ -68,22 +68,20 @@ class AndroidCloudBackupStore internal constructor(private val directory: File) 
 }
 
 /**
- * Whether this start is the first of an install whose data came from a backup. [Context.getNoBackupFilesDir] is never
- * backed up or transferred, so a marker kept there is missing exactly when the database arrived from elsewhere or the
- * app is new; [RestoredInstallCleanup] tells those apart by the form factor the database records.
+ * [RestoreMarker] on Android. [Context.getNoBackupFilesDir] is never backed up or transferred, so the marker kept there
+ * is missing exactly when the database arrived from elsewhere or the app is new; [RestoredInstallCleanup] tells those
+ * apart by the form factor the database records. Written only once the cleanup ran ([markHandled]).
  */
-class AndroidRestoreMarker(context: Context) {
+class AndroidRestoreMarker(context: Context) : RestoreMarker {
     private val marker = File((context.applicationContext ?: context).noBackupFilesDir, "install_marker")
 
-    /** True once per install: the start that finds no marker, which it then writes. */
-    fun consumeFirstStart(): Boolean {
-        if (marker.exists()) return false
-        return try {
+    override fun isRestored(): Boolean = !marker.exists()
+
+    override fun markHandled() {
+        try {
             marker.createNewFile()
-            true
         } catch (e: IOException) {
-            // Unwritable: treat as no restore, so settings are never dropped on a guess.
-            false
+            // Unwritable: the next start cleans up again, which a database already cleaned up survives unchanged.
         }
     }
 }

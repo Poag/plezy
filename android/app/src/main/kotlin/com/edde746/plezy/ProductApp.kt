@@ -54,7 +54,7 @@ internal class ProductApp(
         buildLabel = "$version+${PackageInfoCompat.getLongVersionCode(context.packageManager.getPackageInfo(context.packageName, 0))}",
         // UNBUILT: no Android SDK here. The opt-in cloud backup's file, and whether this start is the first after a restore.
         cloudBackupStore = AndroidCloudBackupStore(context),
-        restoredInstall = AndroidRestoreMarker(context).consumeFirstStart(),
+        restoreMarker = AndroidRestoreMarker(context),
     ).also { boot ->
         network.tell(boot)
         // The APK is the same on phones and TVs, and so is its channel.

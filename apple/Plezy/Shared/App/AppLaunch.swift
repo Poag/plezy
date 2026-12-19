@@ -263,7 +263,7 @@ final class AppLaunch {
                     buildLabel: buildLabel,
                     // The opt-in cloud backup's store: iCloud key-value storage. Off until the user turns it on.
                     cloudBackupStore: KvsCloudBackupStore(),
-                    restoredInstall: false
+                    restoreMarker: nil
                 ))
             } catch {
                 // The only exception the core declares: anything else ends the process as a crash.

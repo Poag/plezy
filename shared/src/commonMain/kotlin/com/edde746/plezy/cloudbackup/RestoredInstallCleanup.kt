@@ -6,6 +6,15 @@ import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.Portability
 
 /**
+ * Whether this start is the first of an install whose data came from a backup, kept outside the backup set. The cleanup
+ * marks it handled only after it ran, so a start that dies before then is cleaned up at the next one.
+ */
+interface RestoreMarker {
+    fun isRestored(): Boolean
+    fun markHandled()
+}
+
+/**
  * The first start after Android's Auto Backup restored the app's database onto a device. The database carries the old
  * device's settings, so this drops what only made sense there: the custom download folder, and, when the form factor
  * differs, every setting of [Portability.SAME_FORM_FACTOR]. Nothing here reads or writes the cloud backup.
