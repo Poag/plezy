@@ -492,6 +492,20 @@ private fun ChromeContent(app: AppSession) {
         LaunchedEffect(app) { app.musicScreens.messages.collect { app.notify(it.text, it.error) } }
         notice?.let { TimedToast(it.text, "app.notice", app::noticeShown, Modifier.align(Alignment.BottomCenter).padding(16.dp).padding(bottom = 72.dp), isError = it.isError) }
         MediaMenuHost(app.mediaActions.menu, menuAnchor, Modifier.fillMaxSize())
+        // A cloud backup waits and this device has none on: offer to review it (Settings does the restore).
+        val restoreOffer by app.cloudRestoreOffer.collectAsState()
+        if (restoreOffer != null) {
+            ConfirmDialog(
+                com.edde746.plezy.cloudbackup.CloudRestoreOffer.title,
+                com.edde746.plezy.cloudbackup.CloudRestoreOffer.message,
+                com.edde746.plezy.cloudbackup.CloudRestoreOffer.review,
+                onConfirm = app::reviewCloudRestoreOffer,
+                onCancel = app::declineCloudRestoreOffer,
+                probe = "cloudbackup.offer",
+                destructive = false,
+                cancelLabel = com.edde746.plezy.cloudbackup.CloudRestoreOffer.later,
+            )
+        }
         // The rating sheet an item menu's Rate opened.
         app.ratingSheet.collectAsState().value?.let { RatingSheet(it.store, it.backend, onDismiss = app::closeRatingSheet) }
         // An item menu's Quick Tag and Unmatch, over the screen the menu opened on.

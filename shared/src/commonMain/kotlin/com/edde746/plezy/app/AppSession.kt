@@ -181,6 +181,7 @@ import com.edde746.plezy.profiles.resolveActivePlexIdentity
 import com.edde746.plezy.profiles.resolveActivePlexToken
 import com.edde746.plezy.profiles.profileUserScope
 import com.edde746.plezy.cloudbackup.CloudBackupController
+import com.edde746.plezy.cloudbackup.CloudRestoreOffer
 import com.edde746.plezy.cloudbackup.CloudBackupService
 import com.edde746.plezy.presentation.settings.SettingsFacts
 import com.edde746.plezy.seerr.SeerrAccounts
@@ -1729,6 +1730,31 @@ class AppSession(
             graph.data.deviceSettings.observe(AppSettings.all.filter { it.policy.export }),
             graph.foreground,
         ).also { it.start() }
+    }
+
+    /**
+     * Whether to ask "A cloud backup is available. Restore from it?": a copy waits in the cloud, the backup is off here,
+     * and a profile is active and bound (the restore needs one). The UIs draw [CloudRestoreOffer] over the app; Not now
+     * and Review both stop the offer for that copy ([declineCloudRestoreOffer], [reviewCloudRestoreOffer]).
+     */
+    val cloudRestoreOffer: StateFlow<CloudRestoreOffer?> = run {
+        val cloud = cloudBackup
+        if (cloud == null) {
+            MutableStateFlow(null)
+        } else {
+            fun shown() = CloudRestoreOffer.takeIf { cloud.offer.value != null && profiles.active.value != null && !profiles.bindState.value.unsettled }
+            combine(cloud.offer, profiles.active, profiles.bindState) { _, _, _ -> shown() }.stateIn(scope, SharingStarted.Eagerly, shown())
+        }
+    }
+
+    fun declineCloudRestoreOffer() {
+        cloudBackup?.dismissOffer()
+    }
+
+    /** Yes: the offer is done and Settings opens, where Restore Now asks for the PIN and shows what would change. */
+    fun reviewCloudRestoreOffer() {
+        cloudBackup?.dismissOffer()
+        shell.select(TopLevelDestination.SETTINGS)
     }
 
     val settings: SettingsStores = SettingsStores(graph, platform, SessionSettings(), scope, externalPlayers = externalPlayers)

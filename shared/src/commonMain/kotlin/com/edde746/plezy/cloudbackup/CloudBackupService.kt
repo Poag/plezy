@@ -115,8 +115,33 @@ class CloudBackupService internal constructor(
         return true
     }
 
+    /**
+     * The id of a cloud copy worth offering to restore at startup: one is there (sealed under any key), the backup is
+     * off on this device, the account has the storage, and the user hasn't declined this copy's lineage or turned the
+     * backup off while it was the one in the cloud. Null otherwise. The id is the copy's salt, so a newer copy of the
+     * same lineage isn't offered again after a "not now"; a copy under a new PIN is.
+     */
+    suspend fun pendingOffer(): String? {
+        if (isEnabled() || store.availability() != CloudAvailability.AVAILABLE) return null
+        val id = currentCopyId() ?: return null
+        return id.takeIf { it != settings.value(AppSettings.cloudBackupOfferDismissed) }
+    }
+
+    /** The user declined the offer of [id]: it isn't made again. */
+    suspend fun dismissOffer(id: String) = settings.set(AppSettings.cloudBackupOfferDismissed, id)
+
+    private suspend fun currentCopyId(): String? = try {
+        store.read()?.let(BackupSeal::header)?.takeIf { it.version == 1 }?.salt?.joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: CloudBackupStoreException) {
+        null
+    }
+
     /** Turns it off, and removes the cloud copy when [deleteCloudCopy]. The local key goes either way. */
     suspend fun disable(deleteCloudCopy: Boolean): CloudBackupStoreException.Kind? {
+        // A copy this device just stopped backing up to is not news to it: no offer to restore it.
+        currentCopyId()?.let { settings.set(AppSettings.cloudBackupOfferDismissed, it) }
         settings.set(AppSettings.cloudBackupEnabled, false)
         secrets.delete(KEY_SECRET)
         settings.set(AppSettings.cloudBackupLastSeenAt, null)
