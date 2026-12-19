@@ -220,6 +220,11 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         CODE_SIGN_ENTITLEMENTS: Plezy/Shared/Plezy-iOS.entitlements
+    # The iCloud capability for the cloud backup's key-value store (the entitlement is in the entitlements file).
+    attributes:
+      SystemCapabilities:
+        com.apple.iCloud:
+          enabled: 1
     scheme:
       testTargets: [Plezy-iOS-UITests]
 
@@ -261,6 +266,11 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: Apple Development
         CODE_SIGN_ENTITLEMENTS: Plezy/Shared/Plezy-tvOS.entitlements
+    # The iCloud capability for the cloud backup's key-value store (the entitlement is in the entitlements file).
+    attributes:
+      SystemCapabilities:
+        com.apple.iCloud:
+          enabled: 1
     scheme:
       testTargets: [Plezy-tvOS-UITests]
 

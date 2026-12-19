@@ -1,6 +1,7 @@
 package com.edde746.plezy.presentation.settings
 
 import com.edde746.plezy.cast.CastPeerInfo
+import com.edde746.plezy.cloudbackup.MemoryCloudBackupStore
 import com.edde746.plezy.presentation.cast.CastDeviceKind
 import com.edde746.plezy.data.settings.DeviceSetting
 import com.edde746.plezy.model.AccountPreferenceTarget
@@ -103,16 +104,27 @@ class HubPageTest {
     }
 
     @Test
-    fun appleTvHasNoDownloadsBackupOrUpdates() = runTest {
+    fun appleTvHasNoDownloadsOrUpdatesAndNoBackupGroupWithoutACloudStore() = runTest {
         val fixture = settingsFixture(SettingsPlatform(os = "tvOS", isTv = true, formFactor = FormFactor.TV, appleTv = true, hasFileDialogs = false))
         val hub = fixture.page(SettingsPageId.HUB)
         runCurrent()
         val groups = hub.state.groups.map { it.id }
         assertFalse("downloads" in groups)
-        assertFalse("backup" in groups)
+        assertFalse("backup" in groups, "no file dialogs and no cloud store: nothing to back up to")
         assertFalse("updates" in groups)
         assertFalse(hub.has(Hub.MANAGE_LIBRARIES))
         assertFalse(hub.has(Hub.VIDEO_PLAYER_CONTROLS))
+    }
+
+    @Test
+    fun appleTvWithACloudStoreHasABackupGroupOfTheCloudRowsOnly() = runTest {
+        val fixture = settingsFixture(SettingsPlatform(os = "tvOS", isTv = true, formFactor = FormFactor.TV, appleTv = true, hasFileDialogs = false))
+        fixture.installCloud(MemoryCloudBackupStore(), FormFactor.TV)
+        val hub = fixture.page(SettingsPageId.HUB)
+        runCurrent()
+        assertEquals(listOf(Hub.CLOUD_ENABLE, Hub.CLOUD_RESTORE), hub.state.groups.single { it.id == "backup" }.rows.map { it.id })
+        assertFalse(hub.has(Hub.EXPORT_SETTINGS))
+        assertFalse(hub.has(Hub.IMPORT_SETTINGS))
     }
 
     @Test

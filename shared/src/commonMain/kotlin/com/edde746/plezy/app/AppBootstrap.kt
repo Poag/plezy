@@ -108,6 +108,10 @@ class AppBootstrap private constructor(
          *   (Apple TV).
          * @param buildLabel the build as a failed start's record names it ([StartupFailureRecord.appVersion]):
          *   `version+build`, as [appVersion] where the platform has no build number.
+         * @param cloudBackupStore where the cloud backup lives (iCloud key-value storage, a file Android's Auto Backup
+         *   carries); null where the platform has none: the Backup group then offers only the settings file.
+         * @param restoredInstall Android: this start found no marker outside the backup set, so the data came from a
+         *   backup ([com.edde746.plezy.cloudbackup.RestoredInstallCleanup]).
          * @throws StartupFailedException when the core can't be built: its record is kept for the next start, and the
          *   platform shows the startup failure screen, whose Retry calls this again.
          */
@@ -122,8 +126,11 @@ class AppBootstrap private constructor(
             earlierRelease: EarlierReleaseLocations? = null,
             downloadTempDirectory: String? = null,
             buildLabel: String = appVersion,
+            cloudBackupStore: com.edde746.plezy.cloudbackup.CloudBackupStore? = null,
+            restoredInstall: Boolean = false,
         ): AppBootstrap = product(
             database.filesDirectory(), secrets, flavor, appVersion, development, earlierRelease, downloadTempDirectory, buildLabel,
+            cloudBackupStore, restoredInstall,
         ) {
             val data = LocalData(database) { startup.begin(StartupStep.MIGRATION) }
             // Its schema is checked here too, before anything reads it; Android's opens in RootSession, off the main
@@ -165,6 +172,8 @@ class AppBootstrap private constructor(
             earlierRelease: EarlierReleaseLocations?,
             downloadTempDirectory: String?,
             buildLabel: String = appVersion,
+            cloudBackupStore: com.edde746.plezy.cloudbackup.CloudBackupStore? = null,
+            restoredInstall: Boolean = false,
             openDatabase: suspend () -> LocalData,
         ): AppBootstrap {
             SystemInputs.requireReported()
@@ -187,7 +196,7 @@ class AppBootstrap private constructor(
                     AppGraph(
                         data, secrets, flavor, appVersion, http, MainScope() + failures, Clock.System, filesDirectory,
                         earlierRelease = earlierRelease, downloadTempDirectory = downloadTempDirectory, development = development,
-                        buildLabel = buildLabel,
+                        buildLabel = buildLabel, cloudBackupStore = cloudBackupStore, restoredInstall = restoredInstall,
                     )
                 }
                 return AppBootstrap(graph, failures)

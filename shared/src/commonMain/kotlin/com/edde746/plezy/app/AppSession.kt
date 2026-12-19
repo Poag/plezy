@@ -180,6 +180,9 @@ import com.edde746.plezy.profiles.plexAccount
 import com.edde746.plezy.profiles.resolveActivePlexIdentity
 import com.edde746.plezy.profiles.resolveActivePlexToken
 import com.edde746.plezy.profiles.profileUserScope
+import com.edde746.plezy.cloudbackup.CloudBackupController
+import com.edde746.plezy.cloudbackup.CloudBackupService
+import com.edde746.plezy.presentation.settings.SettingsFacts
 import com.edde746.plezy.seerr.SeerrAccounts
 import com.edde746.plezy.servers.DownloadedWatchItem
 import com.edde746.plezy.servers.MediaBrowserServerClient
@@ -1704,6 +1707,30 @@ class AppSession(
     fun castPeerSender(device: CastPeerInfo, discovery: CastDiscovery): CastSender = cast.peerSender(device, discovery)
 
     /** The settings pages' stores. */
+    /**
+     * The cloud backup (opt-in, off until the user turns it on in Settings): null where the platform has no store.
+     * It backs up half a minute after an exported setting changes and as the app goes to the background.
+     */
+    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+    private val cloudBackup: CloudBackupController? = graph.cloudBackupStore?.let { store ->
+        val os = SettingsFacts.osOf(platform.device)
+        val exportedAs = when (os) {
+            DevicePlatform.ANDROID_TV -> DevicePlatform.ANDROID
+            DevicePlatform.IPADOS, DevicePlatform.TVOS -> DevicePlatform.IOS
+            else -> os
+        }
+        CloudBackupController(
+            CloudBackupService.create(
+                graph.data, store, graph.secrets, graph.appVersion, exportedAs, platform.formFactor,
+                { graph.clock.now() }, { kotlin.uuid.Uuid.random().toString() },
+            ),
+            scope,
+            { servers.profiles.active.value?.id?.let(::profileUserScope) },
+            graph.data.deviceSettings.observe(AppSettings.all.filter { it.policy.export }),
+            graph.foreground,
+        ).also { it.start() }
+    }
+
     val settings: SettingsStores = SettingsStores(graph, platform, SessionSettings(), scope, externalPlayers = externalPlayers)
 
     /** Opens the web link [url] outside the app ([AppPlatform.openUrl]); any other link is dropped. */
@@ -1920,6 +1947,7 @@ class AppSession(
 
     /** What the settings pages read of this session: the libraries, the profiles and their accounts. */
     private inner class SessionSettings : SettingsSession {
+        override val cloudBackup: CloudBackupController? get() = this@AppSession.cloudBackup
         override val perks: StateFlow<ThemePerks> = supporter.unlocked
             .map { ThemePerks(available = supporter.available, unlocked = it) }
             .stateIn(scope, SharingStarted.Eagerly, ThemePerks(available = supporter.available, unlocked = supporter.unlocked.value))

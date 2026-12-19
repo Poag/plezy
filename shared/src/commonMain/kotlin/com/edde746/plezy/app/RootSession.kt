@@ -209,6 +209,15 @@ class RootSession(
             return null
         }
         StartupMarks.mark(StartupMark.DATABASE_READY)
+        // After a restore the database carries the old device's download folder and, from another form factor, its
+        // device-class settings. Before anything reads them.
+        try {
+            com.edde746.plezy.cloudbackup.RestoredInstallCleanup(graph.data.deviceSettings, platform.formFactor).run(graph.restoredInstall)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "cleaning up after a restore failed" }
+        }
         readStartupAppearance()
         graph.earlierRelease?.let { locations ->
             try {

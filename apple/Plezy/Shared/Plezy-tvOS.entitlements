@@ -5,6 +5,8 @@ The tvOS app's entitlements (project.yml): the App Group group.com.edde746.plezy
 (../../TopShelf/TopShelf.entitlements), where the app writes the shelf's payload (TopShelfPublisher). A profile carries
 the group only once team G88U5B5783 has registered it and enabled it on the App IDs com.edde746.plezy and
 com.edde746.plezy.TopShelfExtension; simulator builds need no profile.
+The iCloud key-value store (KvsCloudBackupStore) holds the opt-in cloud backup: the App ID com.edde746.plezy needs the
+iCloud capability too (the same App ID as the iOS app's, so one registration serves both).
 -->
 <plist version="1.0">
 <dict>
@@ -12,5 +14,7 @@ com.edde746.plezy.TopShelfExtension; simulator builds need no profile.
 	<array>
 		<string>group.com.edde746.plezy</string>
 	</array>
+	<key>com.apple.developer.ubiquity-kvstore-identifier</key>
+	<string>$(TeamIdentifierPrefix)$(CFBundleIdentifier)</string>
 </dict>
 </plist>

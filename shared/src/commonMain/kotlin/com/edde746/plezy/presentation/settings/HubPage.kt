@@ -5,6 +5,15 @@ import com.edde746.plezy.presentation.cast.CastDeviceKind
 import com.edde746.plezy.app.AppGraph
 import com.edde746.plezy.app.DevicePlatform
 import com.edde746.plezy.data.settings.DeviceSetting
+import com.edde746.plezy.cloudbackup.BackupOutcome
+import com.edde746.plezy.cloudbackup.BackupSeal
+import com.edde746.plezy.cloudbackup.CloudAvailability
+import com.edde746.plezy.cloudbackup.CloudBackupController
+import com.edde746.plezy.cloudbackup.CloudBackupStatus
+import com.edde746.plezy.cloudbackup.RemoteState
+import com.edde746.plezy.cloudbackup.RestoreOutcome
+import com.edde746.plezy.cloudbackup.RestoreOutcomeOrPreview
+import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.presentation.theme.AppTheme
 import com.edde746.plezy.presentation.theme.Palette
@@ -55,8 +64,14 @@ internal class HubPage(
     private var update: ReleaseUpdate? = null
     private var accountsRead: Job? = null
     private var castSenders: List<CastPeerInfo> = emptyList()
+    private val cloud: CloudBackupController? = session.cloudBackup
+    private var cloudStatus = cloud?.status?.value ?: CloudBackupStatus()
 
     init {
+        cloud?.let { controller ->
+            follow(controller.status) { cloudStatus = it }
+            scope.launch { controller.refresh() }
+        }
         follow(facts) {}
         follow(session.hasLibraries) { hasLibraries = it }
         follow(session.profiles) { profiles = it }
@@ -98,7 +113,7 @@ internal class HubPage(
             SettingsGroup("casting", T.cast.settings.group, castingRows(rows, facts)),
             SettingsGroup("advanced", T.settings.advanced, advancedRows(rows)),
             updates?.takeIf { it.available }?.let { SettingsGroup("updates", T.settings.updates, updateRows(rows, it)) },
-            if (facts.hasFileDialogs) SettingsGroup("backup", T.settings.backup, backupRows(rows)) else null,
+            if (facts.hasFileDialogs || cloud != null) SettingsGroup("backup", T.settings.backup, backupRows(rows, facts)) else null,
             SettingsGroup("about", null, listOf(rows.page(ABOUT, T.settings.about, T.settings.aboutDescription, SettingIcon.INFO, SettingsPageId.ABOUT))),
         )
     }
@@ -327,7 +342,146 @@ internal class HubPage(
 
     private fun ReleaseUpdate.event() = SettingsEvent.UpdateAvailable(latestVersion, releaseNotes.ifBlank { null }, releaseUrl)
 
-    private fun backupRows(rows: Rows): List<SettingRow> = listOf(
+
+    /**
+     * Cloud Backup: off until the user gives a PIN; then Back Up Now, Restore Now and the two ways to turn it off. The
+     * PIN is typed in the text dialog and never shown in a row (the rows' value is empty) or kept.
+     */
+    private fun cloudRows(rows: Rows, cloud: CloudBackupController): List<SettingRow> {
+        val status = cloudStatus
+        val pinCheck = { typed: String -> if (BackupSeal.isAcceptablePin(typed)) null else T.settings.cloudBackupPinInvalid }
+        val restore = rows.text(
+            CLOUD_RESTORE, T.settings.cloudBackupRestore, restoreCaption(status), "", T.settings.cloudBackupPinField,
+            T.settings.cloudBackupRestorePinHint, null, SettingIcon.DOWNLOAD,
+            check = { typed -> if (typed.isEmpty()) null else pinCheck(typed) },
+        ) { typed ->
+            scope.launch { guarded("previewing the cloud backup") { previewRestore(cloud, typed.ifEmpty { null }) } }
+            null
+        }
+        if (!status.enabled) {
+            return listOf(
+                rows.text(
+                    CLOUD_ENABLE, T.settings.cloudBackupTurnOn, offCaption(status), "", T.settings.cloudBackupPinField,
+                    T.settings.cloudBackupPinHint, null, SettingIcon.UPLOAD, check = pinCheck,
+                ) { pin ->
+                    scope.launch {
+                        guarded("turning on the cloud backup") { cloud.enable(pin) }
+                        reportBackup(cloud.status.value.lastOutcome)
+                    }
+                    null
+                },
+                restore,
+            )
+        }
+        val conflict = status.lastOutcome as? BackupOutcome.Conflict
+        return listOfNotNull(
+            rows.link(CLOUD_BACKUP_NOW, T.settings.cloudBackupBackUpNow, backupCaption(status), SettingIcon.UPLOAD, busy = status.working) {
+                scope.launch { reportBackup(guardedBackup(cloud, overwrite = false)) }
+            },
+            conflict?.let {
+                rows.link(CLOUD_OVERWRITE, T.settings.cloudBackupOverwrite, T.settings.cloudBackupConflict, SettingIcon.SYNC_PROBLEM, destructive = true, subtitleLines = 3) {
+                    confirmFirst(CLOUD_OVERWRITE, T.settings.cloudBackupOverwrite, T.settings.cloudBackupOverwriteConfirm, T.settings.cloudBackupOverwrite, destructive = true) {
+                        scope.launch { reportBackup(guardedBackup(cloud, overwrite = true)) }
+                    }
+                }
+            },
+            restore,
+            rows.link(CLOUD_TURN_OFF, T.settings.cloudBackupTurnOff, T.settings.cloudBackupTurnOffDescription, SettingIcon.CLOUD_OFF) {
+                scope.launch { guarded("turning off the cloud backup") { cloud.disable(deleteCloudCopy = false) } }
+            },
+            rows.link(CLOUD_TURN_OFF_DELETE, T.settings.cloudBackupTurnOffDelete, null, SettingIcon.DELETE_SWEEP, destructive = true) {
+                confirmFirst(CLOUD_TURN_OFF_DELETE, T.settings.cloudBackupTurnOffDelete, T.settings.cloudBackupTurnOffDeleteConfirm, T.settings.cloudBackupTurnOffDelete, destructive = true) {
+                    scope.launch {
+                        guarded("turning off the cloud backup") {
+                            if (cloud.disable(deleteCloudCopy = true) != null) message(T.settings.cloudBackupDeleteFailed, error = true)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    private suspend fun guardedBackup(cloud: CloudBackupController, overwrite: Boolean): BackupOutcome? {
+        var outcome: BackupOutcome? = null
+        guarded("backing up to the cloud") { outcome = cloud.backup(overwrite) }
+        return outcome
+    }
+
+    private fun reportBackup(outcome: BackupOutcome?) {
+        when (outcome) {
+            is BackupOutcome.Saved -> message(T.settings.cloudBackupSaved)
+            is BackupOutcome.Conflict, null, BackupOutcome.NotEnabled -> Unit
+            BackupOutcome.RemoteLocked -> message(T.settings.cloudBackupLocked, error = true)
+            is BackupOutcome.Unavailable -> message(unavailableText(outcome.availability), error = true)
+            is BackupOutcome.Failed -> message(T.settings.cloudBackupFailed, error = true)
+        }
+    }
+
+    private fun unavailableText(availability: CloudAvailability) =
+        if (availability == CloudAvailability.DISABLED_BY_ACCOUNT) T.settings.cloudBackupAccountOff else T.settings.cloudBackupUnavailable
+
+    /** The preview, then the user's yes, then the restore: nothing is applied before the confirm. */
+    private suspend fun previewRestore(cloud: CloudBackupController, pin: String?) {
+        when (val preview = cloud.previewRestore(pin)) {
+            is RestoreOutcomeOrPreview.Ready -> {
+                val p = preview.preview
+                val message = T.settings.cloudBackupRestoreConfirm(
+                    p.settings.willChange.toString(), p.settings.keptForDevice.toString(), p.remote.layout.profiles.size.toString(),
+                    p.remote.layout.connections.size.toString(),
+                )
+                confirmFirst(CLOUD_RESTORE, T.settings.cloudBackupRestore, message, T.settings.cloudBackupRestore, destructive = false) {
+                    scope.launch { guarded("restoring the cloud backup") { restore(cloud, pin) } }
+                }
+            }
+            is RestoreOutcomeOrPreview.Not -> message(restoreFailure(preview.reason), error = true)
+        }
+    }
+
+    private suspend fun restore(cloud: CloudBackupController, pin: String?) {
+        when (val outcome = cloud.restore(pin)) {
+            is RestoreOutcome.Restored -> {
+                guarded("reloading the libraries") { session.reloadLibraries() }
+                message(T.settings.cloudBackupRestoreDone)
+            }
+            else -> message(restoreFailure(outcome), error = true)
+        }
+    }
+
+    private fun restoreFailure(outcome: RestoreOutcome): String = when (outcome) {
+        RestoreOutcome.NothingToRestore -> T.settings.cloudBackupRestoreNothing
+        RestoreOutcome.NeedsPin -> T.settings.cloudBackupRestoreNeedsPin
+        RestoreOutcome.WrongPin -> T.settings.cloudBackupRestoreWrongPin
+        RestoreOutcome.Unreadable, RestoreOutcome.NewerFormat -> T.settings.cloudBackupRestoreUnreadable
+        RestoreOutcome.NoActiveProfile -> T.settings.cloudBackupRestoreNoUser
+        is RestoreOutcome.Unavailable -> unavailableText(outcome.availability)
+        is RestoreOutcome.Failed -> T.settings.cloudBackupFailed
+        is RestoreOutcome.Restored -> T.settings.cloudBackupRestoreDone
+    }
+
+    private fun offCaption(status: CloudBackupStatus): String =
+        if (status.availability == CloudAvailability.AVAILABLE) T.settings.cloudBackupOff else unavailableText(status.availability)
+
+    private fun backupCaption(status: CloudBackupStatus): String {
+        val at = status.lastBackupAt ?: return T.settings.cloudBackupNoBackupYet
+        val (year, month, day) = localDate(at.toEpochMilliseconds())
+        return T.settings.cloudBackupLastBackup("$year-${month.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}")
+    }
+
+    private fun restoreCaption(status: CloudBackupStatus): String {
+        val remote = (status.remote as? RemoteState.Readable)?.info ?: return T.settings.cloudBackupRestoreDescription
+        val device = when (remote.formFactor) {
+            FormFactor.TV.name -> T.settings.cloudBackupDeviceTv
+            FormFactor.DESKTOP.name -> T.settings.cloudBackupDeviceDesktop
+            else -> T.settings.cloudBackupDeviceHandheld
+        }
+        val (year, month, day) = localDate(remote.writtenAt.toEpochMilliseconds())
+        return T.settings.cloudBackupRestoreAvailable(device, "$year-${month.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}")
+    }
+
+    private fun backupRows(rows: Rows, facts: SettingsFacts): List<SettingRow> =
+        (if (facts.hasFileDialogs) fileBackupRows(rows) else emptyList()) + (cloud?.let { cloudRows(rows, it) } ?: emptyList())
+
+    private fun fileBackupRows(rows: Rows): List<SettingRow> = listOf(
         rows.link(EXPORT_SETTINGS, T.settings.exportSettings, T.settings.exportSettingsDescription, SettingIcon.UPLOAD) { export() },
         rows.link(IMPORT_SETTINGS, T.settings.importSettings, T.settings.importSettingsDescription, SettingIcon.DOWNLOAD) {
             confirmFirst(IMPORT_SETTINGS, T.settings.importSettings, T.settings.importSettingsConfirm, T.settings.importSettings, destructive = false) {
@@ -445,6 +599,12 @@ internal class HubPage(
         const val RESET_SETTINGS = "reset_settings"
         const val CHECK_FOR_UPDATES = "check_for_updates"
         const val AUTO_CHECK_UPDATES = "auto_check_updates_on_startup"
+        const val CLOUD_ENABLE = "cloud_backup_enable"
+        const val CLOUD_BACKUP_NOW = "cloud_backup_now"
+        const val CLOUD_RESTORE = "cloud_backup_restore"
+        const val CLOUD_OVERWRITE = "cloud_backup_overwrite"
+        const val CLOUD_TURN_OFF = "cloud_backup_turn_off"
+        const val CLOUD_TURN_OFF_DELETE = "cloud_backup_turn_off_delete"
         const val EXPORT_SETTINGS = "export_settings"
         const val IMPORT_SETTINGS = "import_settings"
         const val ABOUT = "about"

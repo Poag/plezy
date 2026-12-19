@@ -141,6 +141,9 @@ internal interface SettingsSession {
     /** Puts downloads back in the default folder (Reset Settings does this first); nothing without downloads. */
     suspend fun resetDownloadLocation()
 
+    /** The cloud backup, where this platform has a store for it. */
+    val cloudBackup: com.edde746.plezy.cloudbackup.CloudBackupController? get() = null
+
     /** The senders that cast to this device without asking, newest first. */
     val castSenders: Flow<List<CastPeerInfo>> get() = flowOf(emptyList())
 

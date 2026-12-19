@@ -71,6 +71,10 @@ internal class FakeSettingsSession : SettingsSession {
     override val profileBinding = MutableStateFlow(false)
     override val castSenders = MutableStateFlow<List<CastPeerInfo>>(emptyList())
 
+    /** The cloud backup a test installs before it opens the hub; none by default. */
+    var cloud: com.edde746.plezy.cloudbackup.CloudBackupController? = null
+    override val cloudBackup get() = cloud
+
     override suspend fun forgetCastSender(id: String) {
         castSenders.value = castSenders.value.filter { it.id != id }
     }
