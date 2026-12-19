@@ -8,6 +8,8 @@ import com.edde746.plezy.app.DevicePlatform
 import com.edde746.plezy.app.RootScreen
 import com.edde746.plezy.app.RootSession
 import com.edde746.plezy.app.Startup
+import com.edde746.plezy.cloudbackup.AndroidCloudBackupStore
+import com.edde746.plezy.cloudbackup.AndroidRestoreMarker
 import com.edde746.plezy.crash.ReleaseChannel
 import com.edde746.plezy.crash.StartupMark
 import com.edde746.plezy.crash.StartupMarks
@@ -50,6 +52,9 @@ internal class ProductApp(
         earlierRelease = EarlierReleaseLocations.android(context), downloadTempDirectory = AndroidDownloads.tempDirectory(context),
         // As a failed start's record names the build: the installed versionCode, an ABI split's own.
         buildLabel = "$version+${PackageInfoCompat.getLongVersionCode(context.packageManager.getPackageInfo(context.packageName, 0))}",
+        // UNBUILT: no Android SDK here. The opt-in cloud backup's file, and whether this start is the first after a restore.
+        cloudBackupStore = AndroidCloudBackupStore(context),
+        restoredInstall = AndroidRestoreMarker(context).consumeFirstStart(),
     ).also { boot ->
         network.tell(boot)
         // The APK is the same on phones and TVs, and so is its channel.

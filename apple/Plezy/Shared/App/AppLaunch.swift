@@ -260,7 +260,10 @@ final class AppLaunch {
                     development: development,
                     earlierRelease: EarlierReleaseLocations.companion.apple(),
                     downloadTempDirectory: downloadTempDirectory,
-                    buildLabel: buildLabel
+                    buildLabel: buildLabel,
+                    // The opt-in cloud backup's store: iCloud key-value storage. Off until the user turns it on.
+                    cloudBackupStore: KvsCloudBackupStore(),
+                    restoredInstall: false
                 ))
             } catch {
                 // The only exception the core declares: anything else ends the process as a crash.
