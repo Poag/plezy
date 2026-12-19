@@ -460,6 +460,13 @@ object AppSettings {
     /** The `writtenAt` of the newest cloud copy this device wrote or restored: anything newer is unseen. */
     val cloudBackupLastSeenAt = nullableString("cloud_backup_last_seen_at", SettingPolicy.NONE)
 
+    /**
+     * The form factor ([com.edde746.plezy.model.FormFactor] name) this install last started as. A database that arrives
+     * from a backup carries the old device's value, which is how [com.edde746.plezy.cloudbackup.RestoredInstallCleanup]
+     * tells the device class changed. Absent in a database written before the cloud backup existed.
+     */
+    val installFormFactor = nullableString("install_form_factor", SettingPolicy.NONE)
+
     /** The active profile's id (`local-…`, `plex-home-{connectionId}-{uuid}`), or null for none. */
     val activeAppProfileId = nullableString("active_app_profile_id", SettingPolicy.NONE)
 
@@ -584,7 +591,7 @@ object AppSettings {
             downloadIncludeSpecials, downloadPathsNormalizedVersion, enableTraktWatchedSync, animeMappingsEtag,
             animeMappingsLastCheck, cleanedOldImageCache, supporterEntitlementCached, updateSkippedVersion,
             updateLastCheckTime, clientIdentifier, cloudBackupEnabled, cloudBackupDeviceId, cloudBackupLastBackupAt,
-            cloudBackupLastSeenAt, activeAppProfileId, profileMigrationDone, currentUserUuid,
+            cloudBackupLastSeenAt, installFormFactor, activeAppProfileId, profileMigrationDone, currentUserUuid,
             homeUsersCache, homeUsersCacheExpiry, serversList, serverOrder,
         ) + TrackerService.entries.flatMap { listOf(scrobble(it), trackerFilterMode(it), trackerFilterIds(it)) }
 
