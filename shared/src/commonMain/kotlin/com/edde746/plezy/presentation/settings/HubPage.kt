@@ -88,7 +88,7 @@ internal class HubPage(
             listOf(
                 AppSettings.themeMode, AppSettings.customThemePalette, AppSettings.libraryDensity, AppSettings.downloadOnWifiOnly,
                 AppSettings.autoRemoveWatchedDownloads, AppSettings.autoDownloadContinueWatching, AppSettings.videoPlayerNavigationEnabled, AppSettings.allowCasting,
-                AppSettings.watchPartyRelayUrl, AppSettings.crashReporting, AppSettings.enableDebugLogging, AppSettings.showPlaybackInfo,
+                AppSettings.watchTogetherEnabled, AppSettings.watchPartyRelayUrl, AppSettings.crashReporting, AppSettings.enableDebugLogging, AppSettings.showPlaybackInfo,
                 AppSettings.autoHidePlaybackInfo,
                 AppSettings.autoCheckUpdatesOnStartup,
             ),
@@ -228,6 +228,7 @@ internal class HubPage(
         // Built with the page, so the dialog's intents reach this build's handlers.
         val relay = relayRow(rows)
         return listOf(
+            rows.toggle(WATCH_TOGETHER_ENABLED, AppSettings.watchTogetherEnabled, T.settings.watchTogetherEnabled, T.settings.watchTogetherEnabledDescription, SettingIcon.GROUP),
             rows.link(
                 WATCH_TOGETHER_RELAY, T.settings.watchTogetherRelay, null, SettingIcon.DNS,
                 valueLabel = value(AppSettings.watchPartyRelayUrl) ?: T.settings.watchTogetherRelayPublic,
@@ -597,6 +598,7 @@ internal class HubPage(
         const val VIDEO_PLAYER_NAVIGATION = "video_player_navigation"
         const val CAST_ALLOW = "cast_allow"
         const val CAST_SENDER = "cast_sender_"
+        const val WATCH_TOGETHER_ENABLED = "watch_together_enabled"
         const val WATCH_TOGETHER_RELAY = "watch_together_relay"
         const val CRASH_REPORTING = "crash_reporting"
         const val DEBUG_LOGGING = "debug_logging"

@@ -295,6 +295,8 @@
     "keyboardShortcutsDescription": "Customize keyboard shortcuts",
     "videoPlayerNavigation": "Video Player Navigation",
     "videoPlayerNavigationDescription": "Use arrow keys to navigate video player controls",
+    "watchTogetherEnabled": "Watch Together",
+    "watchTogetherEnabledDescription": "Turn off all Watch Together features: the home shortcut, rooms and the relay connection",
     "watchTogetherRelay": "Watch Together Relay",
     "watchTogetherRelayPublic": "Public relay",
     "watchTogetherRelayHint": "https://my-relay.example.com",

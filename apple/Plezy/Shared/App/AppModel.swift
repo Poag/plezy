@@ -39,6 +39,8 @@ final class AppModel {
     let userMenu: StoreObserver<UserMenuUiState>
     /// The watch-together room Home's shortcuts show.
     let watchToolbar: StoreObserver<WatchToolbarUi>
+    /// Watch Together switched on in Settings; off, Home hides its shortcut.
+    let watchEnabled: StoreObserver<KotlinBoolean>
     /// Home's Server Tasks chip and its panel.
     let serverTasks: StoreObserver<ServerTasksUiState>
     /// The rejected-sign-in line across the top of the screens (`ShellNoticeLine`).
@@ -68,6 +70,7 @@ final class AppModel {
         profileSession = StoreObserver(session.profileSession)
         userMenu = StoreObserver(session.userMenu.state)
         watchToolbar = StoreObserver(session.watchToolbar)
+        watchEnabled = StoreObserver(session.watchEnabled)
         serverTasks = StoreObserver(session.serverTasks.state)
         authErrorBanner = StoreObserver(session.authErrorBanner)
         supporterTile = StoreObserver(session.supporterSheet.tile)
@@ -95,6 +98,7 @@ final class AppModel {
             group.addTask { await self.profileSession.observe() }
             group.addTask { await self.userMenu.observe() }
             group.addTask { await self.watchToolbar.observe() }
+            group.addTask { await self.watchEnabled.observe() }
             group.addTask { await self.serverTasks.observe() }
             group.addTask { await self.authErrorBanner.observe() }
             group.addTask { await self.supporterTile.observe() }

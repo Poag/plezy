@@ -105,6 +105,9 @@ object AppSettings {
     /** "Allow casting to this device"; null for the device's default ([castingAllowed]). */
     val allowCasting = AppSetting<Boolean?>("allow_casting", null, Boolean.serializer().nullable, policy = E)
 
+    /** Watch Together as a whole: off removes the home shortcut and leaves any room, and the app never connects to a relay. */
+    val watchTogetherEnabled = bool("watch_together_enabled", true, R_E)
+
     /** A self-hosted Open Watch Party relay's base URL, or null for the public relays. */
     val watchPartyRelayUrl = nullableString("watch_party_relay_url", R) { it?.let(WatchPartyRelays::canonicalBaseUrl) }
 
@@ -568,7 +571,7 @@ object AppSettings {
         listOf(
             enableDebugLogging, crashReporting, startupSection, appLocale, requireProfileSelectionOnOpen, forceTvMode,
             visualEffects, autoCheckUpdatesOnStartup, startInFullscreen, enableDiscordRpc, allowCasting,
-            watchPartyRelayUrl, themeMode, customThemePalette, viewMode, libraryDensity,
+            watchTogetherEnabled, watchPartyRelayUrl, themeMode, customThemePalette, viewMode, libraryDensity,
             gridSpacing, automotiveUiScale, showHeroSection, tvFullCardLayout, focusGlow, useGlobalHubs,
             showServerNameOnHubs, groupLibrariesByServer, showExploreTab, alwaysKeepSidebarOpen,
             showUnwatchedCount, showWatchedIndicators, showEpisodeNumberOnCards,

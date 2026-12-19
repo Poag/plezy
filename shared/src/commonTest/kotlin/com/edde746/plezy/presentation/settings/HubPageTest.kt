@@ -87,7 +87,7 @@ class HubPageTest {
                 Hub.ADD_CONNECTION, Hub.PROFILES,
                 Hub.DOWNLOAD_LOCATION, Hub.DOWNLOAD_ON_WIFI_ONLY, Hub.AUTO_REMOVE_WATCHED, Hub.AUTO_DOWNLOAD_CONTINUE_WATCHING,
                 Hub.VIDEO_PLAYER_CONTROLS, Hub.VIDEO_PLAYER_NAVIGATION, Hub.CAST_ALLOW,
-                Hub.WATCH_TOGETHER_RELAY, Hub.CRASH_REPORTING, Hub.DEBUG_LOGGING, Hub.SHOW_PLAYBACK_INFO, Hub.AUTO_HIDE_PLAYBACK_INFO,
+                Hub.WATCH_TOGETHER_ENABLED, Hub.WATCH_TOGETHER_RELAY, Hub.CRASH_REPORTING, Hub.DEBUG_LOGGING, Hub.SHOW_PLAYBACK_INFO, Hub.AUTO_HIDE_PLAYBACK_INFO,
                 Hub.VIEW_LOGS,
                 Hub.CLEAR_IMAGE_CACHE, Hub.RESET_SETTINGS,
                 Hub.CHECK_FOR_UPDATES, Hub.AUTO_CHECK_UPDATES,
@@ -600,6 +600,18 @@ class HubPageTest {
         runCurrent()
         assertFalse(fixture.data.deviceSettings.value(AppSettings.crashReporting))
         assertFalse(hub.rowOf<SettingToggleRow>(Hub.CRASH_REPORTING).checked)
+    }
+
+    @Test
+    fun watchTogetherToggleIsOnByDefaultAndStored() = runTest {
+        val fixture = settingsFixture()
+        val hub = fixture.page(SettingsPageId.HUB)
+        runCurrent()
+        assertTrue(hub.rowOf<SettingToggleRow>(Hub.WATCH_TOGETHER_ENABLED).checked)
+        hub.store.toggle(Hub.WATCH_TOGETHER_ENABLED, false)
+        runCurrent()
+        assertFalse(fixture.data.deviceSettings.value(AppSettings.watchTogetherEnabled))
+        assertFalse(hub.rowOf<SettingToggleRow>(Hub.WATCH_TOGETHER_ENABLED).checked)
     }
 
     @Test

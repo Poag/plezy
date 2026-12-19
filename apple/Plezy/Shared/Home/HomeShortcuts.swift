@@ -45,14 +45,16 @@ struct HomeShortcuts: View {
     var body: some View {
         SideScroll {
             HStack(spacing: formFactor == .tv ? 16 : 8) {
-                let room = app.watchToolbar.state
-                ShortcutChip(
-                    title: room.badge.map { "\(room.label) · \($0)" } ?? room.label,
-                    systemImage: room.inSession ? "person.2.fill" : "person.2", id: "home.watchTogether"
-                ) {
-                    app.navigator.navigate(route: RouteWatchTogether.shared)
+                if app.watchEnabled.state.boolValue {
+                    let room = app.watchToolbar.state
+                    ShortcutChip(
+                        title: room.badge.map { "\(room.label) · \($0)" } ?? room.label,
+                        systemImage: room.inSession ? "person.2.fill" : "person.2", id: "home.watchTogether"
+                    ) {
+                        app.navigator.navigate(route: RouteWatchTogether.shared)
+                    }
+                    .shortcutFocus(focus, Self.watchTogetherKey)
                 }
-                .shortcutFocus(focus, Self.watchTogetherKey)
                 ForEach(Array(shownLibraries.enumerated()), id: \.element.globalKey) { index, library in
                     ShortcutChip(
                         title: library.serverName.map { "\(library.title) · \($0)" } ?? library.title,

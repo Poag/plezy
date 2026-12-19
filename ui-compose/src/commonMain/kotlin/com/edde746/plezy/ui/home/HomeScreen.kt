@@ -530,8 +530,9 @@ internal fun HomeShortcuts(
         Spacer(modifier.fillMaxWidth().height(LocalPlezyDimens.current.chipHeight))
         return
     }
-    ShortcutRow(memory, shortcutKey("watchTogether"), below, modifier) {
-        item(key = "watchTogether") { WatchTogetherShortcut(app, Modifier.rememberFocus(memory, shortcutKey("watchTogether"))) }
+    val watchOn by app.watchEnabled.collectAsState()
+    ShortcutRow(memory, shortcutKey(if (watchOn) "watchTogether" else "serverTasks"), below, modifier) {
+        if (watchOn) item(key = "watchTogether") { WatchTogetherShortcut(app, Modifier.rememberFocus(memory, shortcutKey("watchTogether"))) }
         libraryChips(libraries, memory, actions.openLibrary)
         item(key = "serverTasks") { ServerTasksAction(app, Modifier.rememberFocus(memory, shortcutKey("serverTasks"))) }
         if (layout.formFactor == FormFactor.TV) {

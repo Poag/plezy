@@ -1005,6 +1005,9 @@ class AppSession(
     /** The Watch Together screen's store ([Route.WatchTogether]), kept while its route is on a stack; null for another route. */
     fun watchTogether(route: Route): WatchTogetherStore? = watch.store(route)
 
+    /** Watch Together is on in Settings; off, its shortcut and screen are hidden and no room is joined. */
+    val watchEnabled: StateFlow<Boolean> get() = watch.enabled
+
     /** Home's Watch Together toolbar action. */
     val watchToolbar: StateFlow<WatchToolbarUi> get() = watch.toolbar
 

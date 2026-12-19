@@ -69,6 +69,9 @@ internal class AppWatchTogether(
 
     private val relaySetting: StateFlow<String?> =
         graph.data.deviceSettings.observe(AppSettings.watchPartyRelayUrl).stateIn(scope, SharingStarted.Eagerly, null)
+    /** Watch Together switched on in Settings; off, no room session exists and the app's Watch Together entry points are hidden. */
+    val enabled: StateFlow<Boolean> =
+        graph.data.deviceSettings.observe(AppSettings.watchTogetherEnabled).stateIn(scope, SharingStarted.Eagerly, true)
     private val relays by lazy { WatchRelayChoice(graph.http) }
     private val recentRooms by lazy { RecentRoomsService(graph.data.profileSettings, graph.clock) }
     private val session = MutableStateFlow<Session?>(null)
@@ -91,7 +94,8 @@ internal class AppWatchTogether(
 
     init {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            servers.profiles.active.map { it?.id }.distinctUntilChanged().collect { profileId ->
+            combine(servers.profiles.active.map { it?.id }, enabled) { profileId, on -> profileId.takeIf { on } }
+                .distinctUntilChanged().collect { profileId ->
                 session.value?.watch?.close()
                 session.value = profileId?.let { Session(it, newWatch(it)) }
             }
