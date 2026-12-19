@@ -87,7 +87,7 @@ internal class HubPage(
         start(
             listOf(
                 AppSettings.themeMode, AppSettings.customThemePalette, AppSettings.libraryDensity, AppSettings.downloadOnWifiOnly,
-                AppSettings.autoRemoveWatchedDownloads, AppSettings.videoPlayerNavigationEnabled, AppSettings.allowCasting,
+                AppSettings.autoRemoveWatchedDownloads, AppSettings.autoDownloadContinueWatching, AppSettings.videoPlayerNavigationEnabled, AppSettings.allowCasting,
                 AppSettings.watchPartyRelayUrl, AppSettings.crashReporting, AppSettings.enableDebugLogging, AppSettings.showPlaybackInfo,
                 AppSettings.autoHidePlaybackInfo,
                 AppSettings.autoCheckUpdatesOnStartup,
@@ -176,6 +176,13 @@ internal class HubPage(
             T.settings.autoRemoveWatchedDownloads,
             T.settings.autoRemoveWatchedDownloadsDescription,
             SettingIcon.DELETE_SWEEP,
+        ),
+        rows.toggle(
+            AUTO_DOWNLOAD_CONTINUE_WATCHING,
+            AppSettings.autoDownloadContinueWatching,
+            T.settings.autoDownloadContinueWatching,
+            T.settings.autoDownloadContinueWatchingDescription,
+            SettingIcon.SYNC,
         ),
         if (facts.android && facts.handheld) rows.slot(BACKGROUND_DOWNLOADS, SettingSlot.BACKGROUND_DOWNLOADS) else null,
     )
@@ -584,6 +591,7 @@ internal class HubPage(
         const val DOWNLOAD_LOCATION = "download_location"
         const val DOWNLOAD_ON_WIFI_ONLY = "download_on_wifi_only"
         const val AUTO_REMOVE_WATCHED = "auto_remove_watched_downloads"
+        const val AUTO_DOWNLOAD_CONTINUE_WATCHING = "auto_download_continue_watching"
         const val BACKGROUND_DOWNLOADS = "background_downloads"
         const val VIDEO_PLAYER_CONTROLS = "video_player_controls"
         const val VIDEO_PLAYER_NAVIGATION = "video_player_navigation"

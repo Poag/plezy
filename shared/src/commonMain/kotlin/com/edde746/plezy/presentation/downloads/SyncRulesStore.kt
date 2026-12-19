@@ -158,7 +158,9 @@ class SyncRulesStore(
     private fun publish() {
         val state = servers.value
         val failures = controller.syncRuleFailures.value
-        mutableState.value = SyncRulesUiState(controller.syncRules.values.map { row(it, state, failures[it.globalKey]) }, watchSync.unsyncedCount.value, message)
+        // The Continue Watching rules follow their setting and have no target to show or delete here.
+        val rules = controller.syncRules.values.filter { it.target != SyncRuleTarget.CONTINUE_WATCHING }
+        mutableState.value = SyncRulesUiState(rules.map { row(it, state, failures[it.globalKey]) }, watchSync.unsyncedCount.value, message)
     }
 
     private fun row(rule: SyncRule, state: MultiServerState, failure: Exception?): SyncRuleRow {
@@ -206,5 +208,5 @@ internal fun syncRuleServerStatus(serverId: ServerId?, state: MultiServerState, 
 internal fun syncRuleIcon(target: SyncRuleTarget, item: MediaItem?): SyncRuleIcon = when (target) {
     SyncRuleTarget.PLAYLIST -> if (item?.playlistType() == "audio") SyncRuleIcon.MUSIC_PLAYLIST else SyncRuleIcon.PLAYLIST
     SyncRuleTarget.COLLECTION -> SyncRuleIcon.COLLECTION
-    SyncRuleTarget.SHOW, SyncRuleTarget.SEASON -> SyncRuleIcon.SHOW
+    SyncRuleTarget.SHOW, SyncRuleTarget.SEASON, SyncRuleTarget.CONTINUE_WATCHING -> SyncRuleIcon.SHOW
 }

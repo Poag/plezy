@@ -15,6 +15,12 @@ enum class SyncRuleTarget(val id: String) {
     /** Mirrors a collection's items. */
     COLLECTION("collection"),
     PLAYLIST("playlist"),
+
+    /**
+     * System-managed, one per server and never made by the user: mirrors that server's Continue Watching shelf. Its
+     * rating key is [CONTINUE_WATCHING_RATING_KEY], not an item.
+     */
+    CONTINUE_WATCHING("continueWatching"),
     ;
 
     companion object {
@@ -22,6 +28,9 @@ enum class SyncRuleTarget(val id: String) {
             entries.firstOrNull { it.id == id } ?: throw IllegalArgumentException("Unknown sync rule target '$id'")
     }
 }
+
+/** The rating key of a [SyncRuleTarget.CONTINUE_WATCHING] rule: a placeholder, no item has it. */
+const val CONTINUE_WATCHING_RATING_KEY = "__continue_watching__"
 
 /** Which episodes a show or season rule counts. */
 enum class SyncRuleFilter(val id: String) {
@@ -171,6 +180,14 @@ class SyncRuleRepository internal constructor(private val db: Db) {
     suspend fun linkDownload(rule: SyncRule, downloadGlobalKey: String) {
         db.write { q.syncRuleQueries.linkDownload(rule.id, rule.profileId, downloadGlobalKey) }
     }
+
+    /** Records that [rule] no longer covers the download [downloadGlobalKey]; the download itself is left alone. */
+    suspend fun unlinkDownload(rule: SyncRule, downloadGlobalKey: String) {
+        db.write { q.syncRuleQueries.unlinkDownload(rule.id, downloadGlobalKey) }
+    }
+
+    /** The downloads [rule] covers, in key order. */
+    suspend fun linkedDownloadKeys(rule: SyncRule): List<String> = db.read { syncRuleQueries.selectLinkedKeys(rule.id).executeAsList() }
 
     /**
      * The profile's queued, downloading, paused or completed downloads on [serverId] under the item [ratingKey]: those

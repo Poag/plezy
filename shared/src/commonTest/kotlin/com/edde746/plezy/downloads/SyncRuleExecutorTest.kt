@@ -6,6 +6,7 @@ import com.edde746.plezy.backend.MediaServerHttpErrorType
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.data.TestClock
+import com.edde746.plezy.data.downloads.CONTINUE_WATCHING_RATING_KEY
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
 import com.edde746.plezy.data.downloads.SyncRuleFilter
 import com.edde746.plezy.data.downloads.SyncRuleTarget
@@ -64,8 +65,9 @@ class SyncRuleExecutorTest {
         metadata: Map<String, MediaItem> = emptyMap(),
         associated: MutableList<String> = mutableListOf(),
         queue: QueueSyncRuleDownload = { _, _, _ -> true },
+        remove: RemoveSyncRuleDownload = { _, _ -> },
         force: Boolean = true,
-    ) = executor.executeSyncRules(profileId, servers, downloads, metadata, { _, key -> associated += key }, queue, isOffline = false, force = force)
+    ) = executor.executeSyncRules(profileId, servers, downloads, metadata, { _, key -> associated += key }, queue, remove, isOffline = false, force = force)
 
     private fun jellyfinShow(scope: String): FakeMediaBackend = FakeMediaBackend("jf-machine", BackendKind.JELLYFIN, scopeId = scope).apply {
         items = { id -> item(id, MediaKind.SHOW, BackendKind.JELLYFIN) }
@@ -373,4 +375,164 @@ class SyncRuleExecutorTest {
         run("profile-a", Servers(client), queue = queue, force = true)
         assertEquals(2, queued)
     }
+    // region Continue Watching rule
+
+    private fun shelfClient(shelf: () -> List<MediaItem>, onFetch: (Int?, Set<String>) -> Unit = { _, _ -> }) =
+        FakeMediaBackend("plex-machine", BackendKind.PLEX).apply {
+            continueWatching = { count, excluded -> onFetch(count, excluded); shelf() }
+        }
+
+    private suspend fun continueWatchingRule() =
+        data.syncRules.upsert("profile-a", ServerId("plex-machine"), CONTINUE_WATCHING_RATING_KEY, SyncRuleTarget.CONTINUE_WATCHING, 0)
+
+    @Test
+    fun aContinueWatchingRuleQueuesTheShelfAndLinksWhatItQueued() = runTest {
+        val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE), episode("ep-1", 1, 2)) })
+        val rule = continueWatchingRule()
+        val queued = mutableListOf<String>()
+        val associated = mutableListOf<String>()
+
+        val results = run("profile-a", Servers(client), associated = associated, queue = { item, _, _ -> queued += item.id; true })
+
+        assertEquals(listOf("movie-1", "ep-1"), queued)
+        assertEquals(2, results.single().queuedCount)
+        assertEquals(rule.globalKey, results.single().globalKey)
+        assertEquals(listOf("plex-machine:movie-1", "plex-machine:ep-1"), associated)
+        assertTrue(data.syncRules.rule(rule.globalKey)!!.downloadLinksInitialized)
+    }
+
+    @Test
+    fun aContinueWatchingRuleNeverFetchesItsPlaceholderAsAnItem() = runTest {
+        val client = shelfClient({ emptyList() })
+        continueWatchingRule()
+
+        run("profile-a", Servers(client))
+
+        assertFalse(client.calls.any { it.startsWith("fetchItem") })
+    }
+
+    @Test
+    fun aContinueWatchingRuleQueuesAtMostThreeNewItemsPerPass() = runTest {
+        val shelf = (1..5).map { item("movie-$it", MediaKind.MOVIE) }
+        val client = shelfClient({ shelf })
+        continueWatchingRule()
+        val queued = mutableListOf<String>()
+        val downloads = mutableMapOf<String, DownloadedMediaStatus>()
+        val queue: QueueSyncRuleDownload = { item, _, _ -> queued += item.id; downloads["plex-machine:${item.id}"] = DownloadedMediaStatus.QUEUED; true }
+
+        run("profile-a", Servers(client), downloads = downloads, queue = queue)
+        assertEquals(listOf("movie-1", "movie-2", "movie-3"), queued)
+        // The rest follow on the next pass, and nothing is removed while it is on the shelf.
+        run("profile-a", Servers(client), downloads = downloads, queue = queue)
+        assertEquals(listOf("movie-1", "movie-2", "movie-3", "movie-4", "movie-5"), queued)
+    }
+
+    @Test
+    fun aContinueWatchingRuleRemovesWhatLeftTheShelf() = runTest {
+        var shelf = listOf(item("movie-1", MediaKind.MOVIE), item("movie-2", MediaKind.MOVIE))
+        val client = shelfClient({ shelf })
+        val rule = continueWatchingRule()
+        val downloads = mutableMapOf<String, DownloadedMediaStatus>()
+        val removed = mutableListOf<String>()
+        val queue: QueueSyncRuleDownload = { item, _, _ -> downloads["plex-machine:${item.id}"] = DownloadedMediaStatus.COMPLETED; true }
+        val associated = mutableListOf<String>()
+        // Links are recorded by the controller's associate callback; here, straight into the repository.
+        suspend fun pass() = executor.executeSyncRules(
+            "profile-a", Servers(client), downloads, emptyMap(), { r, key -> data.syncRules.linkDownload(r, key) }, queue,
+            { _, key -> removed += key; downloads -= key }, isOffline = false, force = true,
+        )
+
+        pass()
+        shelf = listOf(item("movie-2", MediaKind.MOVIE))
+        pass()
+
+        assertEquals(listOf("plex-machine:movie-1"), removed)
+        assertEquals(listOf("plex-machine:movie-2"), data.syncRules.linkedDownloadKeys(rule))
+        assertTrue(associated.isEmpty())
+    }
+
+    @Test
+    fun aContinueWatchingRuleLeavesADownloadAnotherRuleAlsoCovers() = runTest {
+        var shelf = listOf(item("movie-1", MediaKind.MOVIE))
+        val client = shelfClient({ shelf })
+        val cw = continueWatchingRule()
+        val other = data.syncRules.upsert("profile-a", ServerId("plex-machine"), "playlist-1", SyncRuleTarget.PLAYLIST, 0)
+        val downloads = mutableMapOf("plex-machine:movie-1" to DownloadedMediaStatus.COMPLETED)
+        data.syncRules.linkDownload(cw, "plex-machine:movie-1")
+        data.syncRules.linkDownload(other, "plex-machine:movie-1")
+        shelf = emptyList()
+        val removed = mutableListOf<String>()
+
+        executor.executeSingleRule(
+            "profile-a", cw.globalKey, Servers(client), downloads, emptyMap(), { _, _ -> }, { _, _, _ -> true }, { _, key -> removed += key }, isOffline = false,
+        )
+
+        assertTrue(removed.isEmpty())
+        assertEquals(emptyList(), data.syncRules.linkedDownloadKeys(cw))
+        assertEquals(listOf("plex-machine:movie-1"), data.syncRules.linkedDownloadKeys(other))
+    }
+
+    @Test
+    fun aContinueWatchingRuleLeavesADownloadItDidNotQueue() = runTest {
+        val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE)) })
+        val rule = continueWatchingRule()
+        val queued = mutableListOf<String>()
+
+        // Downloaded by hand before the item reached the shelf: not queued again, not adopted.
+        run("profile-a", Servers(client), downloads = mapOf("plex-machine:movie-1" to DownloadedMediaStatus.COMPLETED), queue = { item, _, _ -> queued += item.id; true })
+
+        assertTrue(queued.isEmpty())
+        assertEquals(emptyList(), data.syncRules.linkedDownloadKeys(rule))
+    }
+
+    @Test
+    fun aFailedShelfFetchRemovesNothing() = runTest {
+        var fail = false
+        val client = shelfClient({ if (fail) throw MediaServerHttpException(MediaServerHttpErrorType.CONNECTION_TIMEOUT, "down") else listOf(item("movie-1", MediaKind.MOVIE)) })
+        val rule = continueWatchingRule()
+        val removed = mutableListOf<String>()
+        val downloads = mutableMapOf("plex-machine:movie-1" to DownloadedMediaStatus.COMPLETED)
+        data.syncRules.linkDownload(rule, "plex-machine:movie-1")
+        fail = true
+
+        val results = run("profile-a", Servers(client), downloads = downloads, remove = { _, key -> removed += key })
+
+        assertTrue(results.isEmpty())
+        assertTrue(removed.isEmpty())
+        assertEquals(listOf("plex-machine:movie-1"), data.syncRules.linkedDownloadKeys(rule))
+        assertTrue(rule.globalKey in executor.failures.value)
+    }
+
+    @Test
+    fun aContinueWatchingRuleSkipsHiddenLibrariesAndNonVideo() = runTest {
+        val seen = mutableListOf<Set<String>>()
+        val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE), item("track-1", MediaKind.TRACK)) }, { _, excluded -> seen += excluded })
+        val hidingExecutor = SyncRuleExecutor(
+            rules = data.syncRules, watchQueue = data.offlineWatch, connectivity = { links }, cellularBlocked = { false },
+            ordering = { SpecialsOrdering.SPECIALS_LAST }, clock = { clock.now }, hiddenLibraryIds = { setOf("lib-9") },
+        )
+        continueWatchingRule()
+        val queued = mutableListOf<String>()
+
+        hidingExecutor.executeSyncRules(
+            "profile-a", Servers(client), emptyMap(), emptyMap(), { _, _ -> }, { item, _, _ -> queued += item.id; true }, { _, _ -> }, isOffline = false, force = true,
+        )
+
+        assertEquals(listOf(setOf("lib-9")), seen)
+        assertEquals(listOf("movie-1"), queued)
+    }
+
+    @Test
+    fun aContinueWatchingItemMarkedWatchedHereIsNotQueued() = runTest {
+        val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE)) })
+        continueWatchingRule()
+        data.offlineWatch.insertMark("profile-a", ServerId("plex-machine"), null, "movie-1", OfflineWatchActionType.WATCHED)
+        val queued = mutableListOf<String>()
+
+        run("profile-a", Servers(client), queue = { item, _, _ -> queued += item.id; true })
+
+        assertTrue(queued.isEmpty())
+    }
+
+    // endregion
 }
