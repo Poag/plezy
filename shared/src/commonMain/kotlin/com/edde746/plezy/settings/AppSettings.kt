@@ -469,6 +469,9 @@ object AppSettings {
     /** The `writtenAt` of the newest cloud copy this device wrote or restored: anything newer is unseen. */
     val cloudBackupLastSeenAt = nullableString("cloud_backup_last_seen_at", SettingPolicy.NONE)
 
+    /** The id of the cloud copy whose restore offer the user declined or that this device turned off: not offered again ([com.edde746.plezy.cloudbackup.CloudBackupService.pendingOffer]). */
+    val cloudBackupOfferDismissed = nullableString("cloud_backup_offer_dismissed", SettingPolicy.NONE)
+
     /**
      * The form factor ([com.edde746.plezy.model.FormFactor] name) this install last started as. A database that arrives
      * from a backup carries the old device's value, which is how [com.edde746.plezy.cloudbackup.RestoredInstallCleanup]
@@ -600,7 +603,7 @@ object AppSettings {
             downloadIncludeSpecials, downloadPathsNormalizedVersion, enableTraktWatchedSync, animeMappingsEtag,
             animeMappingsLastCheck, cleanedOldImageCache, supporterEntitlementCached, updateSkippedVersion,
             updateLastCheckTime, clientIdentifier, cloudBackupEnabled, cloudBackupDeviceId, cloudBackupLastBackupAt,
-            cloudBackupLastSeenAt, installFormFactor, activeAppProfileId, profileMigrationDone, currentUserUuid,
+            cloudBackupLastSeenAt, cloudBackupOfferDismissed, installFormFactor, activeAppProfileId, profileMigrationDone, currentUserUuid,
             homeUsersCache, homeUsersCacheExpiry, serversList, serverOrder,
         ) + TrackerService.entries.flatMap { listOf(scrobble(it), trackerFilterMode(it), trackerFilterIds(it)) }
 

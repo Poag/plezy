@@ -47,6 +47,13 @@ class CloudBackupController internal constructor(
 ) {
     private val mutableStatus = MutableStateFlow(CloudBackupStatus())
     val status: StateFlow<CloudBackupStatus> = mutableStatus.asStateFlow()
+    private val mutableOffer = MutableStateFlow<String?>(null)
+
+    /**
+     * The id of a cloud copy to offer restoring now ([CloudBackupService.pendingOffer]); null for none. Read at the
+     * start and as the app comes to the foreground. The UI asks when a profile is active, never before.
+     */
+    val offer: StateFlow<String?> = mutableOffer.asStateFlow()
     private val lock = Mutex()
     private var started = false
 
@@ -66,7 +73,21 @@ class CloudBackupController internal constructor(
         lock.withLock { readState() }
     }
 
+    /** The user said no (or yes, and went to Settings): this copy isn't offered again. */
+    fun dismissOffer() {
+        val id = mutableOffer.value ?: return
+        mutableOffer.value = null
+        scope.launch { service.dismissOffer(id) }
+    }
+
     private suspend fun readState(working: Boolean = false) {
+        mutableOffer.value = try {
+            service.pendingOffer()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
         val remote = try {
             service.peek(null)
         } catch (e: CancellationException) {
@@ -121,4 +142,12 @@ class CloudBackupController internal constructor(
         const val DEBOUNCE_MILLIS = 30_000L
         private const val TAG = "cloudbackup"
     }
+}
+
+/** The startup offer's dialog ([com.edde746.plezy.app.AppSession.cloudRestoreOffer]): its words, for both UIs. */
+data object CloudRestoreOffer {
+    val title: String get() = com.edde746.plezy.strings.T.settings.cloudBackupOfferTitle
+    val message: String get() = com.edde746.plezy.strings.T.settings.cloudBackupOfferMessage
+    val review: String get() = com.edde746.plezy.strings.T.settings.cloudBackupOfferReview
+    val later: String get() = com.edde746.plezy.strings.T.settings.cloudBackupOfferLater
 }

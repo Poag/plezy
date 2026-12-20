@@ -881,6 +881,7 @@ private struct ShellPrompts: ViewModifier {
                 app.session.closeRatingSheet()
             }
             .metadataMenuOverlays(app.session.metadata)
+            .cloudRestoreOffer(app.session)
             .pinPrompt(pinElsewhere ? nil : app.pin.state, prompter: app.session.onboarding.pin)
     }
 }
