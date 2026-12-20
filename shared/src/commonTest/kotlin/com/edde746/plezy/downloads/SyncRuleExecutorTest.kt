@@ -13,7 +13,9 @@ import com.edde746.plezy.data.downloads.SyncRuleTarget
 import com.edde746.plezy.data.testData
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.LibraryPage
+import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.model.MediaLibrary
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.SpecialsOrdering
@@ -380,6 +382,7 @@ class SyncRuleExecutorTest {
     private fun shelfClient(shelf: () -> List<MediaItem>, onFetch: (Int?, Set<String>) -> Unit = { _, _ -> }) =
         FakeMediaBackend("plex-machine", BackendKind.PLEX).apply {
             continueWatching = { count, excluded -> onFetch(count, excluded); shelf() }
+            libraries = { emptyList() }
         }
 
     private suspend fun continueWatchingRule() =
@@ -520,6 +523,70 @@ class SyncRuleExecutorTest {
 
         assertEquals(listOf(setOf("lib-9")), seen)
         assertEquals(listOf("movie-1"), queued)
+    }
+
+    private fun inLibrary(item: MediaItem, libraryId: String) = item.copy(libraryId = libraryId)
+
+    private fun library(id: String, kind: MediaKind = MediaKind.MOVIE) = MediaLibrary(id, BackendKind.PLEX, "Library $id", kind)
+
+    private fun continueRow(vararg items: MediaItem) = MediaHub("hub-continue", "Continue Watching", "movie", items.toList(), identifier = "movie.inprogress")
+
+    @Test
+    fun aContinueWatchingRuleAlsoReadsALibrarysOwnRow() = runTest {
+        val client = shelfClient({ listOf(inLibrary(item("movie-1", MediaKind.MOVIE), "1")) }).apply {
+            libraries = { listOf(library("1"), library("2")) }
+            libraryHubs = { libraryId, _, _, _ ->
+                // Library 2 is off Home's shelf: its own row holds its items; library 1's row repeats what the shelf has.
+                when (libraryId) {
+                    "1" -> listOf(continueRow(inLibrary(item("movie-1", MediaKind.MOVIE), "1")))
+                    else -> listOf(continueRow(inLibrary(item("movie-2", MediaKind.MOVIE), "2")), MediaHub("h", "Recently Added", "movie", listOf(item("movie-3", MediaKind.MOVIE)), identifier = "movie.recentlyadded"))
+                }
+            }
+        }
+        continueWatchingRule()
+        val queued = mutableListOf<String>()
+
+        run("profile-a", Servers(client), queue = { item, _, _ -> queued += item.id; true })
+
+        // Once for the item on both rows, nothing from another row of the library.
+        assertEquals(listOf("movie-1", "movie-2"), queued)
+    }
+
+    @Test
+    fun aContinueWatchingRuleLeavesOutItemsOfExcludedLibrariesWhateverTheServerSends() = runTest {
+        val client = shelfClient({ listOf(inLibrary(item("movie-1", MediaKind.MOVIE), "1"), inLibrary(item("movie-9", MediaKind.MOVIE), "9")) }).apply {
+            libraries = { listOf(library("1"), library("9")) }
+            libraryHubs = { libraryId, _, _, _ -> if (libraryId == "9") fail("An excluded library's row is not read") else emptyList() }
+        }
+        val excludingExecutor = SyncRuleExecutor(
+            rules = data.syncRules, watchQueue = data.offlineWatch, connectivity = { links }, cellularBlocked = { false },
+            ordering = { SpecialsOrdering.SPECIALS_LAST }, clock = { clock.now }, hiddenLibraryIds = { setOf("9") },
+        )
+        continueWatchingRule()
+        val queued = mutableListOf<String>()
+
+        excludingExecutor.executeSyncRules(
+            "profile-a", Servers(client), emptyMap(), emptyMap(), { _, _ -> }, { item, _, _ -> queued += item.id; true }, { _, _ -> }, isOffline = false, force = true,
+        )
+
+        assertEquals(listOf("movie-1"), queued)
+    }
+
+    @Test
+    fun aLibraryRowThatCouldNotBeReadRemovesNothing() = runTest {
+        val client = shelfClient({ emptyList() }).apply {
+            libraries = { listOf(library("1")) }
+            libraryHubs = { _, _, _, diagnostics -> diagnostics?.recordFailure(RuntimeException("down")); emptyList() }
+        }
+        val rule = continueWatchingRule()
+        data.syncRules.linkDownload(rule, "plex-machine:movie-1")
+        val removed = mutableListOf<String>()
+
+        val results = run("profile-a", Servers(client), remove = { _, key -> removed += key })
+
+        assertTrue(results.isEmpty())
+        assertTrue(removed.isEmpty())
+        assertTrue(rule.globalKey in executor.failures.value)
     }
 
     @Test

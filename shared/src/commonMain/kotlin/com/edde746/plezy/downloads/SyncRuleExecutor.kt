@@ -1,5 +1,6 @@
 package com.edde746.plezy.downloads
 
+import com.edde746.plezy.backend.HubFetchDiagnostics
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
@@ -16,6 +17,7 @@ import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.collectEpisodes
 import com.edde746.plezy.model.collectListLeaves
 import com.edde746.plezy.model.drainPages
+import com.edde746.plezy.model.isContinueWatchingHub
 import com.edde746.plezy.servers.Connectivity
 import com.edde746.plezy.servers.OfflineWatchActionType
 import com.edde746.plezy.servers.OfflineWatchQueue
@@ -60,8 +62,8 @@ interface SyncRuleServers {
  *
  * Show and season rules keep N unwatched episodes queued (0 = every unwatched one). Collection and playlist rules mirror
  * the list's current contents, shows and seasons expanded to episodes, filtered by the rule's download filter. A
- * Continue Watching rule mirrors its server's Continue Watching shelf: items on it are queued (a few per pass), items
- * that left it are removed when the rule alone kept them.
+ * Continue Watching rule mirrors its server's Continue Watching rows, the global shelf and each library's own: items on
+ * them are queued (a few per pass), items that left them are removed when the rule alone kept them.
  *
  * [connectivity] is read once per full run, for the Wi-Fi-only gate ([cellularBlocked]) and the cooldown pick. [clock]
  * is epoch milliseconds.
@@ -73,7 +75,7 @@ class SyncRuleExecutor(
     private val cellularBlocked: suspend (Connectivity) -> Boolean,
     private val ordering: () -> SpecialsOrdering,
     private val clock: () -> Long,
-    /** The ids of the libraries of [ServerId] the profile hid; the Continue Watching rules leave them out. */
+    /** The ids of the libraries of [ServerId] the Continue Watching rules leave out: the profile's hidden ones and those switched off for them. */
     private val hiddenLibraryIds: suspend (ServerId) -> Set<String> = { emptySet() },
 ) {
     private val executing = Mutex()
@@ -316,8 +318,7 @@ class SyncRuleExecutor(
         val serverId = ServerId(rule.serverId)
         val clientScopeId = client.cacheServerId.takeUnless { it == serverId.value || it.isEmpty() }
         // Throws before anything is queued or removed: a failed fetch must not read as an empty shelf.
-        val shelf = client.fetchContinueWatching(CONTINUE_WATCHING_LIMIT, hiddenLibraryIds(serverId))
-            .filter { it.kind == MediaKind.MOVIE || it.kind == MediaKind.EPISODE }
+        val shelf = fetchContinueWatchingShelf(client, serverId, hiddenLibraryIds(serverId))
         val shelfKeys = shelf.mapTo(mutableSetOf()) { buildGlobalKey(serverId, it.id) }
 
         // Items marked watched on this device are still on the server's shelf until the offline queue replays.
@@ -354,6 +355,43 @@ class SyncRuleExecutor(
         rules.completeExecution(rule.globalKey)
         Log.d(TAG) { "Sync rule ${rule.globalKey}: queued $queued, removed $removed, shelf of ${shelf.size}" }
         return SyncRuleResult(rule.globalKey, null, queued)
+    }
+
+    /**
+     * What a Continue Watching rule mirrors: the server's global shelf and the Continue Watching row of each library
+     * that has one of its own (a library left off Home's shelf shows its row on its own page), movies and episodes, the
+     * libraries in [excludedLibraryIds] (hidden, or switched off for this feature) left out. The global shelf comes
+     * first; an item on both rows counts once, and only one episode of a show is kept. A fetch that failed throws, so a
+     * failure never reads as an emptied row.
+     */
+    private suspend fun fetchContinueWatchingShelf(client: MediaBackend, serverId: ServerId, excludedLibraryIds: Set<String>): List<MediaItem> {
+        fun playable(items: List<MediaItem>) = items.filter {
+            (it.kind == MediaKind.MOVIE || it.kind == MediaKind.EPISODE) && (it.libraryId == null || it.libraryId !in excludedLibraryIds)
+        }
+        val result = LinkedHashMap<String, MediaItem>()
+        val shows = HashSet<String>()
+        fun add(items: List<MediaItem>) {
+            for (item in items) {
+                if (item.id in result) continue
+                val show = item.grandparentId.takeIf { item.kind == MediaKind.EPISODE }
+                if (show != null && !shows.add(show)) continue
+                result[item.id] = item
+            }
+        }
+        add(playable(client.fetchContinueWatching(CONTINUE_WATCHING_LIMIT, excludedLibraryIds)))
+        val libraries = client.fetchLibraries().filter {
+            it.id !in excludedLibraryIds && (it.kind == MediaKind.MOVIE || it.kind == MediaKind.SHOW || it.kind == MediaKind.UNKNOWN)
+        }
+        for (library in libraries) {
+            val diagnostics = HubFetchDiagnostics()
+            val hubs = client.fetchLibraryHubs(
+                library.id, library.title, CONTINUE_WATCHING_LIMIT, includePlaybackHubs = true, libraryKind = library.kind, diagnostics = diagnostics,
+            )
+            // A hub fetch that failed answers no hubs: stop the pass rather than read the row as emptied.
+            check(!diagnostics.failed && !diagnostics.cancelled) { "Continue Watching row of ${library.title} could not be read" }
+            add(playable(hubs.filter { it.isContinueWatchingHub }.flatMap { it.items }))
+        }
+        return result.values.toList()
     }
 
     /**
