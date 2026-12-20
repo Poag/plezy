@@ -8,6 +8,7 @@ import com.edde746.plezy.cast.CastPeerInfo
 import com.edde746.plezy.model.AccountPreferenceTarget
 import com.edde746.plezy.model.AccountPreferencesSource
 import com.edde746.plezy.model.FormFactor
+import com.edde746.plezy.model.MediaLibrary
 import com.edde746.plezy.playback.players.ExternalPlayerService
 import com.edde746.plezy.profiles.Profile
 import com.edde746.plezy.servers.childScope
@@ -135,6 +136,9 @@ internal interface SettingsSession {
     /** Where those accounts' preferences are read and written: one cache, which playback reads too. */
     val accountPreferences: AccountPreferencesController
 
+    /** The movie and show libraries the Continue Watching auto-download can cover, in the saved order. */
+    val downloadableLibraries: Flow<List<MediaLibrary>> get() = flowOf(emptyList())
+
     /** The libraries and hidden libraries read again after an import. */
     suspend fun reloadLibraries()
 
@@ -197,6 +201,7 @@ class SettingsStores internal constructor(
         SettingsPageId.SUBTITLE_STYLING -> SubtitleStylingPage(graph.data.deviceSettings, factsFlow, platform.subtitleFonts != null, scope)
         SettingsPageId.SUBTITLE_FONT -> SubtitleFontPage(graph.data.deviceSettings, checkNotNull(platform.subtitleFonts) { "No subtitle fonts here" }, scope)
         SettingsPageId.ABOUT -> AboutPage(graph.data.deviceSettings, graph.appVersion, graph.secrets.unprotectedFile, scope)
+        SettingsPageId.CONTINUE_WATCHING_LIBRARIES -> ContinueWatchingLibrariesPage(graph.data.deviceSettings, session.downloadableLibraries, scope)
         SettingsPageId.ACCOUNT_PREFERENCES -> AccountPreferencesPage(graph.data.deviceSettings, session, arg, scope)
         else -> throw IllegalArgumentException("$id isn't a row page")
     }

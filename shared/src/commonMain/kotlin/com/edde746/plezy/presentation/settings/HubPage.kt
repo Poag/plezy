@@ -184,6 +184,10 @@ internal class HubPage(
             T.settings.autoDownloadContinueWatchingDescription,
             SettingIcon.SYNC,
         ),
+        rows.page(
+            CONTINUE_WATCHING_LIBRARIES, T.settings.continueWatchingLibraries, T.settings.continueWatchingLibrariesCaption, SettingIcon.VIDEO_LIBRARY,
+            SettingsPageId.CONTINUE_WATCHING_LIBRARIES,
+        ).takeIf { value(AppSettings.autoDownloadContinueWatching) },
         if (facts.android && facts.handheld) rows.slot(BACKGROUND_DOWNLOADS, SettingSlot.BACKGROUND_DOWNLOADS) else null,
     )
 
@@ -584,6 +588,7 @@ internal class HubPage(
         const val APPEARANCE = "appearance"
         const val PLAYBACK = "playback"
         const val MANAGE_LIBRARIES = "manage_libraries"
+        const val CONTINUE_WATCHING_LIBRARIES = "continue_watching_libraries"
         const val SERVICES = "services"
         const val ADD_CONNECTION = "add_connection"
         const val PROFILES = "profiles"

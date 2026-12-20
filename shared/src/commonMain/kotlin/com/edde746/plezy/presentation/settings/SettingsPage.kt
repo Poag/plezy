@@ -45,6 +45,9 @@ enum class SettingsPageId(val rows: Boolean) {
 
     /** Account preferences: the account list or one account's body; `arg` the account key for the detail. */
     ACCOUNT_PREFERENCES(true),
+
+    /** Which libraries the Continue Watching auto-download covers: [ContinueWatchingLibrariesPage]. */
+    CONTINUE_WATCHING_LIBRARIES(true),
 }
 
 /** One row page as the UIs draw it: [title] in the pinned bar, then [groups]. [loading] shows a spinner instead. */

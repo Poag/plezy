@@ -85,6 +85,10 @@ class AppDownloads internal constructor(
     private val autoDownloadContinueWatching =
         data.deviceSettings.observe(AppSettings.autoDownloadContinueWatching).current(AppSettings.autoDownloadContinueWatching.default)
 
+    private val continueWatchingExcludedLibraries =
+        data.deviceSettings.observe(AppSettings.autoDownloadContinueWatchingExcludedLibraries)
+            .current(AppSettings.autoDownloadContinueWatchingExcludedLibraries.default)
+
     /** The servers' names as the saved connections list them, for servers that aren't connected. */
     private val knownServerNames: StateFlow<Map<String, String>> = servers.connections.observeSummaries().map { connections ->
         buildMap { for (connection in connections) putAll(connection.serverNames) }
@@ -154,7 +158,9 @@ class AppDownloads internal constructor(
         autoDownloadContinueWatching = { autoDownloadContinueWatching.value },
         hiddenLibraryIds = { serverId ->
             servers.hiddenLibraries.ensureInitialized()
-            servers.hiddenLibraries.hiddenLibraryKeys.mapNotNullTo(mutableSetOf()) { key -> parseGlobalKey(key)?.takeIf { it.first == serverId }?.second }
+            // Hidden libraries and the ones the user switched off for Continue Watching downloads.
+            (servers.hiddenLibraries.hiddenLibraryKeys + continueWatchingExcludedLibraries.value)
+                .mapNotNullTo(mutableSetOf()) { key -> parseGlobalKey(key)?.takeIf { it.first == serverId }?.second }
         },
         playingItemKey = playingItemKey,
         clock = { graph.clock.now().toEpochMilliseconds() },
@@ -208,6 +214,10 @@ class AppDownloads internal constructor(
         }
         scope.launch {
             data.deviceSettings.observe(AppSettings.autoDownloadContinueWatching).distinctUntilChanged().drop(1).collect { controller.onContinueWatchingChanged() }
+        }
+        scope.launch {
+            data.deviceSettings.observe(AppSettings.autoDownloadContinueWatchingExcludedLibraries).distinctUntilChanged().drop(1)
+                .collect { controller.onContinueWatchingChanged() }
         }
         scope.launch {
             servers.store.state.map { it.onlineServerIds.toSet() }.distinctUntilChanged().collect(::onServersOnline)

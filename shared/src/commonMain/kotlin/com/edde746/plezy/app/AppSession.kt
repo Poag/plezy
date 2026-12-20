@@ -30,6 +30,7 @@ import com.edde746.plezy.model.LibraryChangeEvent
 import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
+import com.edde746.plezy.model.MediaLibrary
 import com.edde746.plezy.model.AccountRef
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.buildGlobalKey
@@ -1006,6 +1007,11 @@ class AppSession(
     /** The Watch Together screen's store ([Route.WatchTogether]), kept while its route is on a stack; null for another route. */
     fun watchTogether(route: Route): WatchTogetherStore? = watch.store(route)
 
+    /** The libraries Continue Watching downloads can cover (movies and shows), in the saved order. */
+    val downloadableLibraries: StateFlow<List<MediaLibrary>> =
+        servers.libraries.state.map { state -> state.libraries.filter { it.kind == MediaKind.MOVIE || it.kind == MediaKind.SHOW || it.kind == MediaKind.UNKNOWN } }
+            .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
     /** Watch Together is on in Settings; off, its shortcut and screen are hidden and no room is joined. */
     val watchEnabled: StateFlow<Boolean> get() = watch.enabled
 
@@ -1976,6 +1982,8 @@ class AppSession(
 
     /** What the settings pages read of this session: the libraries, the profiles and their accounts. */
     private inner class SessionSettings : SettingsSession {
+        override val downloadableLibraries: Flow<List<MediaLibrary>> get() = this@AppSession.downloadableLibraries
+
         override val cloudBackup: CloudBackupController? get() = this@AppSession.cloudBackup
         override val perks: StateFlow<ThemePerks> = supporter.unlocked
             .map { ThemePerks(available = supporter.available, unlocked = it) }

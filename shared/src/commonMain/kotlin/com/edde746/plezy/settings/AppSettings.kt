@@ -406,6 +406,14 @@ object AppSettings {
      */
     val autoDownloadContinueWatching = bool("auto_download_continue_watching", false, E)
 
+    /**
+     * Libraries (global keys) the Continue Watching auto-download leaves out. Empty means every library, so a library
+     * added later is included until switched off. What it kept from a library switched off is removed with the rest of
+     * what left the shelf.
+     */
+    val autoDownloadContinueWatchingExcludedLibraries =
+        setting("auto_download_continue_watching_excluded_libraries", emptyList(), stringList, E)
+
     /** The "background downloads are blocked" dialog was shown. */
     val backgroundDownloadWarningAck = bool("background_download_warning_ack", false, R_E)
 
@@ -599,7 +607,7 @@ object AppSettings {
             resumeMusicOnLaunch, subtitleFontSize, subtitleTextColor, subtitleBorderSize, subtitleBorderColor,
             subtitleBackgroundColor, subtitleBackgroundOpacity, subAssOverride, subtitleRenderResolution, subtitleBold,
             subtitleItalic, subtitleUseMargins, subtitlePosition, subtitleFont, customDownloadPath,
-            customDownloadPathType, downloadOnWifiOnly, autoRemoveWatchedDownloads, autoDownloadContinueWatching, backgroundDownloadWarningAck,
+            customDownloadPathType, downloadOnWifiOnly, autoRemoveWatchedDownloads, autoDownloadContinueWatching, autoDownloadContinueWatchingExcludedLibraries, backgroundDownloadWarningAck,
             downloadIncludeSpecials, downloadPathsNormalizedVersion, enableTraktWatchedSync, animeMappingsEtag,
             animeMappingsLastCheck, cleanedOldImageCache, supporterEntitlementCached, updateSkippedVersion,
             updateLastCheckTime, clientIdentifier, cloudBackupEnabled, cloudBackupDeviceId, cloudBackupLastBackupAt,

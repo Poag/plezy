@@ -70,6 +70,7 @@ internal class FakeSettingsSession : SettingsSession {
     override val activeProfile = MutableStateFlow<Profile?>(null)
     override val profileBinding = MutableStateFlow(false)
     override val castSenders = MutableStateFlow<List<CastPeerInfo>>(emptyList())
+    override val downloadableLibraries = MutableStateFlow<List<com.edde746.plezy.model.MediaLibrary>>(emptyList())
 
     /** The cloud backup a test installs before it opens the hub; none by default. */
     var cloud: com.edde746.plezy.cloudbackup.CloudBackupController? = null

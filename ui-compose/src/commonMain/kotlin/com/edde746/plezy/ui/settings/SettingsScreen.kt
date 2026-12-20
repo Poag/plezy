@@ -128,6 +128,7 @@ fun SettingsScreen(app: AppSession, route: Route, modifier: Modifier = Modifier)
             when (page) {
                 SettingsPageId.HUB, SettingsPageId.GENERAL, SettingsPageId.APPEARANCE, SettingsPageId.VIDEO_PLAYBACK,
                 SettingsPageId.SUBTITLE_STYLING, SettingsPageId.SUBTITLE_FONT, SettingsPageId.ABOUT, SettingsPageId.ACCOUNT_PREFERENCES,
+                SettingsPageId.CONTINUE_WATCHING_LIBRARIES,
                 -> RowsPage(app, route, page, arg)
                 SettingsPageId.THEME -> ThemePickerScreen(app, route)
                 SettingsPageId.CUSTOM_THEME -> CustomThemeEditorScreen(app, route)
@@ -255,7 +256,7 @@ private fun preparedPages(app: AppSession): PreparedPages =
 /** The pages drawn from rows, besides the hub ([RowsPage]). */
 private val RowPages = setOf(
     SettingsPageId.GENERAL, SettingsPageId.APPEARANCE, SettingsPageId.VIDEO_PLAYBACK, SettingsPageId.SUBTITLE_STYLING,
-    SettingsPageId.SUBTITLE_FONT, SettingsPageId.ABOUT, SettingsPageId.ACCOUNT_PREFERENCES,
+    SettingsPageId.SUBTITLE_FONT, SettingsPageId.ABOUT, SettingsPageId.ACCOUNT_PREFERENCES, SettingsPageId.CONTINUE_WATCHING_LIBRARIES,
 )
 
 /** The longest a section waits to load before it shows anyway (its loading state: a real wait, an account's preferences). */
