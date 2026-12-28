@@ -1,8 +1,10 @@
 package com.edde746.plezy.crash
 
 import com.edde746.plezy.data.DataFault
+import com.edde746.plezy.data.isStorageFullError
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.log.Redactor
+import com.edde746.plezy.strings.T
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.io.buffered
@@ -62,6 +64,7 @@ enum class StartupPhase(val id: String) {
  * @param reported whether it reached the crash reporter (or never can: reports off, a build without them).
  * @param dataFault why the app's saved data can't be used, when that is what failed: the failure screen then offers
  *   to reset it.
+ * @param storageFull a full disk is what failed. Of the start that is failing only: it isn't kept.
  */
 data class StartupFailureRecord(
     val id: String,
@@ -74,8 +77,12 @@ data class StartupFailureRecord(
     val platform: String,
     val reported: Boolean = false,
     val dataFault: DataFault? = null,
+    val storageFull: Boolean = false,
 ) {
     val phaseId: String get() = phase?.id ?: "unknown"
+
+    /** What failed as the failure screen names it: the full disk, which the user can do something about, else the error's type. */
+    val reason: String get() = if (storageFull) T.downloads.reasonDeviceStorageFull else errorType
 
     /** One line for the log and the crash report: `[phase] Type: message`. */
     val headline: String get() = "[$phaseId] $errorType: $message"
@@ -95,7 +102,11 @@ data class StartupFailureRecord(
         }
     }.trimEnd()
 
-    /** The crash report it is sent as, once a crash reporter runs: a fatal message tagged and grouped by phase. */
+    /**
+     * The crash report it is sent as, once a crash reporter runs: a fatal message tagged and grouped by phase. It names
+     * [appVersion], the build that failed: the report goes out under the release of the start that sends it, which may
+     * be another build (a start that failed for want of the database reports once a later start opens it).
+     */
     fun report(): CrashReport = CrashReport(
         message = "Startup failed: $headline",
         level = CrashReport.Level.FATAL,
@@ -104,6 +115,7 @@ data class StartupFailureRecord(
             "startup" to buildMap {
                 put("phase", phaseId)
                 put("errorType", errorType)
+                put("appVersion", appVersion)
                 put("when", timestamp)
                 stackTrace?.let { put("stackTrace", it) }
             },
@@ -148,6 +160,7 @@ data class StartupFailureRecord(
                 appVersion = appVersion,
                 platform = platform,
                 dataFault = DataFault.of(error),
+                storageFull = isStorageFullError(error),
             )
         }
 

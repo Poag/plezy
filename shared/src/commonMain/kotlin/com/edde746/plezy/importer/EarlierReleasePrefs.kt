@@ -34,16 +34,11 @@ class EarlierReleasePrefs(
 
     operator fun get(key: String): EarlierReleasePrefValue? = values[key]
 
-    /** The value at [key] if it is a bool; null if it is absent or another type. Likewise for the other getters. */
+    /** The value at [key] if it is a bool; null if it is absent or another type. */
     fun bool(key: String): Boolean? = (values[key] as? EarlierReleasePrefValue.BoolValue)?.value
 
-    fun long(key: String): Long? = (values[key] as? EarlierReleasePrefValue.LongValue)?.value
-
-    fun double(key: String): Double? = (values[key] as? EarlierReleasePrefValue.DoubleValue)?.value
-
+    /** [bool] for a string. */
     fun string(key: String): String? = (values[key] as? EarlierReleasePrefValue.StringValue)?.value
-
-    fun stringList(key: String): List<String>? = (values[key] as? EarlierReleasePrefValue.StringListValue)?.value
 
     /** The string at `flutter.<key>` in [legacyStore]; null if it is absent or another type. */
     fun legacyString(key: String): String? = (legacyStore[key] as? EarlierReleasePrefValue.StringValue)?.value
@@ -63,6 +58,12 @@ class EarlierReleasePrefs(
 
         /** The vault key (base64 of 32 bytes) that `enc:v1:` credentials decrypt with. */
         const val VAULT_KEY = "credential_vault_key_v1"
+
+        /**
+         * Whether [key] tells that the earlier releases wrote the user defaults it is in, which are this app's and the
+         * system's too: their store set the sentinel as it first opened, and before that prefixed every key.
+         */
+        fun isStoreKey(key: String): Boolean = key == MIGRATION_SENTINEL || key.startsWith(LEGACY_PREFIX)
 
         /**
          * The keys as the app read them from a store's raw entries ([stored], keys as on disk, prefixed and bare

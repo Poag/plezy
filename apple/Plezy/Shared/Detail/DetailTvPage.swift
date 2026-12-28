@@ -19,7 +19,6 @@ struct DetailTvPage: View {
     let hero: DetailHeroUi
     let store: MediaDetailStore
     let menu: MediaMenu
-    let appearance: Appearance
     let navigate: (any Route) -> Void
     /// The shared menu (or its question) is up over the app.
     let menuShown: Bool
@@ -141,6 +140,8 @@ struct DetailTvPage: View {
             focus = key
             askSystemFocus()
         }
+        .onChange(of: episodeKeys) { old, new in keepFocus(from: old, to: new) }
+        .onChange(of: seasonKeys) { old, new in keepFocus(from: old, to: new) }
         .appSheet(isPresented: $showingDetails, id: "detail.infoPanel", size: .panel) {
             DetailInfoSheet(hero: hero) { showingDetails = false }
         }
@@ -188,6 +189,9 @@ struct DetailTvPage: View {
                 DetailActionRow(actions: state.actions, kind: state.kind, store: store, menu: menu, download: state.download, focus: $focus)
                     .padding(.top, 10 * scale)
                     .shelfFocusSection()
+                    // Down from the information block, or Up from the rails, lands on Play, not on whichever button
+                    // stands nearest (Options, Shuffle).
+                    .defaultFocus($focus, DetailActionRow.playKey, priority: .userInitiated)
                 if state.tracks != nil || state.tracksLoading {
                     TrackStatusLine(tracks: state.tracks, fontSize: 15 * scale)
                         .padding(.top, 12 * scale)
@@ -203,7 +207,7 @@ struct DetailTvPage: View {
     /// certification, the runtime, then the scores on the one line) and three lines of the summary.
     private func info(scale: CGFloat, tvScale: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            DetailTitleArt(hero: hero, centered: false, maxWidth: 790 * scale, maxHeight: 220 * scale, fontSize: 56 * scale)
+            DetailTitleArt(hero: hero, centered: false, box: DetailLogoBox(width: 790 * scale, height: 220 * scale), fontSize: 56 * scale)
             if let episodeTitle = hero.episodeTitle {
                 Text(episodeTitle)
                     .font(.title3.weight(.semibold))
@@ -245,6 +249,23 @@ struct DetailTvPage: View {
 
     /// An overlay over the app takes focus from the page: the shared menu, its question, the details sheet.
     private var overlayShown: Bool { menuShown || showingDetails }
+
+    /// The focus keys of the episode cards and of the season chips shown, in their order.
+    private var episodeKeys: [String] { state.episodes?.rows.map { Self.episodePrefix + $0.id } ?? [] }
+    private var seasonKeys: [String] { state.seasons.count > 1 ? state.seasons.map { "season/\($0.id)" } : [] }
+
+    /// A deletion took the card or chip that had focus out of its row, whose keys were `old` and are now `new`: focus
+    /// goes to the one now in its place, else the row's last, else Play. Under an overlay it goes there as that closes;
+    /// focus the user moved elsewhere meanwhile stays.
+    private func keepFocus(from old: [String], to new: [String]) {
+        guard let key = lastFocus, let index = old.firstIndex(of: key), !new.contains(key) else { return }
+        let next = old[index...].first(where: new.contains) ?? new.last ?? DetailActionRow.playKey
+        lastFocus = next
+        guard !overlayShown, returning == key || FocusRestore.userMoves == movesOnPage else { return }
+        returning = next
+        moves = FocusRestore.userMoves
+        Task { await FocusRestore.restore($focus, to: next, hold: 1, replacing: true) }
+    }
 
     /// Asks the system for the page's default focus (Apple TV): given as soon as it can, as a push or an overlay's
     /// dismissal ends, also where focus stayed on the hidden tab bar.
@@ -288,21 +309,7 @@ struct DetailTvPage: View {
             if !state.cast.isEmpty {
                 DetailCastRow(cast: state.cast, store: store, navigate: navigate)
             }
-            if !state.extras.isEmpty {
-                DetailExtrasRow(extras: state.extras, store: store, menu: menu, caption: !appearance.tvFullCardLayout)
-            }
-            ForEach(state.related, id: \.id) { hub in
-                HubShelf(
-                    hub: hub, caption: !appearance.tvFullCardLayout,
-                    onOpen: { card in if let route = store.relatedRoute(cardId: card.id) { navigate(route) } },
-                    onMenu: { card in
-                        if let item = store.relatedItem(cardId: card.id) {
-                            menu.open(item: item, place: store.menuPlace, extras: [], playTrailer: nil, onRow: [])
-                        }
-                    },
-                    onViewAll: { if let route = store.relatedHubRoute(hubId: hub.id) { navigate(route) } }
-                )
-            }
+            DetailSupplements(state: state, store: store, menu: menu, navigate: navigate)
         }
         .environment(\.dimens.screenPadding, sides)
     }
@@ -345,8 +352,9 @@ struct DetailTvPage: View {
                     }
                 }
             }
-            if let list = state.episodes {
-                DetailSectionLoad(list.load, error: T.shared.messages.episodesLoadFailed, empty: T.shared.messages.noEpisodesFound, onRetry: store.retryEpisodes) {
+            // Seasons that failed to load say so above, for the episodes too.
+            if let list = state.episodes, state.seasonsLoad != .error {
+                DetailSectionLoad(list.load, error: T.shared.messages.episodesLoadFailed, empty: T.shared.messages.noEpisodesFoundGeneral, onRetry: store.retryEpisodes) {
                     ScrollViewReader { reader in
                         SideScroll {
                             LazyHStack(alignment: .top, spacing: dimens.gutter) {
@@ -417,9 +425,10 @@ private struct DetailTvEpisodeCard: View {
 
     var body: some View {
         let width = dimens.cardWidth(.wide)
-        VStack(alignment: .leading, spacing: PosterCard.captionGap) {
+        let height = width * 9 / 16
+        VStack(alignment: .leading, spacing: PosterCard.titleGap(artworkHeight: height)) {
             Button(action: { store.playEpisode(episodeId: row.id) }) {
-                EpisodeThumbnail(row: row, size: CGSize(width: width, height: width * 9 / 16))
+                EpisodeThumbnail(row: row, size: CGSize(width: width, height: height))
                     .focusRing(radius: Radius.medium)
             }
             .cardButtonStyle()

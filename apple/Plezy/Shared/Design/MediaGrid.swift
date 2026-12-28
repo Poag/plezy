@@ -14,13 +14,12 @@ struct CardGrid<Content: View>: View {
     }
 }
 
-/// A library's items as a grid of cards (`CardGrid`); `caption` as each card's (`PosterCard`); `onOpen`, `menu` and
-/// `onMenu`, where given, each card's.
+/// A library's items as a grid (`CardGrid`) of cards (`PosterCard`); `onOpen`, `menu` and `onMenu`, where given, each
+/// card's.
 struct MediaGrid: View {
     let items: [MediaCardUi]
     let shape: CardShape_
     let cells: GridCells
-    var caption = true
     var onOpen: ((MediaCardUi) -> Void)?
     var menu: ((MediaCardUi) -> [ItemMenuEntry])?
     var onMenu: ((MediaCardUi) -> Void)?
@@ -29,7 +28,7 @@ struct MediaGrid: View {
         CardGrid(cells: cells) {
             ForEach(items, id: \.id) { card in
                 PosterCard(
-                    card: card, shape: shape, width: cells.cell, caption: caption, onOpen: onOpen.map { open in { open(card) } },
+                    card: card, shape: shape, width: cells.cell, onOpen: onOpen.map { open in { open(card) } },
                     menu: menu?(card) ?? [], onMenu: onMenu.map { open in { open(card) } }
                 )
             }
@@ -38,9 +37,19 @@ struct MediaGrid: View {
     }
 }
 
+extension View {
+    /// On each card of a lazy list: while the last one shows, `ask` runs for the next page. `count` is the list's, on its
+    /// last card alone: a page can land before a last card that stays in view (a sort of what is loaded), which asks again.
+    func asksAtEnd(_ count: Int?, _ ask: @escaping () -> Void) -> some View {
+        task(id: count) {
+            if count != nil, !Task.isCancelled { ask() }
+        }
+    }
+}
+
 /// A library's items as a list: each row the artwork, then the title, the caption and the summary (as many lines as
 /// the library density gives it, none for a spoiler); `onOpen`, `menu` and `onMenu`, where given, each row's. With
-/// `focus`, a row has the screen's focus as its card's id.
+/// `focus`, a row has the screen's focus as its card's id. `onEnd` runs while the last row shows (`asksAtEnd`).
 struct MediaList: View {
     let items: [MediaCardUi]
     let shape: CardShape_
@@ -49,8 +58,10 @@ struct MediaList: View {
     var menu: ((MediaCardUi) -> [ItemMenuEntry])?
     var onMenu: ((MediaCardUi) -> Void)?
     var focus: FocusState<String?>.Binding?
+    var onEnd: (() -> Void)?
 
     var body: some View {
+        let last = items.last?.id
         LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(items, id: \.id) { card in
                 MediaListRow(
@@ -58,6 +69,7 @@ struct MediaList: View {
                     menu: menu?(card) ?? [], onMenu: onMenu.map { open in { open(card) } }
                 )
                 .cardFocus(focus.map { CardFocus(binding: $0, key: card.id) })
+                .asksAtEnd(card.id == last ? items.count : nil) { onEnd?() }
             }
         }
         .shelfFocusSection()

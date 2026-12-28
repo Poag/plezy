@@ -4,10 +4,8 @@ import com.edde746.plezy.catalog.CatalogAudience
 import com.edde746.plezy.catalog.CatalogAudiencePeriod
 import com.edde746.plezy.catalog.CatalogAvailability
 import com.edde746.plezy.catalog.CatalogItem
-import com.edde746.plezy.catalog.CatalogNextEpisode
 import com.edde746.plezy.catalog.CatalogRequestState
 import com.edde746.plezy.catalog.CatalogServerState
-import com.edde746.plezy.catalog.catalogItem
 import com.edde746.plezy.catalog.label
 import com.edde746.plezy.format.compactPluralCount
 import com.edde746.plezy.format.formatCompactNumber
@@ -25,9 +23,8 @@ import com.edde746.plezy.presentation.browse.BadgeIcon
 import com.edde746.plezy.presentation.browse.BadgeShortForm
 import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.presentation.layout.CardShape
+import com.edde746.plezy.presentation.ratings.formatRating
 import com.edde746.plezy.strings.T
-import kotlin.math.floor
-import kotlin.math.roundToLong
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
@@ -62,12 +59,18 @@ fun MediaItem.toCatalogCard(now: Instant, posterPx: Int, backdropPx: Int): Media
         qualityLabels = catalogBadges(catalog, now),
         badgeShortForms = catalogBadgeShortForms(catalog),
         accentColor = parseAccentColor(catalog.accentColor),
-        spotlightNote = catalog.nextEpisode?.let { nextEpisodeLabel(it, now) },
+        spotlightNote = catalog.nextEpisode?.label(now),
     )
 }
 
 /** [toCatalogCard] as of now. */
 fun MediaItem.toCatalogCard(posterPx: Int, backdropPx: Int): MediaCardUi? = toCatalogCard(Clock.System.now(), posterPx, backdropPx)
+
+/** These cards of [items] ([toCatalogCard]) with their countdowns as of [now]; a card without one stays the same object. */
+fun List<MediaCardUi>.countedAt(now: Instant, items: List<MediaItem>): List<MediaCardUi> = zip(items.mapNotNull { it.catalogItem }) { card, item ->
+    val next = item.nextEpisode ?: return@zip card
+    card.copy(qualityLabels = catalogBadges(item, now), spotlightNote = next.label(now))
+}
 
 /** An Explore shelf as a hub row of catalog cards ([toCatalogCard]), with its own icon and the provider's total ("347 results"). */
 fun ExploreRow.toHubUi(now: Instant, posterPx: Int, backdropPx: Int): HubUi = HubUi(
@@ -115,7 +118,7 @@ fun catalogBadges(item: CatalogItem, now: Instant): List<String> {
         add(T.explore.detail.recommendedByPercent(formatPercent(percent, locale)))
     }
     if (item.isAdult == true) add(T.explore.badge.adult)
-    item.nextEpisode?.takeIf { it.airsAt > now }?.let { add(nextEpisodeLabel(it, now)) }
+    add(item.nextEpisode?.label(now))
     val ranks = item.ranks.orEmpty()
     add(ranks.filterNot { it.allTime }.firstNotNullOfOrNull { it.label } ?: ranks.firstOrNull { it.allTime }?.label)
     item.audience?.watchingNow?.takeIf { it > 0 }?.let { add(T.explore.badge.watchingNow(compactPluralCount(it.toLong()), formatCompactNumber(it.toLong(), locale))) }
@@ -132,7 +135,7 @@ fun catalogBadges(item: CatalogItem, now: Instant): List<String> {
 
 /** A catalog card's caption: the score first (`8.4★`), then the year and the runtime, joined with ` • `. */
 fun catalogCaption(item: MediaItem): String = listOfNotNull(
-    item.rating?.let { "${formatScore(it)}★" },
+    item.rating?.let { "${formatRating(it)}★" },
     item.year?.toString(),
     item.durationMs?.let { formatDurationTextual(it.milliseconds) },
 ).joinToString(" • ")
@@ -148,17 +151,11 @@ fun catalogMetadataLine(item: MediaItem, catalog: CatalogItem): String {
     item.durationMs?.let { parts += formatDurationTextual(it.milliseconds) }
     item.rating?.let { rating ->
         val votes = catalog.votes?.takeIf { it > 0 }?.let { " (${formatCompactNumber(it.toLong(), T.locale)})" }.orEmpty()
-        parts += "${formatScore(rating)}★$votes"
+        parts += "${formatRating(rating)}★$votes"
     }
     catalog.genres?.takeIf { it.isNotEmpty() }?.let { parts += it.take(2).joinToString(", ") }
     catalog.network?.takeIf { it.isNotEmpty() }?.let { parts += it }
     return parts.joinToString(" • ")
-}
-
-/** "Ep 5 in 2 d 3 h", or "Next in 2 d 3 h" without an episode number ([formatDurationTextual]: its two largest units). */
-private fun nextEpisodeLabel(next: CatalogNextEpisode, now: Instant): String {
-    val duration = formatDurationTextual(next.timeUntil(now))
-    return next.episode?.let { T.explore.badge.nextEpisodeIn(it.toString(), duration) } ?: T.explore.badge.nextAiringIn(duration)
 }
 
 /**
@@ -199,6 +196,11 @@ fun catalogBadgeShortForms(item: CatalogItem): Map<String, BadgeShortForm> =
 private fun viewersBadge(audience: CatalogAudience?, locale: String): String? {
     val viewers = audience?.viewers?.takeIf { it > 0 } ?: return null
     val period = audience.viewersPeriod ?: return null
+    return viewersLabel(viewers, period, locale)
+}
+
+/** How many watched a title within [period], as its card's badge and its detail page's chip say it. */
+internal fun viewersLabel(viewers: Int, period: CatalogAudiencePeriod, locale: String): String {
     val n = compactPluralCount(viewers.toLong())
     val count = formatCompactNumber(viewers.toLong(), locale)
     return when (period) {
@@ -208,13 +210,6 @@ private fun viewersBadge(audience: CatalogAudience?, locale: String): String? {
         CatalogAudiencePeriod.YEAR -> T.explore.stats.viewersYear(n, count)
         CatalogAudiencePeriod.ALL_TIME -> T.explore.stats.viewersAllTime(n, count)
     }
-}
-
-/** A 0–10 score: whole without decimals (`8`), otherwise one decimal (`8.4`). */
-private fun formatScore(value: Double): String {
-    if (value == floor(value)) return value.toLong().toString()
-    val tenths = (value * 10).roundToLong()
-    return "${tenths / 10}.${tenths % 10}"
 }
 
 /** `#RRGGBB` as opaque `0xAARRGGBB`; null for anything else. */

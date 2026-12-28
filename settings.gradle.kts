@@ -3,7 +3,7 @@ pluginManagement {
     repositories {
         // dev.edde746's plugins (kmp-kit, mpv-build) come only from their Maven repository, markers dev.edde746.<id>.
         exclusiveContent {
-            forRepository { maven("https://edde746.github.io/maven/") }
+            forRepository { maven("https://maven.edde746.dev/") }
             filter { includeGroupByRegex("""dev\.edde746(\..+)?""") }
         }
         google()
@@ -14,16 +14,26 @@ pluginManagement {
 
 plugins {
     // Provisions the JDK toolchains a host lacks: 27 (shared, dev, ui-compose) and 25 (the
-    // desktop modules; JetBrains Runtime on Linux).
+    // desktop modules; Temurin, Microsoft's OpenJDK on Windows arm64).
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
 dependencyResolutionManagement {
     repositories {
-        // dev.edde746's libraries (kmp-kit, mpv-build) come only from their Maven repository.
+        // dev.edde746's libraries (kmp-kit, mpv-build, compose-dcomp) come only from their Maven repository.
         exclusiveContent {
-            forRepository { maven("https://edde746.github.io/maven/") }
+            forRepository { maven("https://maven.edde746.dev/") }
             filter { includeGroup("dev.edde746") }
+        }
+        // SDL's Windows builds (the desktop app's game controllers) come only from SDL's GitHub releases.
+        exclusiveContent {
+            forRepository {
+                ivy("https://github.com/libsdl-org/SDL/releases/download") {
+                    patternLayout { artifact("release-[revision]/[module]-[revision]-[classifier].[ext]") }
+                    metadataSources { artifact() }
+                }
+            }
+            filter { includeModule("org.libsdl", "SDL3") }
         }
         google()
         mavenCentral()

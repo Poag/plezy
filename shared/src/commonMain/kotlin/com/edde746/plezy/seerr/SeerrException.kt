@@ -1,14 +1,10 @@
 package com.edde746.plezy.seerr
 
 /**
- * A Seerr failure. [message] is English, for logs; [display] is the localized text a screen shows, when there is one
- * ([text] falls back to [message]).
+ * A Seerr failure. [message] is English, for logs; [display] is the localized text a screen shows, when there is one.
  */
 sealed class SeerrException(override val message: String, cause: Throwable? = null) : Exception(message, cause) {
     abstract val display: String?
-
-    /** What a screen shows: [display], else [message]. */
-    val text: String get() = display ?: message
 
     /**
      * The address doesn't lead to a reachable, initialized Seerr. [statusCode] is the status of the answer that
@@ -41,6 +37,9 @@ sealed class SeerrException(override val message: String, cause: Throwable? = nu
     class Api(message: String, val statusCode: Int) : SeerrException(message) {
         override val display: String? get() = null
     }
+
+    /** Seerr took a request but had nothing left to request (HTTP 202): no request was made. */
+    class NothingToRequest(message: String, override val display: String) : SeerrException(message)
 
     /**
      * Seerr's permission middleware refused a live session the action's permission bit. Its answer is the same as a

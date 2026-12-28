@@ -8,6 +8,7 @@ import com.edde746.plezy.input.KeySource
 import com.edde746.plezy.input.PlayerCommand
 import com.edde746.plezy.playback.session.LiveWindow
 import com.edde746.plezy.playback.session.NextEpisode
+import com.edde746.plezy.playback.session.SessionChapter
 import dev.edde746.mpv.engine.Chapter
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -113,17 +114,6 @@ class KeySeekTest {
     }
 
     @Test
-    fun theTiersAndTheStepClamp() {
-        assertEquals(1.5, SeekBurst.steppedMultiplier(1))
-        assertEquals(1.5, SeekBurst.steppedMultiplier(5))
-        assertEquals(3.0, SeekBurst.steppedMultiplier(6))
-        assertEquals(3.0, SeekBurst.steppedMultiplier(15))
-        assertEquals(6.0, SeekBurst.steppedMultiplier(16))
-        assertEquals(6.0, SeekBurst.steppedMultiplier(30))
-        assertEquals(10.0, SeekBurst.steppedMultiplier(31))
-    }
-
-    @Test
     fun aStepIsClampedToTwoMinutes() = playerTest(InputProfile.TV, preferences = PlayerChoices(seekSeconds = 60)) {
         playing(position = 600.0, duration = 3600.0)
         advance(5.seconds)
@@ -218,6 +208,29 @@ class KeySeekTest {
         assertFalse(state.controlsVisible)
     }
 
+    /** The server lists two chapters, the file twenty six: the media keys step through the server's, as the timeline shows. */
+    private fun PlayerHarness.serverAndFileChapters() {
+        sessionInfo { it.copy(chapters = listOf(SessionChapter("Cold Open", 0.0), SessionChapter("The Heist", 300.0))) }
+        engineState { it.copy(chapters = (0 until 26).map { Chapter("File $it", it * 20.0) }) }
+    }
+
+    @Test
+    fun aMediaFastForwardKeySkipsToTheServersNextChapter() = remoteTest {
+        playing(position = 100.0, duration = 3600.0)
+        serverAndFileChapters()
+        tap(InputKey.MEDIA_FAST_FORWARD)
+        assertEquals("Chapter: \u2068The Heist\u2069", state.osd)
+        assertEquals(listOf(300.0), engine.seeks.map { it.first })
+    }
+
+    @Test
+    fun aMediaRewindKeySkipsBackToTheServersChapter() = remoteTest {
+        serverAndFileChapters()
+        tap(InputKey.MEDIA_REWIND)
+        assertEquals("Chapter: \u2068The Heist\u2069", state.osd)
+        assertEquals(listOf(300.0), engine.seeks.map { it.first })
+    }
+
     @Test
     fun aBackwardChapterSeekAtTheVeryStartAnnouncesNothing() = remoteTest {
         playing(position = 0.0, duration = 3600.0)
@@ -250,6 +263,48 @@ class KeySeekTest {
         assertEquals(listOf(640.0), engine.seeks.map { it.first })
         assertNull(state.skipBadge)
         assertTrue(state.controlsVisible)
+    }
+
+    // A held arrow's repeats that reached the window late (the window keeps them from the screen)
+
+    @Test
+    fun lateRepeatsStepTheHeldArrowsSeekAsFarAsOnTime() = remoteTest {
+        input(InputEvent.KeyDown(InputKey.RIGHT, source = KeySource.REMOTE))
+        assertTrue(store.lateSeekStep(forward = true))
+        input(InputEvent.KeyDown(InputKey.RIGHT, repeat = true, source = KeySource.REMOTE))
+        assertTrue(store.lateSeekStep(forward = true))
+        assertTrue(engine.seeks.isEmpty())
+        input(InputEvent.KeyUp(InputKey.RIGHT))
+        assertEquals(listOf(655.0), engine.seeks.map { it.first }, "10 s and three repeats at 1.5×, as three on time")
+        assertFalse(state.controlsVisible)
+    }
+
+    @Test
+    fun aLateRepeatStartsNothing() = remoteTest {
+        assertFalse(store.lateSeekStep(forward = true), "no press of its key under way")
+        tap(InputKey.RIGHT)
+        assertFalse(store.lateSeekStep(forward = true), "its key already let go")
+        input(InputEvent.KeyDown(InputKey.LEFT, source = KeySource.REMOTE))
+        assertFalse(store.lateSeekStep(forward = true), "the other way")
+        input(InputEvent.KeyUp(InputKey.LEFT))
+        advance(2.seconds)
+        assertEquals(listOf(610.0, 600.0), engine.seeks.map { it.first })
+        assertFalse(state.controlsVisible)
+    }
+
+    @Test
+    fun aLateRepeatStepsTheFocusedTimelineOnlyWhileItHasFocus() = playerTest(InputProfile.TV) {
+        playing(position = 600.0, duration = 3600.0)
+        dispatch(PlayerCommand.ShowControls)
+        input(InputEvent.ControlFocus(onControl = true))
+        store.onTimelineFocusChanged(true)
+        input(InputEvent.KeyDown(InputKey.RIGHT, source = KeySource.REMOTE))
+        assertTrue(store.lateSeekStep(forward = true))
+        assertEquals("10:25", timeline.position)
+        store.onTimelineFocusChanged(false)
+        assertFalse(store.lateSeekStep(forward = true), "focus on another control: its repeats aren't the seek's")
+        input(InputEvent.KeyUp(InputKey.RIGHT))
+        assertEquals(listOf(625.0), engine.seeks.map { it.first })
     }
 
     // The keyboard's seek shortcuts

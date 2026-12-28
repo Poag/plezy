@@ -25,7 +25,6 @@ import com.edde746.plezy.model.mergeLibraryCopies
 import com.edde746.plezy.model.parseGlobalKey
 import com.edde746.plezy.model.rankSearchHits
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -150,8 +149,11 @@ class DataAggregationService(
         return servers.onlineClients.filterKeys { it in serverIds }
     }
 
-    /** Libraries of every online server ([serverIds] restricts the fan-out), each server under its own deadline. */
-    suspend fun getMediaLibrariesFromAllServers(serverIds: Set<ServerId>? = null): LibraryAggregationResult {
+    /**
+     * Libraries of every online server ([serverIds] restricts the fan-out), each server under its own deadline;
+     * [refresh] as [MediaBackend.fetchLibraries] takes it.
+     */
+    suspend fun getMediaLibrariesFromAllServers(serverIds: Set<ServerId>? = null, refresh: Boolean = false): LibraryAggregationResult {
         val clients = clientsFor(serverIds)
         if (clients.isEmpty()) {
             Log.w(TAG) { "No online servers available for fetching libraries" }
@@ -159,7 +161,7 @@ class DataAggregationService(
         }
         val legs = fanOut(clients, { "Failed library fetch from $it" }) { serverId, client ->
             withinServerDeadline(MediaServerTimeouts.LIBRARY_LIST_SERVER_DEADLINE, "Library fetch on $serverId") {
-                client.fetchLibraries()
+                client.fetchLibraries(refresh)
             }
         }
         return LibraryAggregationResult(legs.values.flatten(), legs.succeeded, legs.cancelled, legs.failed)
@@ -238,47 +240,42 @@ class DataAggregationService(
         val duplicateBuckets = buckets.filterNotNull().groupingBy { it }.eachCount().filterValues { it > 1 }.keys
         if (duplicateBuckets.isEmpty()) return ContinueWatchingRows(items, emptyMap())
 
-        val identityKeys: List<Set<String>> = coroutineScope {
-            val externalIdLoads = HashMap<String, Deferred<ExternalIds?>>()
-            val loads = items.mapIndexed { index, item ->
-                if (buckets[index] !in duplicateBuckets) return@mapIndexed null
-                val external = externalIdsLoad(item, externalIdLoads)
-                async { identityKeysOf(item, external?.await()) }
-            }
-            loads.map { it?.await() ?: emptySet() }
+        val targets = items.mapIndexed { index, item -> if (buckets[index] in duplicateBuckets) identityTarget(item) else null }
+        val externalIds = externalIdsByServer(targets.filterNotNull())
+        val identityKeys = items.mapIndexed { index, item ->
+            if (buckets[index] !in duplicateBuckets) return@mapIndexed emptySet()
+            identityKeysOf(item, targets[index]?.let { (serverId, id) -> externalIds[serverId]?.get(id) })
         }
 
+        // Every row is a group in its slot; one a later row links to an earlier group moves there and leaves its own empty.
         val keyToGroup = HashMap<String, Int>()
         val groups = mutableListOf<MutableList<MediaItem>>()
-        val groupSlots = LinkedHashMap<Int, Int>()
-        val result = mutableListOf<MediaItem>()
         for ((index, item) in items.withIndex()) {
             val keys = identityKeys[index]
-            if (buckets[index] !in duplicateBuckets || keys.isEmpty()) {
-                result += item
+            val touched = keys.mapNotNull(keyToGroup::get).distinct().sorted()
+            if (touched.isEmpty()) {
+                for (key in keys) keyToGroup[key] = groups.size
+                groups += mutableListOf(item)
                 continue
             }
-            val joined = keys.firstNotNullOfOrNull { keyToGroup[it] }
-            if (joined != null) {
-                groups[joined].add(item)
-                continue
+            val joined = touched.first()
+            for (other in touched.drop(1)) {
+                groups[joined] += groups[other]
+                groups[other].clear()
+                for (entry in keyToGroup) if (entry.value == other) entry.setValue(joined)
             }
-            val groupIndex = groups.size
-            groups += mutableListOf(item)
-            for (key in keys) keyToGroup[key] = groupIndex
-            groupSlots[result.size] = groupIndex
-            result += item
+            groups[joined] += item
+            for (key in keys) keyToGroup[key] = joined
         }
 
-        if (groupSlots.isEmpty()) return ContinueWatchingRows(result, emptyMap())
+        if (groups.all { it.size < 2 }) return ContinueWatchingRows(items, emptyMap())
         val lastPlayed = localLastPlayed()
         val copies = LinkedHashMap<String, List<MediaItem>>()
-        for ((slot, groupIndex) in groupSlots) {
-            val members = groups[groupIndex]
-            if (members.size < 2) continue
+        val result = groups.filter { it.isNotEmpty() }.map { members ->
+            if (members.size < 2) return@map members.single()
             val shown = preferLocallyLastPlayed(members, lastPlayed)
-            result[slot] = shown
             copies[shown.globalKey] = members.sortedWith { a, b -> compareLibraryCopies(a, b) }
+            shown
         }
         return ContinueWatchingRows(result, copies)
     }
@@ -313,27 +310,30 @@ class DataAggregationService(
         return "$scope:$normalized"
     }
 
-    /** The external ids of [item]'s show or movie, one request per global key; null when nothing can be asked. */
-    private fun kotlinx.coroutines.CoroutineScope.externalIdsLoad(
-        item: MediaItem,
-        loads: MutableMap<String, Deferred<ExternalIds?>>,
-    ): Deferred<ExternalIds?>? {
+    /** The server and id of [item]'s show or movie, whose external ids identify it; null when there is none. */
+    private fun identityTarget(item: MediaItem): Pair<ServerId, String>? {
         val serverId = ServerId.tryParse(item.serverId) ?: return null
         val targetId = identityTargetId(item)?.takeIf { it.isNotEmpty() } ?: return null
-        val client = servers.client(serverId) ?: return null
-        return loads.getOrPut(buildGlobalKey(serverId, targetId)) {
-            async {
-                try {
-                    client.fetchExternalIds(targetId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.d(TAG, e) { "Failed to resolve Continue Watching identity for ${item.globalKey}" }
-                    null
-                }
-            }
-        }
+        return serverId to targetId
     }
+
+    /** The external ids of [targets], asked of each server at once; a server that is gone or fails answers none. */
+    private suspend fun externalIdsByServer(targets: List<Pair<ServerId, String>>): Map<ServerId, Map<String, ExternalIds>> =
+        coroutineScope {
+            targets.groupBy({ it.first }, { it.second }).map { (serverId, ids) ->
+                async {
+                    val client = servers.client(serverId) ?: return@async null
+                    try {
+                        serverId to client.fetchExternalIds(ids)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.d(TAG, e) { "Failed to resolve Continue Watching identities on $serverId" }
+                        null
+                    }
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
 
     private fun identityKeysOf(item: MediaItem, externalIds: ExternalIds?): Set<String> {
         val scope = identityScope(item) ?: return emptySet()

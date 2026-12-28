@@ -235,7 +235,6 @@ class PlaybackSourceResolverTest {
     private fun startupChoice() = QualityChoice.atStartup(
         requested = null,
         offlineLibraryMode = false,
-        live = false,
         serverSupportsTranscoding = true,
         onCellularOnly = false,
         cellularDefault = null,
@@ -271,6 +270,17 @@ class PlaybackSourceResolverTest {
             ),
             opened,
         )
+    }
+
+    @Test
+    fun `picking original streams it when the downloaded copy was transcoded`() = runTest {
+        downloads.add(FakeDownloads.Copy("srv", "movie-1", listOf("/downloads/movie-1.mkv"), transcodeQuality = TranscodeQualityPreset.P720_2MBPS))
+
+        assertEquals("file:///downloads/movie-1.mkv", open(startupChoice(), audioStreamId = 1), "the saved default plays the download")
+        val original = startupChoice().picked(TranscodeQualityPreset.ORIGINAL)
+        assertEquals("https://example.invalid/switch/original/audio-1", open(original, audioStreamId = 1))
+        val offline = resolver(switchClient).resolve(options(testItem("movie-1", "srv")), offlineLibraryMode = true)
+        assertEquals("file:///downloads/movie-1.mkv", offline.result.videoUrl)
     }
 
     // The downloaded copy.

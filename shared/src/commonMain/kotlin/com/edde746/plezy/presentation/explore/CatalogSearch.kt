@@ -1,6 +1,7 @@
 package com.edde746.plezy.presentation.explore
 
 import com.edde746.plezy.catalog.CatalogItem
+import com.edde746.plezy.catalog.toMediaItems
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.strings.T
@@ -115,10 +116,11 @@ internal class CatalogSearch(
             }
             if (ticket != generation) return@launch
             inFlightQuery = null
-            results = found.orEmpty().map { it.toMediaItem() }
+            results = found.orEmpty().toMediaItems()
             failed = found == null
             searching = false
-            lastSearchedQuery = query
+            // A failed query was not answered: going back to it searches again.
+            lastSearchedQuery = if (failed) "" else query
             changed()
         }.also { searchJob = it }
     }

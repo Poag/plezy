@@ -22,17 +22,18 @@ import PlezyKit
 /// - Mac: the window's sidebar (`NavigationSplitView`, `Sidebar`) with the destinations, the libraries and the running
 ///   profile at its bottom, whose menu holds Settings (no row of its own), which Always Keep Sidebar Open keeps shown;
 ///   the toolbar is compact (the window's `unifiedCompact` style) and holds navigation only.
-/// - Apple TV: the top tab bar, its tabs names alone but the last, Search, the magnifying glass alone.
+/// - Apple TV: the system sidebar (`sidebarAdaptable`), folded to the shown page's name at its top leading corner: the
+///   destinations but Libraries, Search last, then the libraries as iPad's sidebar lists them, each its own page.
 ///
 /// A stack with no top-level destination (the sign-in, the required profile picker, a `--dev-open` start on another
 /// screen) shows its screens without the chrome: the root switch between signing in and the running app. Offline, the
 /// running profile's item in the chrome carries the offline mark and its menu starts with Reconnect (iPhone's profile tab,
 /// the sidebars' `ProfileHeader`; Settings' profile row, which Apple TV and iPad's bar without a sidebar have alone);
-/// nothing over the screens moves. While a server refuses the account, a line over the screens says so
-/// (`ShellNoticeLine`): on iOS across the top of each tab's stack, whose screens start under it (`tabScreen`). The
-/// shell's toasts show in the band at the foot of the screen on top (`ToastRelay`, `RouteStack`), clear of the tab bar,
-/// the mini-player and the cast or playback bar, and over the Mac's Now Playing in its own. The menus' destinations
-/// (`AppCommands`) go through the shell too. Music: Now
+/// nothing over the screens moves. The profile picker a return to the app asks for covers all of it (`pickerCover`).
+/// While a server refuses the account, a line over the screens says so (`ShellNoticeLine`): on iOS across the top of
+/// each tab's stack, whose screens start under it (`tabScreen`). The shell's toasts show in the band at the foot of the
+/// screen on top (`ToastRelay`, `RouteStack`), clear of the tab bar, the mini-player and the cast or playback bar, and
+/// over the Mac's Now Playing in its own. The menus' destinations (`AppCommands`) go through the shell too. Music: Now
 /// Playing is a full-screen cover while it is the top screen; on the Mac the full-window player over the window, with the playback
 /// bar and its side panel on the split view while music plays (`MacNowPlaying`). On Apple TV the remote's Play/Pause
 /// that no screen takes pauses the music or plays it again (`NowPlayingCenter.remotePlayPause`).
@@ -74,6 +75,8 @@ struct AppShell: View {
     @State private var coverShown = false
     /// The player's cover waiting for a sheet over the shell to go (`showCover`).
     @State private var coverWait: Task<Void, Never>?
+    /// The window this shell is in, once it is in one.
+    @State private var scene: UIWindowScene?
     #endif
     #if os(iOS)
     /// The tabs show as iPad's sidebar (not as a tab bar).
@@ -88,6 +91,10 @@ struct AppShell: View {
     @State private var nowPlayingTab = false
     /// The Casting tab is the selected one.
     @State private var castingTab = false
+    /// The libraries picked in the sidebar so far (`sidebarLibraryPicks`).
+    @State private var libraryPicks = 0
+    /// The tab view's own top safe area (`shellSafeTop`).
+    @State private var shellSafeTop: CGFloat = 0
     #endif
 
     init(app: AppModel) {
@@ -105,9 +112,16 @@ struct AppShell: View {
         let layout = BackStackLayout.companion.of(backStack: app.backStack)
         let screens = layout.screens
         let playerShown = screens.last is RoutePlayer
-        // The required profile picker a return to the app asked for covers the player, which stays up, paused, under it.
-        let overPlayer = layout.overPlayer
         let nowPlaying = screens.last is RouteNowPlaying
+        // The profile picker a return to the app asked for covers whatever it showed, which stays as it was under it: a
+        // player stays up, paused. Over the player and Now Playing it goes in their own cover, which the shell can't
+        // draw over.
+        let cover = layout.cover
+        #if os(macOS)
+        let coverInCover = false
+        #else
+        let coverInCover = playerShown || nowPlaying
+        #endif
         // iPhone's, iPad's and Apple TV's Now Playing is a full-screen cover, which the shell can't present over: while it
         // shows, its own hosts present the item menus (its ⋯) and the download flows' questions.
         #if os(macOS)
@@ -120,7 +134,16 @@ struct AppShell: View {
         // The tier the user's visual effects choice picks: the views below read it (`reducedEffects`), the artwork's
         // memory budget follows it (`ArtworkPipeline.use`).
         let reduced = ArtworkScreen.display(scale: displayScale, tv: appearance.tv, visualEffects: appearance.visualEffects).reduced
-        chrome(shell: shell, screens: screens.filter { !($0 is RouteNowPlaying) }, nowPlaying: nowPlaying)
+        chrome(shell: shell, screens: screens.filter { !($0 is RouteNowPlaying) }, nowPlaying: nowPlaying, cover: coverInCover ? [] : cover)
+            #if os(iOS)
+            // Under the profile picker nothing takes a touch, a key or VoiceOver.
+            .disabled(!cover.isEmpty)
+            .accessibilityHidden(!cover.isEmpty)
+            .overlay { if !coverInCover { pickerCover(cover) } }
+            #endif
+            #if !os(macOS)
+            .onChange(of: cover.isEmpty) { _, none in if !none { Self.closePresentations(coverStays: coverInCover) } }
+            #endif
             #if os(macOS)
             // Under Now Playing, which covers the window, the screens aren't the ones shown.
             .environment(\.screenOnTop, !nowPlaying)
@@ -145,7 +168,7 @@ struct AppShell: View {
             .modifier(PadShellTop())
             #elseif os(tvOS)
             .safeAreaInset(edge: .top, spacing: 0) {
-                if TopLevelDestination.companion.selectedIn(backStack: screens) != nil { ShellNoticeLine(app: app) }
+                if cover.isEmpty, TopLevelDestination.companion.selectedIn(backStack: screens) != nil { ShellNoticeLine(app: app) }
             }
             // The remote's Play/Pause that no screen takes (the player and the guide take their own) pauses the music or
             // plays it again, on Now Playing too; without music it does nothing.
@@ -155,6 +178,11 @@ struct AppShell: View {
             #if !os(macOS)
             .fullScreenCover(isPresented: nowPlayingBinding(nowPlaying)) {
                 NowPlayingScreen(app: app)
+                    .disabled(!cover.isEmpty)
+                    .environment(\.underPicker, !cover.isEmpty)
+                    .overlay { pickerCover(cover) }
+                    .pinPrompt(app.pin.state, prompter: app.session.onboarding.pin)
+                    .environment(\.underPicker, false)
                     #if os(tvOS)
                     .onPlayPauseCommand { AppleAppPlatform.musicNowPlaying.remotePlayPause() }
                     #else
@@ -187,7 +215,7 @@ struct AppShell: View {
             #endif
             // Items' and playlists' menus, their questions and sheets.
             .mediaMenuHost(app.menu, presenting: !covered)
-            .modifier(ShellPrompts(app: app, pinElsewhere: pinInPlayerCover(overPlayer)))
+            .modifier(ShellPrompts(app: app))
             // A sheet route on top of the shown stack (Seerr's request) over its screens; closing it pops it.
             .appSheet(item: layout.sheet.map(RouteKey.init), onDismiss: {
                 if let sheet = layout.sheet { _ = app.navigator.pop(route: sheet) }
@@ -197,6 +225,9 @@ struct AppShell: View {
             .modifier(ShellNotices(app: app, toasts: toasts))
             .watchNotices(app, relay: toasts)
             .userMenuNotices(app, relay: toasts)
+            // The PIN the picker or a switch asks for stays up over the picker, as the cast prompt below does.
+            .environment(\.underPicker, !cover.isEmpty)
+            .modifier(ShellPin(app: app, elsewhere: coverInCover))
             .formFactorEnvironment(tv: appearance.tv)
             .environment(\.visualEffects, appearance.visualEffects)
             .environment(\.reducedEffects, reduced)
@@ -209,11 +240,14 @@ struct AppShell: View {
             // Casting: the receiver's pairing question over everything, the sender's control sheet (from the cast bar)
             // and its notices, while no cover is up over the shell (the player's and Now Playing's show their own).
             .castReceiverPrompt(app.cast)
-            .castControls(app.cast, presenting: !covered && !playerShown)
+            .castControls(app.cast, presenting: !covered && !playerShown && cover.isEmpty)
             .castNotice(app.cast, shown: !covered && !playerShown, in: toasts)
             .environment(\.cast, app.cast)
             // Game controllers' menu key and Back (and on the Mac the window's Escape).
-            .gamepadInput(app, playerShown: playerShown && overPlayer == nil)
+            .gamepadInput(app, playerShown: playerShown && cover.isEmpty)
+            #if !os(macOS)
+            .environment(\.windowScene, scene)
+            #endif
             .task { await app.observe() }
             // The start's work that waits for the app's first frame (`afterFirstFrame`): the shell is on screen.
             .onAppear { AfterFirstFrameKt.afterFirstFrame(graph: app.session.graph, platform: app.platform) }
@@ -224,31 +258,34 @@ struct AppShell: View {
             .modifier(LibrarySelectionWatch(libraries: libraries) { pickedTab = nil })
             .onChange(of: highlightedTab(shell, screens: screens)) { pickedTab = nil }
             #if !os(tvOS)
-            // The menus' destinations (`AppCommands`), but while the player is up. The Mac's View menu lists the
-            // sidebar's rows, Search aside (its own item, ⌘F, focuses the field): no Libraries, whose libraries are the
-            // sidebar's rows, and no Settings, the app menu's.
-            .focusedSceneValue(\.destinationPicker, playerShown ? nil : DestinationPicker(
+            // The menus' destinations (`AppCommands`), but while the player or the profile picker is up. The Mac's View
+            // menu lists the sidebar's rows, Search aside (its own item, ⌘F, focuses the field): no Libraries, whose
+            // libraries are the sidebar's rows, and no Settings, the app menu's.
+            .focusedSceneValue(\.destinationPicker, playerShown || !cover.isEmpty ? nil : DestinationPicker(
                 session: app.session, destinations: menuDestinations(shell), language: InterfaceLocale.shared.tag.value as String,
                 tv: appearance.tv
             ))
             #endif
             #if os(iOS)
             // The Playback menu's player while its cover is up.
-            .playbackCommands(playerShown && coverShown && overPlayer == nil ? playback : nil)
+            .playbackCommands(playerShown && coverShown && cover.isEmpty ? playback : nil)
             #endif
             #if os(macOS)
             .overlay {
                 if playerShown, let playback {
-                    playerContent(playback, overPlayer: overPlayer)
-                    pickerOverPlayer(overPlayer)
+                    playerContent(playback, covered: false)
                 }
             }
             #else
             .fullScreenCover(isPresented: playerBinding) {
                 ZStack {
                     Palette.background.ignoresSafeArea()
-                    if let playback { playerContent(playback, overPlayer: overPlayer) }
-                    pickerOverPlayer(overPlayer)
+                        .pinPrompt(app.pin.state, prompter: app.session.onboarding.pin)
+                        .formFactorEnvironment(tv: appearance.tv)
+                        .environment(\.visualEffects, appearance.visualEffects)
+                        .environment(\.reducedEffects, reduced)
+                    if let playback { playerContent(playback, covered: !cover.isEmpty) }
+                    pickerCover(cover)
                         .formFactorEnvironment(tv: appearance.tv)
                         .environment(\.visualEffects, appearance.visualEffects)
                         .environment(\.reducedEffects, reduced)
@@ -257,9 +294,14 @@ struct AppShell: View {
                 // safe area (the iPhone Duo's screens) and push the controls off the screen's centre.
                 .verticalBarDisabled()
             }
+            .background { SceneReader(scene: $scene).accessibilityHidden(true) }
             .onChange(of: playerShown, initial: true) { _, shown in
+                #if os(iOS)
+                // Here, not in the player's screen, which a playback replacing another makes anew.
+                PlayerOrientation.playerShown(shown)
+                #endif
                 coverWait?.cancel()
-                if shown, Self.sheetUp {
+                if shown, sheetUp {
                     coverWait = Task { await showCoverAfterSheets() }
                 } else if shown {
                     showCover()
@@ -270,45 +312,56 @@ struct AppShell: View {
             #endif
     }
 
-    private func playerContent(_ playback: PlayerModel, overPlayer: (any Route)?) -> some View {
+    private func playerContent(_ playback: PlayerModel, covered: Bool) -> some View {
         PlayerScreen(playback: playback).id(ObjectIdentifier(playback))
-            .disabled(overPlayer != nil)
+            .disabled(covered)
+            .environment(\.underPicker, covered)
             .castPlayerPicker(app.cast)
             .castNotice(app.cast, shown: true)
             .environment(\.cast, app.cast)
+            #if os(macOS)
+            .environment(\.playerPresence, PlayerPresence(observed: { [app] in app.playerShown }, now: { [app] in app.playerShownNow }))
+            #endif
     }
 
-    /// The required profile picker over the player (`BackStackLayout.overPlayer`), in a stack of its own for its Back.
+    #if !os(macOS)
+    /// The profile picker a return to the app asked for (`BackStackLayout.cover`) and the screens opened from it, in a
+    /// stack of their own. No Back leaves the picker: in the player's and Now Playing's cover the remote's would close
+    /// that.
     @ViewBuilder
-    private func pickerOverPlayer(_ route: (any Route)?) -> some View {
-        if let route {
-            NavigationStack { RouteView(app: app, route: route) }
+    private func pickerCover(_ cover: [any Route]) -> some View {
+        if !cover.isEmpty {
+            RouteStack(app: app, stack: cover, toasts: nil)
                 .background(Palette.background.ignoresSafeArea())
-                .pinPrompt(pinInPlayerCover(route) ? app.pin.state : nil, prompter: app.session.onboarding.pin)
+                #if os(tvOS)
+                .onExitCommand(perform: cover.count == 1 ? {} : nil)
+                .onKeyPress(.escape) { cover.count == 1 ? .handled : .ignored }
+                #endif
+                .environment(\.underPicker, false)
         }
     }
-
-    /// The shell can't present over the player's full-screen cover (iOS, tvOS): the picker over it asks for PINs.
-    private func pinInPlayerCover(_ overPlayer: (any Route)?) -> Bool {
-        #if os(macOS)
-        false
-        #else
-        overPlayer != nil
-        #endif
-    }
+    #endif
 
     @ViewBuilder
-    private func chrome(shell: ShellUiState, screens: [any Route], nowPlaying: Bool) -> some View {
-        if TopLevelDestination.companion.selectedIn(backStack: screens) == nil {
+    private func chrome(shell: ShellUiState, screens: [any Route], nowPlaying: Bool, cover: [any Route]) -> some View {
+        #if os(tvOS)
+        // In the shell's place, as at the start: focus can't reach the sidebar, and Back at the picker leaves the app.
+        let gate = !cover.isEmpty ? cover : TopLevelDestination.companion.selectedIn(backStack: screens) == nil ? screens : nil
+        #else
+        let gate = TopLevelDestination.companion.selectedIn(backStack: screens) == nil ? screens : nil
+        #endif
+        if let gate {
             // Signing in, the required profile pick: no chrome.
-            RouteStack(app: app, stack: screens, toasts: toasts)
+            RouteStack(app: app, stack: gate, toasts: toasts)
+                .environment(\.underPicker, false)
         } else {
             #if os(macOS)
             // The Mac's own sidebar: a `TabView`'s sidebar rows carry no accessibility identifiers there, and the
             // player's overlay loses the keyboard to it.
             splitChrome(shell: shell, screens: screens, nowPlaying: nowPlaying)
             #elseif os(tvOS)
-            tabs(shell: shell, screens: screens)
+            // The shown destination's pages push over the tab view, its sidebar's collapsed label with it.
+            RouteStack(app: app, stack: screens, toasts: toasts, tabView: AnyView(tabs(shell: shell, screens: screens)))
             #else
             if #available(iOS 18, *) {
                 tabs(shell: shell, screens: screens)
@@ -525,8 +578,14 @@ struct AppShell: View {
         let searchAtEnd = searchRole != nil
         #endif
         let searchLast = searchAtEnd && shell.destinations.contains(.search) && !held.contains(.search)
+        #if os(tvOS)
+        // Apple TV's sidebar lists the libraries themselves (`librarySections`): no Libraries row.
+        let rows = shell.destinations.filter { $0 != .libraries }
+        #else
+        let rows = shell.destinations
+        #endif
         return TabView(selection: selection) {
-            ForEach(shell.destinations.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
+            ForEach(rows.filter { !held.contains($0) && !(searchLast && $0 == .search) }, id: \.self) { destination in
                 destinationTab(destination, role: nil, shell: shell, screens: screens, host: host, held: held, sidebarOnly: sidebarOnly)
             }
             #if os(iOS)
@@ -547,7 +606,7 @@ struct AppShell: View {
                 Tab(value: ShellTab.nowPlaying) {
                     NowPlayingTabPage(music: music)
                 } label: {
-                    Text(T.shared.music.nowPlaying)
+                    Label(T.shared.music.nowPlaying, systemImage: "waveform")
                 }
                 .accessibilityIdentifier("nav.nowPlaying")
             }
@@ -556,7 +615,7 @@ struct AppShell: View {
                 Tab(value: ShellTab.casting) {
                     CastTabPage(cast: app.cast)
                 } label: {
-                    Text(T.shared.cast.title)
+                    Label(T.shared.cast.title, systemImage: "airplayvideo")
                 }
                 .accessibilityIdentifier("nav.casting")
             }
@@ -567,6 +626,10 @@ struct AppShell: View {
             #if os(iOS)
             // iPad's sidebar alone: iPhone's bar leaves what it has no place for to the profile's tab.
             if let libraries, shell.destinations.contains(.libraries), UIDevice.current.userInterfaceIdiom == .pad {
+                librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
+            }
+            #elseif os(tvOS)
+            if let libraries, shell.destinations.contains(.libraries) {
                 librarySections(libraries.state.state, shell: shell, screens: screens, host: host)
             }
             #endif
@@ -585,7 +648,10 @@ struct AppShell: View {
         .tint(sidebarShown ? Palette.onSurfaceVariant : Palette.primary)
         #endif
         #if os(tvOS)
-        .background(TabBarSelect { repick(shell, screens: screens) })
+        .tabViewStyle(.sidebarAdaptable)
+        .environment(\.sidebarLibraryPicks, libraryPicks)
+        .environment(\.shellSafeTop, shellSafeTop)
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { shellSafeTop = $0 }
         #endif
         // Made anew when the destinations change (offline, online again, Explore turned on): the bar's buttons for tabs
         // added to a shown tab view carry no accessibility identifiers, and Apple TV's bar kept its selection by index,
@@ -609,12 +675,27 @@ struct AppShell: View {
             .keepsSidebarShown(app.appearance.state.alwaysKeepSidebarOpen, shown: sidebarShown)
             .modifier(profileMenu(held, shell: shell))
         #else
-        // Apple TV's bar made with its destinations already decided (a start or sign-in that knew them) came up with
-        // buttons without identifiers, as iPhone's did.
         return tabScreen(destination, shell: shell, screens: screens, host: host, tab: tab)
-            .tabBarIdentifiers(Dictionary(shell.destinations.map { ($0.label, $0.accessibilityId) }) { first, _ in first })
+            .tabBarIdentifiers(sidebarIds(shell))
         #endif
     }
+
+    #if os(tvOS)
+    /// The sidebar's rows' identifiers by their titles: the destinations', Now Playing's and Casting's, then the
+    /// libraries' (`nav.library.<title>`).
+    private func sidebarIds(_ shell: ShellUiState) -> [String: String] {
+        var ids = Dictionary(shell.destinations.map { ($0.label, $0.accessibilityId) }) { first, _ in first }
+        ids[T.shared.music.nowPlaying] = "nav.nowPlaying"
+        ids[T.shared.cast.title] = "nav.casting"
+        if let state = libraries?.state.state {
+            let rows = state.railSections(hiddenOnes: false).flatMap(\.rows) + state.railEntries(hiddenOnes: true).compactMap(\.libraryRow)
+            for row in rows where ids[row.library.title] == nil {
+                ids[row.library.title] = "nav.library.\(row.library.title)"
+            }
+        }
+        return ids
+    }
+    #endif
 
     /// The role of Search's tab: on iPhone from iOS 26 the round button at the tab bar's trailing end, apart from the
     /// other tabs, where the system's search field (Search's `searchable`) docks in the bar as the tab shows. Before
@@ -631,9 +712,9 @@ struct AppShell: View {
     }
     #endif
 
-    #if os(iOS)
-    /// iPad's sidebar's libraries: the visible ones (under their servers' names where the list groups them by server,
-    /// `railSections`), then Hidden libraries; each shows Libraries with it selected.
+    #if !os(macOS)
+    /// iPad's and Apple TV's sidebar's libraries: the visible ones (under their servers' names where the list groups them
+    /// by server, `railSections`), then Hidden libraries; each shows Libraries with it selected.
     @available(iOS 18, *)
     @TabContentBuilder<ShellTab>
     private func librarySections(_ state: LibrariesUiState, shell: ShellUiState, screens: [any Route], host: ShellTab?) -> some TabContent<ShellTab> {
@@ -658,11 +739,18 @@ struct AppShell: View {
     @available(iOS 18, *)
     private func libraryTab(_ row: LibraryListEntryRow, shell: ShellUiState, screens: [any Route], host: ShellTab?) -> some TabContent<ShellTab> {
         Tab(value: ShellTab.library(row.library.globalKey)) {
+            #if os(tvOS)
             tabScreen(.libraries, shell: shell, screens: screens, host: host, tab: .library(row.library.globalKey))
+                .tabBarIdentifiers(sidebarIds(shell))
+            #else
+            tabScreen(.libraries, shell: shell, screens: screens, host: host, tab: .library(row.library.globalKey))
+            #endif
         } label: {
             Label(row.library.title, systemImage: row.library.kind.librarySymbol)
         }
+        #if os(iOS)
         .defaultVisibility(.hidden, for: .tabBar)
+        #endif
         .accessibilityIdentifier("nav.library.\(row.library.title)")
     }
     #endif
@@ -683,15 +771,9 @@ struct AppShell: View {
         Tab(value: ShellTab.destination(destination), role: role) {
             tabPage(destination, shell: shell, screens: screens, host: host, tab: .destination(destination), held: held)
         } label: {
-            #if os(tvOS)
-            if destination == .search {
-                Image(systemName: destination.systemImage).accessibilityLabel(destination.label)
-            } else {
-                Text(destination.label)
-            }
-            #else
+            // The sidebar lays a row out as its image column, then its title: a bare Text (or a bare Image) leaves the
+            // column empty and starts at the row's edge.
             Label(destination.label, systemImage: destination.systemImage)
-            #endif
         }
         .accessibilityIdentifier(destination.accessibilityId)
         #if os(iOS)
@@ -714,7 +796,12 @@ struct AppShell: View {
         let hosting = host != nil && host == tab
         let shown = hosting || (host == nil && destination == shell.selected)
         let stack = shown ? screens : destination == shell.selected ? [] : app.stacks.state.stack(destination: destination) ?? []
+        #if os(tvOS)
+        // The tab's root alone: its pages push over the tab view (`chrome`).
+        let routes = RouteStack(app: app, stack: [stack.first ?? destination.route], toasts: shown ? toasts : nil, rootOnly: true)
+        #else
         let routes = RouteStack(app: app, stack: stack.isEmpty ? [destination.route] : stack, toasts: shown ? toasts : nil)
+        #endif
         #if os(iOS)
         return VStack(spacing: 0) {
             ShellNoticeLine(app: app)
@@ -735,22 +822,21 @@ struct AppShell: View {
         Binding(
             get: {
                 if let pickedTab { return pickedTab }
+                #if os(tvOS)
+                // Apple TV's Now Playing and Casting tabs, while there, before the destination or library under them.
+                if nowPlayingTab, music.state.state.railItem { return .nowPlaying }
+                if castingTab, app.cast.senderState.state.casting { return .casting }
+                #endif
                 #if os(iOS)
                 let sidebar = sidebarShown
-                #elseif os(macOS)
-                let sidebar = true
                 #else
-                let sidebar = false
+                let sidebar = true
                 #endif
                 if sidebar, let highlighted = highlightedTab(shell, screens: screens) { return highlighted }
                 if sidebar, shell.selected == .libraries,
                    let key = libraries?.state.state.selected?.globalKey {
                     return .library(key)
                 }
-                #if os(tvOS)
-                if nowPlayingTab, music.state.state.railItem { return .nowPlaying }
-                if castingTab, app.cast.senderState.state.casting { return .casting }
-                #endif
                 if profileHeld(shell).contains(shell.selected) { return .profile }
                 return .destination(shell.selected)
             },
@@ -759,12 +845,17 @@ struct AppShell: View {
                 nowPlayingTab = tab == .nowPlaying
                 castingTab = tab == .casting
                 #endif
-                if tab != .nowPlaying, tab != .casting, tab != .profile { pickedTab = tab }
+                // A pick the shell doesn't follow (Now Playing, Casting, the profile's menu) drops the last one's hold.
+                pickedTab = tab != .nowPlaying && tab != .casting && tab != .profile ? tab : nil
                 switch tab {
                 case .destination(let destination):
                     app.session.shell.select(destination: destination)
                 case .library(let key):
                     app.session.pickLibrary(globalKey: key)
+                    #if os(tvOS)
+                    SidebarPickClaim.pick(library: key)
+                    libraryPicks += 1
+                    #endif
                 case .profile:
                     #if os(iOS)
                     profileMenuRequest += 1
@@ -781,7 +872,7 @@ struct AppShell: View {
     /// The row the screen on top of `screens` belongs to (`TopLevelDestination.highlightedIn`): under Libraries the
     /// library it stands for (`highlightedLibrary`: the library a title was opened under or belongs to, an artist's,
     /// album's or playlist's music library, Libraries' selected one), else its destination where that isn't the shown
-    /// one; nil where the shown destination's row is the one, and on Apple TV, whose tab bar shows only over a
+    /// one; nil where the shown destination's row is the one, and on Apple TV, whose sidebar shows only over a
     /// destination's root.
     private func highlightedTab(_ shell: ShellUiState, screens: [any Route]) -> ShellTab? {
         #if os(tvOS)
@@ -803,16 +894,6 @@ struct AppShell: View {
         #endif
     }
 
-    #if os(tvOS)
-    /// Apple TV's Select on the tab bar: its focused tab, which is the selected one there, picked again (`selectionBinding`),
-    /// which the tab view doesn't tell. Now Playing's tab has no stack to go back to.
-    private func repick(_ shell: ShellUiState, screens: [any Route]) {
-        let selection = selectionBinding(shell, screens: screens)
-        let tab = selection.wrappedValue
-        if tab != .nowPlaying, tab != .casting { selection.wrappedValue = tab }
-    }
-    #endif
-
     /// Now Playing's cover (the Mac's sheet) while it is the top screen; dismissing it pops it.
     private func nowPlayingBinding(_ shown: Bool) -> Binding<Bool> {
         Binding(get: { shown }, set: { if !$0 { _ = app.navigator.pop(route: RouteNowPlaying.shared) } })
@@ -828,6 +909,14 @@ struct AppShell: View {
         })
     }
 
+    /// Closes what is still presented as the profile picker covers the app: the system's menus and popovers, which don't
+    /// follow `underPicker`; `coverStays`: but the player's or Now Playing's cover, which the picker lies in.
+    private static func closePresentations(coverStays: Bool) {
+        let root = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow?.rootViewController }.first
+        let base = coverStays ? root?.presentedViewController : root
+        if base?.presentedViewController != nil { base?.dismiss(animated: false) }
+    }
+
     /// Puts the player's cover up: on tvOS at once, as the system player comes up.
     private func showCover() {
         #if os(tvOS)
@@ -841,18 +930,15 @@ struct AppShell: View {
     /// already presenting, and SwiftUI drops it rather than waiting (the play queue's loading sheet is still up as its
     /// playback starts).
     private func showCoverAfterSheets() async {
-        while Self.sheetUp {
+        while sheetUp {
             try? await Task.sleep(for: .milliseconds(50))
             if Task.isCancelled { return }
         }
         showCover()
     }
 
-    /// A sheet, alert or cover is presented over the app's window.
-    private static var sheetUp: Bool {
-        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }
-            .contains { $0.rootViewController?.presentedViewController != nil }
-    }
+    /// A sheet, alert or cover is presented over this shell's window; the player's in another window doesn't count.
+    private var sheetUp: Bool { scene?.keyWindow?.rootViewController?.presentedViewController != nil }
     #endif
 }
 
@@ -868,12 +954,10 @@ enum ShellTab: Hashable {
     case casting
 }
 
-/// The rating sheet an item menu's Rate opened, and the PIN the profiles ask for, over every screen and the sign-in's;
-/// over the player's cover the picker there asks it itself (`pinElsewhere`, `pickerOverPlayer`). Their own view, so a
-/// prompt coming or going doesn't rebuild the shell.
+/// The rating sheet an item menu's Rate opened, and an item's metadata questions. Their own view, so a prompt coming or
+/// going doesn't rebuild the shell.
 private struct ShellPrompts: ViewModifier {
     let app: AppModel
-    let pinElsewhere: Bool
 
     func body(content: Content) -> some View {
         content
@@ -882,7 +966,17 @@ private struct ShellPrompts: ViewModifier {
             }
             .metadataMenuOverlays(app.session.metadata)
             .cloudRestoreOffer(app.session)
-            .pinPrompt(pinElsewhere ? nil : app.pin.state, prompter: app.session.onboarding.pin)
+    }
+}
+
+/// The PIN the profiles ask for, over every screen, the sign-in's and the picker; the player's and Now Playing's covers,
+/// which the shell can't present over, ask for it themselves (`elsewhere`).
+private struct ShellPin: ViewModifier {
+    let app: AppModel
+    let elsewhere: Bool
+
+    func body(content: Content) -> some View {
+        content.pinPrompt(elsewhere ? nil : app.pin.state, prompter: app.session.onboarding.pin)
     }
 }
 
@@ -898,8 +992,8 @@ private struct ShellNotices: ViewModifier {
                 app.notice = nil
                 app.session.noticeShown()
             }
-            .toast(app.linkMessage, id: "app.linkMessage", in: toasts) {
-                if let shown = app.linkMessage { app.session.links.dismissMessage(shown: shown) }
+            .toast(app.linkMessage.state, id: "app.linkMessage", in: toasts) {
+                if let shown = app.linkMessage.state { app.session.links.dismissMessage(shown: shown) }
             }
     }
 }
@@ -948,59 +1042,6 @@ private struct NowPlayingTabPage: View {
                 .accessibilityIdentifier("nowPlaying.open")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-/// Calls `action` as the remote's Select is pressed while the tab bar has focus. On the window, beside the tab bar's own
-/// handling of the press, which goes on.
-private struct TabBarSelect: UIViewRepresentable {
-    let action: @MainActor () -> Void
-
-    func makeUIView(context: Context) -> Probe {
-        let probe = Probe()
-        probe.isUserInteractionEnabled = false
-        return probe
-    }
-
-    func updateUIView(_ probe: Probe, context: Context) { probe.press.action = action }
-
-    final class Probe: UIView {
-        let press = TabBarSelectPress()
-
-        override func willMove(toWindow newWindow: UIWindow?) {
-            super.willMove(toWindow: newWindow)
-            window?.removeGestureRecognizer(press.recognizer)
-            newWindow?.addGestureRecognizer(press.recognizer)
-        }
-    }
-}
-
-/// The Select press of `TabBarSelect`: taken only while the tab bar has focus as it begins, never cancelling it.
-@MainActor
-private final class TabBarSelectPress: NSObject, UIGestureRecognizerDelegate {
-    let recognizer = UITapGestureRecognizer()
-    var action: @MainActor () -> Void = {}
-
-    override init() {
-        super.init()
-        recognizer.allowedPressTypes = [NSNumber(value: UIPress.PressType.select.rawValue)]
-        recognizer.allowedTouchTypes = []
-        recognizer.cancelsTouchesInView = false
-        recognizer.delegate = self
-        recognizer.addTarget(self, action: #selector(pressed))
-    }
-
-    @objc private func pressed() { action() }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
-        FocusRestore.focusInTabBar
-    }
-
-    func gestureRecognizer(
-        _ gestureRecognizer: UIGestureRecognizer,
-        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-    ) -> Bool {
-        true
     }
 }
 #endif

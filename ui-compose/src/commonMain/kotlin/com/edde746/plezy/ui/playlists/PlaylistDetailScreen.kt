@@ -35,13 +35,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.unit.dp
 import com.edde746.plezy.app.AppSession
 import com.edde746.plezy.presentation.layout.CardShape
@@ -119,7 +117,6 @@ internal fun PlaylistPage(store: PlaylistDetailStore, onBack: () -> Unit, modifi
     val appearance = LocalAppearance.current
     val dimens = LocalPlezyDimens.current
     val memory = rememberFocusMemory()
-    val touch = LocalInputModeManager.current.inputMode == InputMode.Touch
     SystemBackHandler(enabled = state.editing || state.moving != null) { if (!store.cancelMove()) store.edit(false) }
     // Under a remote or a keyboard, Edit hands focus to Done (Edit leaves the row); leaving Edit mode hands it to Play.
     val doneFocus = remember { FocusRequester() }
@@ -192,12 +189,15 @@ internal fun PlaylistPage(store: PlaylistDetailStore, onBack: () -> Unit, modifi
                         onRetryMore = store::retryMore,
                     )
                 }
-                else -> PlaylistRows(state.rows, state.editing, state.editable, state.moving, store, memory, state.loadingMore, state.moreError, handles, list)
+                else -> PlaylistRows(
+                    state.rows, state.editing, state.editable, state.moving, store, memory, state.loadingMore, state.moreError, handles, list,
+                    up = playFocus.takeIf { state.canPlay && !state.editing },
+                )
             }
         }
     }
     val first = if (state.canPlay) PLAY_KEY else state.rows.firstOrNull()?.key
-    RestoreFocus(memory, ready = first != null, fallback = first?.takeIf { !touch })
+    RestoreFocus(memory, ready = first != null, fallback = first)
 }
 
 /** The focus memory's key of a playlist's Play. */
@@ -275,8 +275,9 @@ internal fun PlaylistRows(
     moreError: String?,
     handles: EditHandles,
     list: LazyListState = rememberLazyListState(),
+    up: FocusRequester? = null,
 ) {
-    val reorder = rememberReorderState(0.dp)
+    val reorder = rememberReorderState(list, 0.dp)
     // Resolved by key against the rows as they are at the drop.
     val current by rememberUpdatedState(rows)
     val drop = { key: String, to: Int ->
@@ -297,7 +298,8 @@ internal fun PlaylistRows(
                 moving = moving == index,
                 store = store,
                 handles = handles,
-                focus = Modifier.rememberFocus(memory, row.key),
+                // Up from the first entry goes to [up] (Play), not by geometry to whichever action sits over the row's middle.
+                focus = Modifier.rememberFocus(memory, row.key).then(if (index == 0 && up != null) Modifier.focusProperties { this.up = up } else Modifier),
                 modifier = Modifier
                     .then(if (reorder.dragging == null) Modifier.animateItem() else Modifier)
                     .reorderItem(reorder, row.key, index),

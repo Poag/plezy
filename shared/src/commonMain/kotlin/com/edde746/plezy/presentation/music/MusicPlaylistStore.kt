@@ -20,7 +20,7 @@ import com.edde746.plezy.presentation.downloads.DownloadButtonTint
 import com.edde746.plezy.presentation.downloads.DownloadMenuEntry
 import com.edde746.plezy.presentation.downloads.detailDownloadVisible
 import com.edde746.plezy.presentation.navigation.Route
-import com.edde746.plezy.presentation.playlists.rowKey
+import com.edde746.plezy.presentation.playlists.rowKeys
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
@@ -87,7 +87,7 @@ class MusicPlaylistStore internal constructor(
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(MusicPlaylistUiState())
-    private val backend = screens.backend(route.serverId)
+    private val backend get() = screens.backend(route.serverId)
     private var playlist: MediaPlaylist? = null
     private var tracks: List<MediaItem> = emptyList()
     private var loading: Job? = null
@@ -107,6 +107,7 @@ class MusicPlaylistStore internal constructor(
         }
         scope.launch { screens.offline.collect { publishEditing() } }
         load()
+        screens.onceConnected(route.serverId, scope) { if (mutableState.value.load != LoadState.CONTENT) retry() }
     }
 
     fun retry() {
@@ -262,13 +263,15 @@ class MusicPlaylistStore internal constructor(
     /** [items] as the rows and the header's count and length. */
     private fun showTracks(items: List<MediaItem>) {
         tracks = items
+        val backend = backend
         val total = items.sumOf { it.durationMs ?: 0 }
+        val keys = rowKeys(items)
         mutableState.update { state ->
             state.copy(
                 load = if (items.isEmpty()) LoadState.EMPTY else LoadState.CONTENT,
                 header = state.header?.copy(meta = trackMeta(items.size, total)),
                 rows = trackRows(items, showArtist = true, showTrackNumber = false, subtitle = ::playlistTrackSubtitle).mapIndexed { index, row ->
-                    row.copy(key = rowKey(items[index]), artwork = backend.squareArtwork(items[index]))
+                    row.copy(key = keys[index], artwork = backend.squareArtwork(items[index]))
                 },
             )
         }

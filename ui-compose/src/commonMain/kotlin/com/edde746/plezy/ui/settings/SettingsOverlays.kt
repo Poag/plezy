@@ -3,6 +3,7 @@ package com.edde746.plezy.ui.settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -21,10 +24,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderColors
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import com.edde746.plezy.ui.components.sliderFocusHalo
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,7 +40,6 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -53,6 +57,7 @@ import com.edde746.plezy.presentation.settings.SettingChecklistRow
 import com.edde746.plezy.presentation.settings.SettingColorRow
 import com.edde746.plezy.presentation.settings.SettingNumberRow
 import com.edde746.plezy.presentation.settings.SettingTextRow
+import com.edde746.plezy.presentation.theme.Hsv
 import com.edde746.plezy.strings.T
 import com.edde746.plezy.ui.components.ButtonStyle
 import com.edde746.plezy.ui.components.OverlayActions
@@ -65,7 +70,7 @@ import com.edde746.plezy.ui.components.TextAndTrailing
 import com.edde746.plezy.ui.components.TextFieldDialog
 import com.edde746.plezy.ui.components.groupShape
 import dev.edde746.focus.OnTextChange
-import dev.edde746.focus.focusGrowth
+import dev.edde746.focus.isFocusVisible
 import dev.edde746.focus.inViewAboveKeyboard
 import com.edde746.plezy.ui.focus.rememberKeyboardOnSelect
 import dev.edde746.focus.remoteLeavesField
@@ -215,15 +220,15 @@ internal fun ChecklistSheet(row: SettingChecklistRow, onSave: (List<String>) -> 
  */
 @Composable
 internal fun ColorSheet(row: SettingColorRow, onSave: (String) -> Unit, onDismiss: () -> Unit) {
-    val start = remember { Hsv.of(parseHex(row.hex)) }
+    val start = remember { Hsv.ofHex(row.hex) }
     var hsv by remember { mutableStateOf(start) }
-    val hex = hsv.color().toHex(alpha = false)
+    val hex = hsv.toHex(alpha = false)
     val first = remember { FocusRequester() }
     PlezySheet(onDismiss = onDismiss, title = row.title, initialFocus = first, probe = "settings.color") {
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 ColorDot(hsv.color(), 48)
-                HexField(hex, Modifier.weight(1f).focusRequester(first)) { hsv = Hsv.of(it) }
+                HexField(hex, Modifier.weight(1f).focusRequester(first)) { hsv = it }
             }
             ColorSliders(hsv, onChange = { hsv = it }, opacity = false)
         }
@@ -231,7 +236,7 @@ internal fun ColorSheet(row: SettingColorRow, onSave: (String) -> Unit, onDismis
             PlezyButton(
                 T.common.save,
                 {
-                    if (hex != parseHex(row.hex).toHex(alpha = false)) onSave(hex)
+                    if (hex != start.toHex(alpha = false)) onSave(hex)
                     onDismiss()
                 },
                 Modifier.layoutProbe("settings.color.save"),
@@ -249,40 +254,36 @@ internal fun ColorDot(color: Color, size: Int, modifier: Modifier = Modifier) {
 
 /**
  * [hex] (`#RRGGBB`) as an editable field of six hex digits after a fixed `#`; six typed digits are a colour for
- * [onColor]. A change of [hex] from elsewhere rewrites the field. On TV the keyboard waits for Select, and Up and Down
- * leave the field.
+ * [onColor]. A change of [hex] from elsewhere rewrites the field, which is no colour typed: the sliders keep their hue
+ * and saturation where the code can't hold them (a brightness of 0). On TV the keyboard waits for Select, and Up and
+ * Down leave the field.
  */
 @Composable
-private fun HexField(hex: String, modifier: Modifier, onColor: (Color) -> Unit) {
+private fun HexField(hex: String, modifier: Modifier, onColor: (Hsv) -> Unit) {
     val keyboard = rememberKeyboardOnSelect()
     val text = remember { TextFieldState(hex.removePrefix("#")) }
-    LaunchedEffect(hex) {
-        val typed = text.text.toString()
-        if (typed.length != 6 || !typed.equals(hex.removePrefix("#"), ignoreCase = true)) text.setTextAndPlaceCursorAtEnd(hex.removePrefix("#"))
-    }
+    StoreText(text, hex.removePrefix("#")) { typed -> if (typed.length == 6) onColor(Hsv.ofHex(typed)) }
     OutlinedTextField(
         state = text,
         lineLimits = TextFieldLineLimits.SingleLine,
         readOnly = keyboard.readOnly,
         label = { Text(T.accessibility.hexColor) },
         prefix = { Text("#") },
-        inputTransformation = {
-            if (asCharSequence().length > 6 || asCharSequence().any { it.digitToIntOrNull(16) == null }) revertAllChanges()
-        },
+        inputTransformation = HexDigitsInput,
         textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, capitalization = KeyboardCapitalization.Characters, keyboardType = KeyboardType.Ascii),
-        modifier = modifier.then(keyboard.modifier).remoteLeavesField(text, keyboard).inViewAboveKeyboard().layoutProbe("settings.color.hex"),
+        modifier = modifier.then(keyboard.modifier).remoteLeavesField(text, keyboard, HexDigitsInput).inViewAboveKeyboard().layoutProbe("settings.color.hex"),
     )
-    OnTextChange(text) { typed -> if (typed.length == 6) onColor(parseHex(typed)) }
 }
 
 /**
  * Hue (0–360°), saturation and brightness (%), and with [opacity] opacity (%), for [hsv]: one group, a row each with
- * its name and value over Material's slider; each move calls [onChange]. Harness names:
+ * its name and value over Material's slider; each move calls [onChange]. [slider] goes on
+ * each slider, by the name its harness name ends in (its focus memory). Harness names:
  * `settings.hsv.<hue|saturation|brightness|opacity>`.
  */
 @Composable
-internal fun ColorSliders(hsv: Hsv, onChange: (Hsv) -> Unit, opacity: Boolean) {
+internal fun ColorSliders(hsv: Hsv, onChange: (Hsv) -> Unit, opacity: Boolean, slider: (String) -> Modifier = { Modifier }) {
     val rows = buildList {
         add(SliderLine(T.accessibility.hue, "${hsv.hue.toInt()}°", hsv.hue, 0f..360f, "hue") { onChange(hsv.copy(hue = it)) })
         add(SliderLine(T.accessibility.saturation, "${(hsv.saturation * 100).toInt()}%", hsv.saturation, 0f..1f, "saturation") { onChange(hsv.copy(saturation = it)) })
@@ -296,7 +297,7 @@ internal fun ColorSliders(hsv: Hsv, onChange: (Hsv) -> Unit, opacity: Boolean) {
                     Text(line.label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                     Text(line.value, style = MaterialTheme.typography.bodyMedium, color = PlezyColors.MutedContent)
                 }
-                PlezySlider(line.current, line.onChange, line.range, steps = 0, label = line.label, modifier = Modifier.layoutProbe("settings.hsv.${line.probe}"))
+                PlezySlider(line.current, line.onChange, line.range, steps = 0, label = line.label, modifier = slider(line.probe).layoutProbe("settings.hsv.${line.probe}"))
             }
         }
     }
@@ -314,6 +315,7 @@ private class SliderLine(
 /**
  * Material's slider in the theme's colours, which a D-pad moves with Left and Right while Up and Down move focus on
  * (the slider would take them as steps too, and a remote could never leave it). [onChangeFinished]: a drag let go.
+ * With focus shown its thumb sits in a halo ([SliderThumb]).
  */
 @Composable
 internal fun PlezySlider(
@@ -327,17 +329,19 @@ internal fun PlezySlider(
 ) {
     val focusManager = LocalFocusManager.current
     val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusedAsState()
+    val colors = SliderDefaults.colors(thumbColor = PlezyColors.Primary, activeTrackColor = PlezyColors.Primary, inactiveTrackColor = PlezyColors.SurfaceHighest)
+    val state = remember(range, steps) { SliderState(value.coerceIn(range), steps, range) }
+    state.value = value.coerceIn(range)
     Slider(
-        value = value.coerceIn(range),
+        state = state,
         onValueChange = onChange,
         onValueChangeFinished = onChangeFinished,
-        valueRange = range,
-        steps = steps,
         interactionSource = interactions,
-        colors = SliderDefaults.colors(thumbColor = PlezyColors.Primary, activeTrackColor = PlezyColors.Primary, inactiveTrackColor = PlezyColors.SurfaceHighest),
+        colors = colors,
+        thumb = { SliderThumb(interactions, colors, halo = focused && isFocusVisible()) },
         modifier = modifier
             .fillMaxWidth()
-            .focusGrowth(CircleShape, grows = false)
             .semantics { contentDescription = label }
             .onPreviewKeyEvent { event ->
                 val direction = when (event.key) {
@@ -351,42 +355,22 @@ internal fun PlezySlider(
     )
 }
 
-/** A colour as hue (0–360), saturation, value (0–1) and alpha (0–1). */
-internal data class Hsv(val hue: Float, val saturation: Float, val value: Float, val alpha: Float = 1f) {
-    fun color(): Color = Color.hsv(hue.coerceIn(0f, 360f), saturation.coerceIn(0f, 1f), value.coerceIn(0f, 1f), alpha.coerceIn(0f, 1f))
-
-    companion object {
-        fun of(color: Color): Hsv {
-            val r = color.red
-            val g = color.green
-            val b = color.blue
-            val max = maxOf(r, g, b)
-            val min = minOf(r, g, b)
-            val delta = max - min
-            val hue = when {
-                delta == 0f -> 0f
-                max == r -> 60f * (((g - b) / delta).mod(6f))
-                max == g -> 60f * ((b - r) / delta + 2f)
-                else -> 60f * ((r - g) / delta + 4f)
-            }
-            return Hsv(hue, if (max == 0f) 0f else delta / max, max, color.alpha)
-        }
+/** [PlezySlider]'s thumb: Material's, and with [halo] the sliders' focus halo ([sliderFocusHalo]) as tall as the thumb. */
+@Composable
+private fun SliderThumb(interactions: MutableInteractionSource, colors: SliderColors, halo: Boolean) {
+    Box(Modifier.sliderFocusHalo(halo, colors.thumbColor, ThumbHeight)) {
+        SliderDefaults.Thumb(interactions, colors = colors)
     }
 }
 
-/** `#RRGGBB` or `#AARRGGBB` (the `#` optional) as a colour; anything else black. */
-internal fun parseHex(hex: String): Color {
-    val digits = hex.removePrefix("#")
-    val value = digits.toLongOrNull(16) ?: return Color.Black
-    return when (digits.length) {
-        6 -> Color(0xFF000000 or value)
-        8 -> Color(value)
-        else -> Color.Black
-    }
-}
+/** Material's slider thumb's height. */
+private val ThumbHeight = 44.dp
 
-/** This colour as `#RRGGBB`, or with [alpha] `#AARRGGBB`, upper case. */
-internal fun Color.toHex(alpha: Boolean): String {
-    val argb = toArgb().toLong() and 0xFFFFFFFF
-    return if (alpha) "#" + argb.toString(16).uppercase().padStart(8, '0') else "#" + (argb and 0xFFFFFF).toString(16).uppercase().padStart(6, '0')
+internal fun Hsv.color(): Color = Color(toArgb())
+
+/** A colour as it is typed: hexadecimal digits, 6 at most. */
+private object HexDigitsInput : InputTransformation {
+    override fun TextFieldBuffer.transformInput() {
+        if (asCharSequence().length > 6 || asCharSequence().any { it !in '0'..'9' && it.lowercaseChar() !in 'a'..'f' }) revertAllChanges()
+    }
 }

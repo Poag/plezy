@@ -49,7 +49,6 @@ interface PlexAccountServers {
     /** This device's identifier on the account's plex.tv device list. */
     val clientIdentifier: String
 
-    val accountToken: String
     val servers: List<PlexServerEntry>
 }
 
@@ -70,12 +69,19 @@ interface PlexServerClient : MediaBackend {
     suspend fun updateEndpointPreferences(endpoints: List<String>, switchToFirst: Boolean)
 
     /**
-     * Moves the client to [token] and [profileScopeId] once a probe under [token] confirms the same server. True when
+     * Moves the client to its profile's new [token] once a probe under it confirms the same server. True when
      * committed; false when a newer update superseded this one. Throws the probe's failure (a 401 or 403 as
      * [com.edde746.plezy.backend.MediaServerHttpException], another server answering as any other exception); nothing
      * changes then.
      */
-    suspend fun applyProfileUpdate(token: String, profileScopeId: PlexProfileScopeId): Boolean
+    suspend fun applyToken(token: String): Boolean
+
+    /**
+     * Another profile's client for the same server, on the endpoint this one uses, reporting to [events], once a probe
+     * under [token] confirms the server ([applyToken]). This client goes on as its own profile's, for the work that
+     * still holds it.
+     */
+    suspend fun forProfile(token: String, profileScopeId: PlexProfileScopeId, events: PlexClientEvents): PlexServerClient
 
     /** The language metadata is requested in once this returns. */
     suspend fun applyLanguage(languageCode: String)
@@ -171,12 +177,15 @@ interface MediaBrowserConnector {
     fun canReuse(live: MediaBrowserConnection, incoming: MediaBrowserConnection): Boolean
 
     /**
-     * A client for [connection] reporting to [events]: with several base URLs it races them (keeping the stored ones as
-     * fallbacks, persisting a reconciled connection); when the race fails it uses the stored active URL alone. Throws
-     * when no client can be built.
+     * A client for [connection] reporting to [events]: with several base URLs it races them, keeping the stored ones as
+     * fallbacks. Its [MediaBrowserServerClient.connection] is what the race made of [connection], for the caller to
+     * store. Throws when no client can be built.
      */
     suspend fun createClient(connection: MediaBrowserConnection, events: MediaBrowserClientEvents): MediaBrowserServerClient
 
-    /** Stores [connection] (the connections table). */
-    suspend fun persistConnection(connection: MediaBrowserConnection)
+    /**
+     * Stores [connection] (the connections table) where a client on [expected] would still serve the stored one
+     * ([canReuse]). False, with nothing stored, when that was removed, edited or signed in again.
+     */
+    suspend fun persistConnection(connection: MediaBrowserConnection, expected: MediaBrowserConnection): Boolean
 }

@@ -27,8 +27,10 @@ import com.edde746.plezy.model.ServerCapabilities
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.WatchedRule
 import com.edde746.plezy.plex.withPlexToken
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * A scriptable [MediaBackend] for tests. The members tests script are `var` handlers ([libraries], [continueWatching],
@@ -47,7 +49,6 @@ open class FakeMediaBackend(
     override val serverId: ServerId = ServerId(serverId)
     override val cacheServerId: String get() = scopeId ?: serverId.value
     override var authenticationSessionId: Any = Any()
-    override var isOfflineMode: Boolean = false
     /** What [watchedRule] answers for every item (not recorded in [calls]). */
     var rule: WatchedRule = WatchedRule.Plex()
     override var marksWatchedOnPlaybackStopped: Boolean = false
@@ -73,6 +74,9 @@ open class FakeMediaBackend(
     var search: suspend (query: String, limit: Int, excluded: Set<String>) -> List<MediaItem> = { _, _, _ -> throw NotScripted("searchItems") }
     var people: suspend (query: String, limit: Int, excluded: Set<String>) -> List<MediaPerson> = { _, _, _ -> throw NotScripted("searchPeople") }
     var items: suspend (id: String) -> MediaItem? = { throw NotScripted("fetchItem") }
+
+    /** The server's own answer when the cache may not stand in for it; [items]'s unless scripted. */
+    var serverItems: suspend (id: String) -> MediaItem? = { items(it) }
     var children: suspend (parentId: String) -> List<MediaItem> = { throw NotScripted("fetchChildren") }
     var childrenPage: suspend (parentId: String, start: Int?, size: Int?) -> LibraryPage<MediaItem> = { _, _, _ -> throw NotScripted("fetchChildrenPage") }
     var personMediaPage: suspend (personId: String, start: Int?, size: Int?) -> LibraryPage<MediaItem> = { _, _, _ -> throw NotScripted("fetchPersonMediaPage") }
@@ -86,7 +90,6 @@ open class FakeMediaBackend(
     var markUnwatchedHandler: suspend (MediaItem) -> Unit = { throw NotScripted("markUnwatched") }
     var favoriteHandler: suspend (MediaItem, Boolean) -> Unit = { _, _ -> throw NotScripted("setFavorite") }
     var removeFromContinueWatchingHandler: suspend (MediaItem) -> Unit = { throw NotScripted("removeFromContinueWatching") }
-    var machineIdentifier: suspend () -> String? = { serverId }
     var libraryEventChannel: () -> LibraryEventChannel? = { null }
     var cacheHandle: BackendCache? = null
     var playbackStartedHandler: suspend (itemId: String, position: Duration, duration: Duration?) -> Unit =
@@ -100,21 +103,11 @@ open class FakeMediaBackend(
         closed++
     }
 
-    /** The drain each graceful close was given, in order. */
-    val drains = mutableListOf<Duration>()
-
-    override suspend fun closeGracefully(drainTimeout: Duration) {
-        drains += drainTimeout
-        close()
-    }
-
     override fun createLibraryEventChannel(): LibraryEventChannel? = libraryEventChannel()
 
     override suspend fun checkHealth(): HealthStatus = record("checkHealth") { health() }
 
-    override suspend fun getMachineIdentifier(): String? = record("getMachineIdentifier") { machineIdentifier() }
-
-    override suspend fun fetchLibraries(): List<MediaLibrary> = record("fetchLibraries") { libraries() }
+    override suspend fun fetchLibraries(refresh: Boolean): List<MediaLibrary> = record("fetchLibraries") { libraries() }
 
     override suspend fun fetchContinueWatching(count: Int?, excludedLibraryIds: Set<String>): List<MediaItem> =
         record("fetchContinueWatching") { continueWatching(count, excludedLibraryIds) }
@@ -137,7 +130,9 @@ open class FakeMediaBackend(
     override suspend fun searchPeople(query: String, limit: Int, excludedLibraryIds: Set<String>): List<MediaPerson> =
         record("searchPeople") { people(query, limit, excludedLibraryIds) }
 
-    override suspend fun fetchItem(id: String): MediaItem? = record("fetchItem:$id") { items(id) }
+    override suspend fun fetchItem(id: String, cached: Boolean): MediaItem? = record("fetchItem:$id") { if (cached) items(id) else serverItems(id) }
+
+    override suspend fun fetchItems(ids: List<String>): List<MediaItem> = record("fetchItems:$ids") { ids.mapNotNull { items(it) } }
 
     override suspend fun fetchChildren(parentId: String): List<MediaItem> = record("fetchChildren:$parentId") { children(parentId) }
 
@@ -153,6 +148,19 @@ open class FakeMediaBackend(
         record("fetchPlayableDescendants:$parentId") { playableDescendants(parentId) }
 
     override suspend fun fetchExternalIds(itemId: String): ExternalIds = record("fetchExternalIds:$itemId") { externalIds(itemId) }
+    /** Best effort, as the contract says: an item whose [externalIds] throws is left out. */
+    override suspend fun fetchExternalIds(itemIds: Collection<String>): Map<String, ExternalIds> =
+        record("fetchExternalIds:${itemIds.joinToString(",")}") {
+            buildMap {
+                for (id in itemIds) {
+                    try {
+                        put(id, externalIds(id))
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                    }
+                }
+            }
+        }
 
     override suspend fun findByExternalIds(
         ids: ExternalIds,
@@ -163,9 +171,21 @@ open class FakeMediaBackend(
         season: ExternalSeasonRef?,
     ): List<MediaItem>? = record("findByExternalIds") { byExternalIds(ids, kind, titles, year, plexGuid, season) }
 
-    override suspend fun markWatched(item: MediaItem) = record("markWatched:${item.id}") { markWatchedHandler(item) }
+    /** The time each [markWatched] had a play at, in order; null for a mark. */
+    val watchedAt = mutableListOf<Instant?>()
 
-    override suspend fun watchedRule(itemId: String): WatchedRule = rule
+    override suspend fun markWatched(item: MediaItem, playedAt: Instant?) = record("markWatched:${item.id}") {
+        markWatchedHandler(item)
+        watchedAt += playedAt
+    }
+
+    /** Holds each [watchedRule] while open. */
+    var ruleGate: CompletableDeferred<Unit>? = null
+
+    override suspend fun watchedRule(itemId: String): WatchedRule {
+        ruleGate?.await()
+        return rule
+    }
 
     override suspend fun writePlayState(item: MediaItem, position: Duration, played: Boolean, lastPlayedAt: Instant) =
         record("writePlayState:${item.id}") { writePlayStateHandler(item, position, played, lastPlayedAt) }
@@ -201,15 +221,14 @@ open class FakeMediaBackend(
     override suspend fun fetchPlayableDescendantsPage(parentId: String, start: Int?, size: Int?): LibraryPage<MediaItem> =
         throw NotScripted("fetchPlayableDescendantsPage")
     override suspend fun fetchClientSideEpisodeQueue(seriesId: String): List<MediaItem>? = throw NotScripted("fetchClientSideEpisodeQueue")
-    override suspend fun fetchMoreHubItems(hubId: String, limit: Int?): List<MediaItem> = throw NotScripted("fetchMoreHubItems")
     override suspend fun fetchMoreHubItemsPage(hubId: String, start: Int?, size: Int?): LibraryPage<MediaItem> = throw NotScripted("fetchMoreHubItemsPage")
     override suspend fun rate(item: MediaItem, rating: Double) = throw NotScripted("rate")
     override suspend fun setFavorite(item: MediaItem, isFavorite: Boolean) = favoriteHandler(item, isFavorite)
     override suspend fun getPlaybackInitialization(options: PlaybackInitializationOptions): PlaybackInitializationResult =
         throw NotScripted("getPlaybackInitialization")
     override suspend fun reportPlaybackStarted(
-        itemId: String, position: Duration, duration: Duration?, playSessionId: String?, playMethod: String?, liveStreamId: String?,
-        mediaSourceId: String?, audioStreamIndex: Int?, subtitleStreamIndex: Int?,
+        itemId: String, position: Duration, duration: Duration?, isPaused: Boolean, playSessionId: String?, playMethod: String?,
+        liveStreamId: String?, mediaSourceId: String?, audioStreamIndex: Int?, subtitleStreamIndex: Int?,
     ) = record("reportPlaybackStarted:$itemId") { playbackStartedHandler(itemId, position, duration) }
     override suspend fun reportPlaybackProgress(
         itemId: String, position: Duration, duration: Duration, isPaused: Boolean, playSessionId: String?, playMethod: String?,
@@ -228,7 +247,6 @@ open class FakeMediaBackend(
     override suspend fun createScrubPreviewSource(item: MediaItem, mediaSource: MediaSourceInfo): ScrubPreviewSource? = throw NotScripted("createScrubPreviewSource")
     override suspend fun resolveExternalPlayback(item: MediaItem, mediaIndex: Int, mediaSourceId: String?, position: Duration?): ExternalPlaybackTarget? =
         throw NotScripted("resolveExternalPlayback")
-    override suspend fun fetchArtistAlbums(artist: MediaItem): List<MediaItem> = throw NotScripted("fetchArtistAlbums")
     override suspend fun fetchArtistDiscography(artist: MediaItem): List<ArtistDiscographyGroup> = throw NotScripted("fetchArtistDiscography")
     override suspend fun fetchAlbumTracks(albumId: String): List<MediaItem> = throw NotScripted("fetchAlbumTracks")
     override suspend fun fetchInstantMix(itemId: String, limit: Int): List<MediaItem> = throw NotScripted("fetchInstantMix")

@@ -73,7 +73,7 @@ fun AppGraph.devAppSession(launch: DevLaunch, platform: AppPlatform, failed: (St
         musicSources = musicSources,
         supporterPlatform = launch.supporter?.let(platform.supporter::withMode) ?: platform.supporter,
         serverTaskServers = if (launch.serverTasks) DevServerTasks() else null,
-        liveTvServerStandIns = launch.failLiveTv?.let { DevLiveTvFailures(it)::wrap } ?: { it },
+        liveTvServerStandIns = launch.failLiveTv?.let { DevLiveTvFailures(it)::wrap } ?: launch.liveHistory?.let { DevLiveHistory(it)::wrap } ?: { it },
         detailClientStandIn = launch.failDetail?.let { DevDetailFailures(it)::wrap } ?: { it },
         libraryClient = launch.failLibrary?.let { DevLibraryFailures(it)::wrap } ?: { it },
     )
@@ -227,10 +227,11 @@ private suspend fun AppSession.devMusicItem(serverId: String, title: String, kin
  * Signs the active profile in to [seerr] with its local account ([activeDevProfile]).
  */
 private suspend fun AppSession.signInToSeerr(seerr: DevSeerr) {
-    awaitAccounts(activeDevProfile().id)
+    val profileId = activeDevProfile().id
+    awaitAccounts(profileId)
     val instance = this.seerr.auth.probeFirstReachable(seerr.url)
     val signedIn = this.seerr.auth.signInWithLocal(instance.baseUrl, seerr.email, seerr.password)
-    this.seerr.adoptSession(instance.complete(signedIn))
+    this.seerr.adoptSession(profileId, signedIn.copy(instanceLabel = instance.settings.instanceLabel, product = instance.settings.product))
 }
 
 /**

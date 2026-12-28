@@ -1,6 +1,5 @@
 package com.edde746.plezy.presentation.catalog
 
-import com.edde746.plezy.catalog.CatalogAudiencePeriod
 import com.edde746.plezy.catalog.CatalogAvailability
 import com.edde746.plezy.catalog.CatalogCastMember
 import com.edde746.plezy.catalog.CatalogCreditRole
@@ -11,7 +10,10 @@ import com.edde746.plezy.catalog.CatalogSource
 import com.edde746.plezy.catalog.CatalogSourceId
 import com.edde746.plezy.catalog.label
 import com.edde746.plezy.catalog.matching.CatalogLibraryMatcher
+import com.edde746.plezy.catalog.matching.LibraryWatchlistCandidates
+import com.edde746.plezy.catalog.matching.WatchlistCandidate
 import com.edde746.plezy.catalog.matching.uncheckedServerIds
+import com.edde746.plezy.catalog.watchlistFailureText
 import com.edde746.plezy.catalog.youTubeAppUrl
 import com.edde746.plezy.format.clockTime
 import com.edde746.plezy.format.compactPluralCount
@@ -34,7 +36,9 @@ import com.edde746.plezy.model.libraryCopyQualityLabel
 import com.edde746.plezy.model.mergeLibraryCopies
 import com.edde746.plezy.model.primaryTrailer
 import com.edde746.plezy.presentation.explore.CatalogSourcesState
+import com.edde746.plezy.presentation.explore.viewersLabel
 import com.edde746.plezy.presentation.seerr.SeerrBlock
+import com.edde746.plezy.presentation.seerr.SeerrRequestOffer
 import com.edde746.plezy.seerr.SeerrPermission
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.servers.LibraryLookupResult
@@ -76,7 +80,7 @@ interface CatalogDetailHost {
      * Opens [url] in another app: a web link in the browser or the app handling it, or without a browser the YouTube
      * app's `youtube://` link. False when nothing opened it.
      */
-    fun openUrl(url: String): Boolean
+    suspend fun openUrl(url: String): Boolean
 
     /** Plays a library copy's own [trailer] in the player (it carries its server's id); false when it can't play here. */
     fun playTrailer(trailer: MediaItem): Boolean
@@ -97,16 +101,17 @@ interface CatalogDetailHost {
  *   another app.
  * - The watchlist toggle binds to the item's own source ([CatalogSourcesState.watchlistSourceFor]). A press shows what
  *   it asked for at once; one while membership is unknown is applied once it has loaded (busy meanwhile), one while a
- *   change runs after it, so the title ends as the last press asked; a failed change says so ([message]).
+ *   change runs does nothing; a failed change says so ([message]).
  * - The Seerr Request action follows the connected Seerr source and its permission mask live. Seerr is asked where the
- *   title stands ([seerrRequestBlock]): one available, or already requested, shows that state, disabled, in its place.
+ *   title stands ([seerrRequestOffer]): one available, or already requested, in every variant the user may request shows
+ *   that state, disabled, in its place.
  *   The detail [settles][CatalogDetailUiState.settled] once that answer is in too. A request sent from the sheet
  *   ([seerrRequested], by TMDB id) asks again.
  *
  * Call everything on the main thread; [release] ends it.
  *
  * @param seerrPermissions the signed-in Seerr user's permission mask; null while Seerr is not connected.
- * @param seerrRequestBlock why a title (its kind, TMDB id) can't be requested on the connected Seerr; null when it can.
+ * @param seerrRequestOffer what the user can request of a title (its kind, TMDB id) on the connected Seerr.
  * @param seerrRequested the TMDB ids of the requests sent from the request sheet.
  * @param matchLibrary looks the item up across the profile's servers ([CatalogLibraryMatcher.match]).
  * @param expectedServerIds the servers a lookup is expected to answer for ([CatalogLibraryMatcher.expectedServerIds]).
@@ -117,8 +122,9 @@ interface CatalogDetailHost {
 class CatalogDetailStore internal constructor(
     private val opening: CatalogItem,
     private val sources: StateFlow<CatalogSourcesState>,
+    private val watchlistCandidates: LibraryWatchlistCandidates,
     seerrPermissions: Flow<Int?>,
-    private val seerrRequestBlock: suspend (MediaKind, Int) -> SeerrBlock?,
+    private val seerrRequestOffer: suspend (MediaKind, Int) -> SeerrRequestOffer?,
     seerrRequested: Flow<Int>,
     private val matchLibrary: suspend (CatalogItem) -> LibraryLookupResult,
     private val expectedServerIds: () -> Set<ServerId>,
@@ -154,14 +160,14 @@ class CatalogDetailStore internal constructor(
     private var watchlistSource: CatalogSource? = null
     private var watchlistJob: Job? = null
 
-    /** Where the title's watchlist membership ends, while a press's change runs or waits. */
-    private var wantedOnWatchlist: Boolean? = null
+    /** The membership a press asked of each account, while its change runs or waits. */
+    private val wantedOnWatchlist = mutableMapOf<CatalogSource, Boolean>()
     private var seerrMask: Int? = null
     private var showSpoilerTags = false
     private var message: String? = null
 
-    /** Why the title can't be requested ([seerrRequestBlock]); the TMDB id it was asked for, and whether that runs. */
-    private var requestBlock: SeerrBlock? = null
+    /** What can be requested of the title ([seerrRequestOffer]); the TMDB id it was asked for, and whether that runs. */
+    private var requestOffer: SeerrRequestOffer? = null
     private var requestLookedUp: Int? = null
     private var requestLookup: Job? = null
     private var lookingUpRequest = false
@@ -197,7 +203,7 @@ class CatalogDetailStore internal constructor(
         scope.launch {
             seerrPermissions.collect { mask ->
                 seerrMask = mask
-                lookUpRequest()
+                lookUpRequest(again = true)
                 publish()
             }
         }
@@ -219,45 +225,28 @@ class CatalogDetailStore internal constructor(
 
     /**
      * Adds the item to its watchlist or removes it, as the button shows it now. While membership is unknown the change
-     * waits for it to load (still unknown: it is sent as asked); during a change it moves where the change ends. Each
-     * request goes through the watchlist source bound when it is sent: after a rebind, the new one's.
+     * waits for it to load (still unknown: it is sent as asked); a press while the change runs does nothing.
      */
     fun toggleWatchlist() {
         val source = watchlistSource ?: return
+        if (source in wantedOnWatchlist) return
         val current = item
-        val running = wantedOnWatchlist != null
-        wantedOnWatchlist = (wantedOnWatchlist ?: source.isOnWatchlist(current.kind, current.ids)) != true
+        val add = source.isOnWatchlist(current.kind, current.ids) != true
+        wantedOnWatchlist[source] = add
         publish()
-        if (running) return
         scope.launch {
             try {
                 // The change goes ahead when the screen is left meanwhile.
                 withContext(NonCancellable) {
-                    var bound: CatalogSource? = null
-                    var applied: Boolean? = null
-                    while (true) {
-                        val target = wantedOnWatchlist ?: break
-                        val now = watchlistSource ?: break
-                        if (now !== bound) {
-                            bound = now
-                            applied = null
-                            if (now.isOnWatchlist(current.kind, current.ids) == null) now.ensureWatchlistLoaded()
-                            continue
-                        }
-                        if (target == applied) break
-                        if ((now.isOnWatchlist(current.kind, current.ids) ?: !target) != target) {
-                            if (target) now.addToWatchlist(current.kind, current.ids) else now.removeFromWatchlist(current.kind, current.ids)
-                        }
-                        applied = target
-                    }
+                    watchlistCandidates.mutateWatchlistMembership(current.kind, WatchlistCandidate(source, current.ids), add)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, e) { "Catalog watchlist update failed for ${current.identityKey}" }
-                message = T.explore.watchlistUpdateFailed
+                message = watchlistFailureText(e)
             } finally {
-                wantedOnWatchlist = null
+                wantedOnWatchlist.remove(source)
                 publish()
             }
         }
@@ -270,18 +259,22 @@ class CatalogDetailStore internal constructor(
     fun playTrailer() {
         if (libraryTrailer?.let(host::playTrailer) == true) return
         val url = externalTrailerUrl()
-        if (url != null && host.openUrl(url)) return
-        Log.d(TAG) { "Catalog trailer could not be played or opened: $url" }
-        message = T.explore.detail.trailerUnavailable
-        publish()
+        scope.launch {
+            if (url != null && host.openUrl(url)) return@launch
+            Log.d(TAG) { "Catalog trailer could not be played or opened: $url" }
+            message = T.explore.detail.trailerUnavailable
+            publish()
+        }
     }
 
     /** Opens an outbound link ([CatalogDetailLink.url]); says so when nothing opened it. */
     fun openLink(url: String) {
-        if (hasScheme(url) && host.openUrl(url)) return
-        Log.d(TAG) { "Catalog external URL could not be opened: $url" }
-        message = T.explore.detail.linkUnavailable
-        publish()
+        scope.launch {
+            if (hasScheme(url) && host.openUrl(url)) return@launch
+            Log.d(TAG) { "Catalog external URL could not be opened: $url" }
+            message = T.explore.detail.linkUnavailable
+            publish()
+        }
     }
 
     /** Shows the spoiler tags. */
@@ -328,7 +321,11 @@ class CatalogDetailStore internal constructor(
                 Log.d(TAG, e) { "Catalog detail load failed for ${opening.identityKey}" }
                 null
             }
-        } ?: return null
+        }
+        if (detail == null) {
+            cast = opening.cast.orEmpty()
+            return null
+        }
         detailItem = detail.item
         cast = detail.cast
         related = detail.related
@@ -426,17 +423,22 @@ class CatalogDetailStore internal constructor(
 
     /** The Request action applies: Seerr is connected, its user may request the kind, and the title's TMDB id is known. */
     private fun requestApplies(): Boolean {
-        val mask = seerrMask
-        return sources.value.seerr != null && mask != null && item.ids.tmdb != null && SeerrPermission.canRequest(mask, movie = opening.kind == MediaKind.MOVIE)
+        val mask = seerrMask ?: return false
+        val movie = opening.kind == MediaKind.MOVIE
+        return sources.value.seerr != null && item.ids.tmdb != null &&
+            (SeerrPermission.canRequest(mask, movie) || SeerrPermission.canRequest(mask, movie, is4k = true))
     }
 
-    /** Asks Seerr where the title stands once the Request action applies to its TMDB id, or [again] after a request. */
+    /**
+     * Asks Seerr where the title stands once the Request action applies to its TMDB id, or [again] after a request or a
+     * change of the user's permissions.
+     */
     private fun lookUpRequest(again: Boolean = false) {
         val tmdbId = item.ids.tmdb
         if (tmdbId == null || !requestApplies()) {
             requestLookup?.cancel()
             requestLookedUp = null
-            requestBlock = null
+            requestOffer = null
             lookingUpRequest = false
             settle()
             return
@@ -446,15 +448,15 @@ class CatalogDetailStore internal constructor(
         requestLookup?.cancel()
         lookingUpRequest = true
         requestLookup = scope.launch {
-            val block = try {
-                seerrRequestBlock(opening.kind, tmdbId)
+            val offer = try {
+                seerrRequestOffer(opening.kind, tmdbId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, e) { "Seerr request state lookup failed for tmdb:$tmdbId" }
                 null
             }
-            requestBlock = block
+            requestOffer = offer
             lookingUpRequest = false
             settle()
             publish()
@@ -469,15 +471,17 @@ class CatalogDetailStore internal constructor(
         val locale = T.locale
         val watchlist = watchlistSource?.let { source ->
             val member = source.isOnWatchlist(item.kind, item.ids)
-            val onWatchlist = wantedOnWatchlist ?: member
+            val wanted = wantedOnWatchlist[source]
+            val onWatchlist = wanted ?: member
             CatalogWatchlistAction(
                 onWatchlist,
                 if (onWatchlist == true) T.explore.removeFromWatchlist else T.explore.addToWatchlist,
-                busy = wantedOnWatchlist != null && member == null,
+                busy = wanted != null && member == null,
             )
         }
         val tmdbId = item.ids.tmdb
-        val request = if (tmdbId != null && requestApplies()) CatalogRequestAction(tmdbId, item.title, requestBlock) else null
+        val offer = requestOffer
+        val request = if (tmdbId != null && requestApplies() && offer?.offered != false) CatalogRequestAction(tmdbId, item.title, offer?.blocked) else null
         val links = if (host.hasBrowser) item.links.orEmpty().filter { it.label.isNotBlank() && it.url.isNotBlank() } else emptyList()
         return CatalogDetailUiState(
             item = item,
@@ -524,7 +528,7 @@ class CatalogDetailStore internal constructor(
 
     /**
      * The stats chips. [shown] is the state the Request action shows in its place: no chip repeats it (Available, or
-     * the request's state while it is requested or processing); the availability facts beside it stay.
+     * the request's state while it is requested, processing or failed); the availability facts beside it stay.
      */
     private fun stats(item: CatalogItem, locale: String, shown: SeerrBlock?): List<String> {
         val chips = mutableListOf<String>()
@@ -555,15 +559,7 @@ class CatalogDetailStore internal constructor(
             val viewers = audience.viewers
             val period = audience.viewersPeriod
             if (viewers != null && period != null) {
-                chip(
-                    when (period) {
-                        CatalogAudiencePeriod.DAY -> compact(viewers, T.explore.stats::viewersDay)
-                        CatalogAudiencePeriod.WEEK -> compact(viewers, T.explore.stats::viewersWeek)
-                        CatalogAudiencePeriod.MONTH -> compact(viewers, T.explore.stats::viewersMonth)
-                        CatalogAudiencePeriod.YEAR -> compact(viewers, T.explore.stats::viewersYear)
-                        CatalogAudiencePeriod.ALL_TIME -> compact(viewers, T.explore.stats::viewersAllTime)
-                    },
-                )
+                chip(viewersLabel(viewers, period, locale))
             }
             audience.planning?.let { chip(compact(it, T.explore.stats::planning)) }
             audience.watching?.let { chip(compact(it, T.explore.stats::watching)) }
@@ -578,7 +574,7 @@ class CatalogDetailStore internal constructor(
         item.serverState?.let { server ->
             server.availability?.takeUnless { it == CatalogAvailability.AVAILABLE && shown == SeerrBlock.AVAILABLE }?.let { chip(it.label(is4k = false)) }
             server.availability4k?.let { chip(it.label(is4k = true)) }
-            if (shown != SeerrBlock.REQUESTED && shown != SeerrBlock.PROCESSING) server.request?.let { chip(it.label(is4k = false)) }
+            if (shown != SeerrBlock.REQUESTED && shown != SeerrBlock.PROCESSING && shown != SeerrBlock.FAILED) server.request?.let { chip(it.label(is4k = false)) }
             server.request4k?.let { chip(it.label(is4k = true)) }
             val available = server.availableSeasons
             val total = server.totalSeasons
@@ -619,11 +615,7 @@ class CatalogDetailStore internal constructor(
             val clock = broadcastClock(time, host.use24HourClock)
             chips += if (timezone.isNullOrEmpty()) T.explore.broadcast(day, clock) else T.explore.broadcastWithZone(day, clock, timezone)
         }
-        item.nextEpisode?.let { next ->
-            val duration = formatDurationTextual(next.timeUntil(clock.now()))
-            val episode = next.episode
-            chips += if (episode == null) T.explore.badge.nextAiringIn(duration) else T.explore.badge.nextEpisodeIn(episode.toString(), duration)
-        }
+        item.nextEpisode?.label(clock.now())?.let { chips += it }
         return chips
     }
 
@@ -652,6 +644,8 @@ class CatalogDetailStore internal constructor(
         val unchecked = uncheckedServerIds.size
         return when {
             matches == null || (matches.isEmpty() && resolving) -> CatalogLibrarySection.Checking
+            // No id a server could be asked by: nothing is known, and the servers aren't to blame.
+            matches.isEmpty() && !CatalogLibraryMatcher.canLookUp(item) -> CatalogLibrarySection.SaidByStatus
             matches.isEmpty() && unchecked == 0 -> if (available) CatalogLibrarySection.SaidByStatus else CatalogLibrarySection.NotInLibrary
             matches.isEmpty() -> CatalogLibrarySection.Unchecked(T.explore.libraryCheckFailed(unchecked))
             else -> CatalogLibrarySection.Copies(

@@ -70,6 +70,11 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// teardown block). Let go of on the main thread (`deinit`).
     private let surface: VideoSurface
 
+    #if !os(macOS)
+    /// Set by `init` alone.
+    private var renderingObserver: (any NSObjectProtocol)?
+    #endif
+
     // Confined to `queue`.
     private var listener: (any PlayerEngineListener)?
     /// Each file's lifecycle and the state mpv's properties make (the shared `MpvLifecycle`); it holds while the start
@@ -81,6 +86,10 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// The load of the file mpv last started (`.startFile`'s entry): `.fileLoaded` and `.playbackRestart` carry no
     /// entry and belong to it.
     private var startedLoad: KotlinLong?
+    /// The last file mpv took (`open`), which a live stream's reload opens again (`reloadLive`).
+    private var openedFile: LoadFile?
+    /// The load the app stopped (`stop`): its values still on their way to mpv open no file.
+    private var stoppedLoad: Int64?
     /// The load in flight's start gate, until it opens.
     private var gate: StartGate?
     /// What each facet of the state read when it was last logged (`logChanges`), and what it was built from.
@@ -91,6 +100,8 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     private var startupFailure: String?
     /// Loads and START_FILE events so far: a stats reading that spans one is of the replaced file.
     private var fileStarts: UInt64 = 0
+    /// The next speed is a watch-together room's correction (`onSpeedCorrection`).
+    private var speedCorrection = false
     /// The playback info shows (`setStatsWanted`).
     private var statsWanted = false
     /// Bumped by each change of `statsWanted`: a reading, a reply or a timer of an earlier run finds itself stale.
@@ -140,13 +151,17 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// The audio options, the AudioPassthrough setting and the speed, applied in an order that never hands a bitstream
     /// to the filter, a fold or another speed (on `queue`). Passthrough names `passthroughCodecs` and leaves
     /// `audio-exclusive` alone: on the Mac it would open every CoreAudio output, PCM included, in hog mode, and on iOS
-    /// and tvOS it is on from the start (`options`). mpv answers the writes later (`completeIfRejected` logs a
-    /// refusal), so none is rolled back here.
+    /// and tvOS it is on from the start (`options`). The user's mpv.conf keeps the options it sets; the speed is the
+    /// player's own. mpv answers the writes later (`completeIfRejected` logs a refusal), so none is rolled back here.
     private lazy var audio = AudioStateReconciler(
         normalizationFilter: AudioOptionsKt.LOUDNESS_NORMALIZATION_FILTER,
-        codecs: { MpvAppleOutput.passthroughCodecs.joined(separator: ",") },
+        // None where mpv.conf lists its own, which stay: the app's passthrough is then never in effect.
+        codecs: { [unowned self] in
+            userConfig.appWrites(name: "audio-spdif") ? MpvAppleOutput.passthroughCodecs.joined(separator: ",") : ""
+        },
         warn: { [log] message, _ in log.error("mpv \(message)") },
         writer: AudioPropertyWriter { [unowned self] name, value in
+            guard name == "speed" || userConfig.appWrites(name: name) else { return }
             setProperty(name, value)
             if name == "audio-spdif" { log.notice("audio-spdif = \(value.isEmpty ? "(none)" : value)") }
         }
@@ -221,7 +236,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
         #endif
         queue.async { [self] in create(layer: layer.value, environment: environment, startup: startup) }
         #if !os(macOS)
-        queue.async { [self] in readAudioRendering() }
+        // The system knows the mode from iOS 17.2 on (`PlaybackAudioSession.rendering`).
+        if #available(iOS 17.2, *) {
+            renderingObserver = NotificationCenter.default.addObserver(forName: AVAudioSession.renderingModeChangeNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                queue.async { self.readAudioRendering() }
+            }
+            queue.async { [self] in readAudioRendering() }
+        }
         #endif
     }
 
@@ -229,12 +251,15 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// came after it. The surface (a view, with its picture in picture) goes on the main thread, as UIKit and AppKit
     /// require: the block takes it before the engine lets go of it.
     deinit {
+        #if !os(macOS)
+        if let renderingObserver { NotificationCenter.default.removeObserver(renderingObserver) }
+        #endif
         DispatchQueue.main.async { [surface] in withExtendedLifetime(surface) {} }
     }
 
     #if !os(macOS)
-    /// How the system renders the audio (`PlaybackAudioSession.rendering`), read every 2 s while the engine lives (the
-    /// system resolves it as the route changes), and published when it changes.
+    /// How the system renders the audio (`PlaybackAudioSession.rendering`), read at the start and each time the system
+    /// says it changed, and published when it did.
     private func readAudioRendering() {
         guard !released else { return }
         let rendering = PlaybackAudioSession.rendering
@@ -242,7 +267,6 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             lifecycle.audioRendering(rendering: rendering)
             publish()
         }
-        queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.readAudioRendering() }
     }
     #endif
 
@@ -250,22 +274,25 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
 
     func load(request: LoadRequest) -> Int64 {
         let id = lifecycle.nextLoadId()
-        let url = request.url
-        let decodingOptions = MpvLoad.shared.decodingOptions(options: request.options, live: request.live)
-        let headerFields = MpvLoad.shared.headerFields(headers: request.headers)
+        let live = request.live
         #if os(iOS)
         let uncachedRoots = MpvLoad.shared.IOS_UNCACHED_ROOTS
         #else
         let uncachedRoots: [String] = []
         #endif
-        let fileProperties = MpvLoad.shared.fileProperties(
-            request: request, streamBufferCap: MpvLoad.shared.MAX_STREAM_BUFFER_BYTES, uncachedRoots: uncachedRoots,
-            cacheForced: userConfig.get(name: "cache") == "yes"
+        let file = LoadFile(
+            url: request.url,
+            decodingOptions: MpvLoad.shared.decodingOptions(options: request.options, live: live),
+            fileProperties: MpvLoad.shared.fileProperties(
+                request: request, streamBufferCap: MpvLoad.shared.MAX_STREAM_BUFFER_BYTES, uncachedRoots: uncachedRoots,
+                cacheForced: userConfig.get(name: "cache") == "yes"
+            ),
+            headerFields: MpvLoad.shared.headerFields(headers: request.headers)
         )
         queue.async { [self] in
             guard !released else { return }
             fileStarts += 1
-            lifecycle.load(id: id)
+            lifecycle.load(id: id, live: live)
             // A load means play once the gate opens; `setPaused` behind it changes that. The gate takes over a display
             // hold.
             gate = StartGate(load: id)
@@ -279,13 +306,12 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             // them. mpv answers async requests in order: once it took the last one, it took every one before it, and the
             // file opens (`complete`); one it refuses refuses the load (`refuse`), and nothing opens, but for a playback
             // default (`MpvLoad.refusalFailsLoad`), whose refusal is only logged.
-            for (name, value) in decodingOptions { setAppProperty(name, value, load: id) }
-            for (name, value) in fileProperties { setAppProperty(name, value, load: MpvLoad.shared.refusalFailsLoad(name: name) ? id : nil) }
-            core.setProperty("http-header-fields", headerFields) { [self] error in
+            setValues(file, load: id)
+            core.setProperty("http-header-fields", file.headerFields) { [self] error in
                 if let error { return answer(error, load: id) }
-                // The load's last value is in, and mpv refused none before it: the load hasn't failed.
-                guard id == lifecycle.state.loadId, lifecycle.state.error == nil else { return }
-                open(load: id, url: url)
+                // The load's last value is in, and mpv refused none before it: the load hasn't failed, nor was it stopped.
+                guard id == lifecycle.state.loadId, lifecycle.state.error == nil, id != stoppedLoad else { return }
+                open(load: id, file: file)
             }
             publish()
         }
@@ -352,6 +378,13 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
         }
     }
 
+    /// The next plan for the display came before the hold was over: it ends, a playing video running on.
+    func endDisplaySwitchHold() {
+        queue.async { [self] in
+            if let displayHold { endDisplayHold(displayHold) }
+        }
+    }
+
     private func endDisplayHold(_ hold: UInt64) {
         guard displayHold == hold else { return }
         displayHold = nil
@@ -378,10 +411,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// the clock meanwhile, and a watch-together room's guest would drift off the room. A seek back to the position
     /// before the write (or to a seek's target still on its way) drops that audio, and playback goes on at the new
     /// speed from there; the seek stays where the picture is, so it shows no buffering (`MpvLifecycle.seekInPlace`).
-    /// The other outputs keep a short buffer and need no seek.
+    /// The other outputs keep a short buffer and need no seek, nor does a room's correction (`onSpeedCorrection`): a seek
+    /// at its start and its end would cost the guest more time than it wins. The clock is then off by the correction's few
+    /// percent of the buffer until it ends, which the room allows, and right after it.
     func setSpeed(speed: Double) {
         queue.async { [self] in
-            let flush = speed != audio.accepted.rate && audioOutputDriver == "avfoundation" && gate == nil && lifecycle.state.loaded
+            let correction = speedCorrection
+            speedCorrection = false
+            let flush = speed != audio.accepted.rate && !correction && audioOutputDriver == "avfoundation" && gate == nil && lifecycle.state.loaded
             reconcileAudio(audio.requestRate(rate: speed))
             guard flush else { return }
             let position = seekTarget ?? lifecycle.state.positionSeconds
@@ -389,6 +426,11 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             seekTarget = position
             command(["seek", String(position), "absolute+exact"])
         }
+    }
+
+    /// The next `setSpeed` is a watch-together room's correction, or the way back from one (`PlatformPlayback`).
+    func onSpeedCorrection() {
+        queue.async { [self] in speedCorrection = true }
     }
 
     func setSubtitleDelay(seconds: Double) {
@@ -404,8 +446,8 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
 
     /// The user's GLSL shaders, in order, for this file and the later ones: the app's entries in mpv's `glsl-shaders`
     /// list, after the ones mpv.conf lists (`MpvShaderList`), ambient lighting's shader back at its end. libplacebo
-    /// renders them on vo_avfoundation; it skips them for Dolby Vision frames, a Core Image zoom, picture in picture
-    /// with composited subtitles and while the app is inactive.
+    /// renders them on vo_avfoundation; it skips them for Dolby Vision frames, picture in picture with composited
+    /// subtitles and while the app is inactive.
     func setShaders(paths: [String]) {
         queue.async { [self] in
             shaderList.set(paths: paths)
@@ -460,7 +502,7 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// Shows the picture as `videoLayout` says on a surface of `surfaceAspect` (on `queue`): the layout's mpv
     /// properties, written where they changed. The display layer scales the picture (`VideoSurface.show`: video
     /// gravity and `setVideoZoom`, and a stretch to the surface for `FILL`), and mpv keeps `video-zoom` at 0, since
-    /// vo_avfoundation would re-render every zoomed frame through Core Image and lose HDR and Dolby Vision, and
+    /// vo_avfoundation doesn't apply it (a frame rendered again loses HDR and Dolby Vision), and
     /// `video-aspect-override` at `no`: the display layer showed neither its `resize` gravity nor vo_avfoundation's
     /// pixel-aspect tag for the override (the picture kept its shape on iOS 27 and tvOS 26.5), so the layer stretches by
     /// its transform, from the picture mpv places (`pictureStretch`). panscan still places mpv's subtitles and OSD over a
@@ -587,6 +629,7 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
             #if !os(tvOS)
             if let hwdec = lifecycle.state.hwdec, hwdec != "no" {
                 let answer = UncheckedBox(onResult)
+                let directory = userConfig.get(name: "screenshot-directory") ?? Self.screenshotDirectory
                 return DispatchQueue.main.async { [surface] in
                     let image = MainActor.assumeIsolated { UncheckedBox(Self.capture(surface.renderLayer)) }
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -594,8 +637,8 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
                             log.error("screenshot: no frame on the display layer")
                             return answer.value(false)
                         }
-                        let saved = FrameCapture.write(frame, to: Self.screenshotDirectory)
-                        if !saved { log.error("screenshot: couldn't write it to \(Self.screenshotDirectory)") }
+                        let saved = FrameCapture.write(frame, to: directory)
+                        if !saved { log.error("screenshot: couldn't write it to \(directory)") }
                         answer.value(KotlinBoolean(value: saved))
                     }
                 }
@@ -616,9 +659,10 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     #endif
 
     #if !os(tvOS)
-    /// Where screenshots go: the user's Pictures on the Mac, as on the desktops; on iPhone and iPad the app's Documents,
-    /// which the Files app shows (`UIFileSharingEnabled`). Debug builds started with `-screenshotDirectory <path>` (the
-    /// UI tests on a Mac someone works at) write there instead.
+    /// Where screenshots go unless the user's mpv.conf says (`screenshot-directory`): the user's Pictures on the Mac, as
+    /// on the desktops; on iPhone and iPad the app's Documents, which the Files app shows (`UIFileSharingEnabled`).
+    /// Debug builds started with `-screenshotDirectory <path>` (the UI tests on a Mac someone works at) write there
+    /// instead.
     private static let screenshotDirectory: String = {
         #if DEBUG
         if let path = UserDefaults.standard.string(forKey: "screenshotDirectory") { return path }
@@ -632,7 +676,13 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     #endif
 
     func stop() {
-        queue.async { [self] in command(["stop"]) }
+        queue.async { [self] in
+            // First, so no reload of a live stream follows, nor the opening of a load whose values mpv hasn't answered.
+            stoppedLoad = lifecycle.state.loadId
+            lifecycle.stop()
+            command(["stop"])
+            publish()
+        }
     }
 
     func subtitleSeek(forward: Bool) {
@@ -902,18 +952,55 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
         core.command(args) { [self] error in answer(error, load: load) }
     }
 
+    /// `file`'s values but its headers, which its opener sends last; `load`: the load whose error a refused one is.
+    private func setValues(_ file: LoadFile, load: Int64? = nil) {
+        for (name, value) in file.decodingOptions { setAppProperty(name, value, load: load) }
+        for (name, value) in file.fileProperties {
+            setAppProperty(name, value, load: MpvLoad.shared.refusalFailsLoad(name: name) ? load : nil)
+        }
+        for (name, value) in lifecycle.fileProperties { setAppProperty(name, value, load: load) }
+    }
+
     /// The load's file, once mpv took every value of it (`load`). `pause` survives loadfile: the new file starts
     /// paused and openGate starts it. Written after loadfile so nothing changes for the outgoing file before it is
     /// replaced. The playlist entry mpv answers with is the load's (`entries`), before that file's `.startFile`.
-    private func open(load: Int64, url: String) {
+    private func open(load: Int64, file: LoadFile) {
         guard core.isRunning else { return }
-        core.loadfile([url, "replace"]) { [self] result in
+        core.loadfile([file.url, "replace"]) { [self] result in
             switch result {
-            case let .success(entry): entries.issued(loadId: load, entry: entry)
+            case let .success(entry):
+                entries.issued(loadId: load, entry: entry)
+                openedFile = file
             case let .failure(error): answer(error, load: load)
             }
         }
         setProperty("pause", "yes")
+    }
+
+    /// The live stream ended (`MpvLifecycle.takeLiveEnd`): its file is loaded again once the reload's delay passed, or
+    /// playback pauses at its end, where mpv leaves a live file playing (`MpvLifecycle.fileProperties`).
+    private func liveEnded(_ end: any LiveEnd) {
+        guard let reload = end as? LiveEndReload else { return setProperty("pause", "yes") }
+        let box = UncheckedBox(reload)
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(reload.delayMs))) { [weak self] in self?.reloadLive(box.value) }
+    }
+
+    /// Sends the live stream's file again under its load, unless a stop, another load or a seek came first
+    /// (`MpvLifecycle.reload`). mpv took these values for this file before, so the file opens without waiting for its
+    /// answers. No start gate: the display is set up for the stream, and `pause` stays the viewer's.
+    private func reloadLive(_ reload: LiveEndReload) {
+        guard !released, let file = openedFile, lifecycle.reload(reload: reload) else { return }
+        let load = lifecycle.state.loadId
+        setValues(file)
+        setProperty("http-header-fields", file.headerFields)
+        core.loadfile([file.url, "replace"]) { [self] result in
+            switch result {
+            case let .success(entry): entries.issued(loadId: load, entry: entry)
+            case let .failure(error):
+                guard load == lifecycle.state.loadId, load != stoppedLoad else { return log.error(error.description) }
+                fail(error.description, kind: MpvState.shared.errorKind(code: error.code))
+            }
+        }
     }
 
     /// `load`: the load (`MpvLifecycle.load`) whose file this value is; mpv refusing it is that load's error (`answer`).
@@ -938,7 +1025,9 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     /// error, and nothing replaced the file playing; any other refusal is logged.
     private func answer(_ error: MpvError?, load: Int64?) {
         guard let error else { return }
-        if let load, load == lifecycle.state.loadId {
+        // A stopped load's refusal is only logged: refusing it would make the file before it current again, a reload
+        // of its live stream included.
+        if let load, load == lifecycle.state.loadId, load != stoppedLoad {
             return refuse(load, error.description, kind: MpvState.shared.errorKind(code: error.code))
         }
         log.error(error.description)
@@ -1031,7 +1120,15 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
                 lifecycle.unavailable(name: name)
             }
             if name == "video-params" {
-                ambientLighting.onVideoParams(displayAspect: MpvState.shared.displayAspect(videoParams: value.string))
+                let aspect = MpvState.shared.displayAspect(videoParams: value.string)
+                ambientLighting.onVideoParams(displayAspect: aspect)
+                #if os(macOS)
+                if let aspect = aspect?.doubleValue {
+                    DispatchQueue.main.async { [surface] in
+                        MainActor.assumeIsolated { surface.pictureInPicture.shape(aspect) }
+                    }
+                }
+                #endif
             }
             if name == "audio-out-params/format" {
                 log.notice("audio-out-params/format = \(value.string ?? "none")")
@@ -1269,6 +1366,7 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
     // MARK: State
 
     private func publish() {
+        if !released, let end = lifecycle.takeLiveEnd() { liveEnded(end) }
         guard let listener, !released, let state = lifecycle.publishable() else { return }
         logChanges(state)
         listener.onState(state: state)
@@ -1304,6 +1402,14 @@ final class MpvPlayerEngine: PlayerEngine, @unchecked Sendable {
         publish()
     }
 
+}
+
+/// A load's file as mpv gets it (`MpvPlayerEngine.load`): its URL and its values as mpv's properties (`MpvLoad`).
+private struct LoadFile {
+    let url: String
+    let decodingOptions: [String: String]
+    let fileProperties: [String: String]
+    let headerFields: String
 }
 
 /// A stats reading under way (`MpvPlayerEngine.readStats`): the answers so far and what it still waits for.

@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from linux_image import APP_ID, MPV_DEPS, UBUNTU_LIBS, debug_sections  # noqa: E402
+from linux_image import APP_ID, GLIBC_DEPENDS, GLIBC_MIN, MPV_DEPS, UBUNTU_LIBS, debug_sections  # noqa: E402
 
 
 def load(script: str):
@@ -34,19 +34,17 @@ host_deps = load("check-host-deps.py")
 # for the guard's stand-in dpkg-query.
 UBUNTU_OWNERS = {
     "libEGL.so.1": ("libegl1", ""),
+    "libGLESv2.so.2": ("libgles2", ""),
     "libGL.so.1": ("libgl1", ""),
     "libX11.so.6": ("libx11-6", ""),
-    "libXext.so.6": ("libxext6", ""),
-    "libXi.so.6": ("libxi6", ""),
-    "libXrandr.so.2": ("libxrandr2", ""),
-    "libXrender.so.1": ("libxrender1", ""),
-    "libXtst.so.6": ("libxtst6", ""),
+    "libdbus-1.so.3": ("libdbus-1-3", ""),
     "libasound.so.2": ("libasound2t64", "libasound2 (= 1.2.11-1build2)"),
     "libdrm.so.2": ("libdrm2", ""),
     "libfontconfig.so.1": ("libfontconfig1", ""),
     "libfreetype.so.6": ("libfreetype6", ""),
     "libfribidi.so.0": ("libfribidi0", ""),
     "libgbm.so.1": ("libgbm1", ""),
+    "libgcc_s.so.1": ("libgcc-s1", ""),
     "libglib-2.0.so.0": ("libglib2.0-0t64", "libglib2.0-0 (= 2.80.0-6ubuntu3)"),
     "libgnutls.so.30": ("libgnutls30t64", "libgnutls30 (= 3.8.3-1.1ubuntu3)"),
     "libharfbuzz.so.0": ("libharfbuzz0b", ""),
@@ -68,10 +66,15 @@ UBUNTU_OWNERS = {
 
 
 class DependsTest(unittest.TestCase):
-    def test_every_rpm_and_pacman_dependency_is_the_package_of_a_library_the_app_needs(self):
+    def test_every_rpm_and_pacman_dependency_is_the_c_library_or_the_package_of_a_library_the_app_needs(self):
         for distro in ("rpm", "pacman"):
             needed = {packages_of[distro] for packages_of in host_deps.OTHER_DISTROS.values()}
-            self.assertEqual(set(packages.DEPENDS[distro]), needed, distro)
+            self.assertEqual(set(packages.DEPENDS[distro]), needed | {GLIBC_DEPENDS[distro]}, distro)
+
+    def test_every_format_declares_the_c_library_the_app_needs(self):
+        self.assertEqual(GLIBC_DEPENDS, {"deb": "libc6 (>= 2.38)", "rpm": "glibc >= 2.38", "pacman": "glibc>=2.38"})
+        for distro, names in packages.DEPENDS.items():
+            self.assertIn(GLIBC_DEPENDS[distro], names, distro)
 
     def test_the_libraries_loaded_at_run_time_have_rpm_and_pacman_packages(self):
         self.assertLessEqual(set(host_deps.DLOPENED), set(host_deps.OTHER_DISTROS))
@@ -347,7 +350,9 @@ class FlatpakManifestTest(unittest.TestCase):
         for index in range(10):
             self.assertIn(f"--filesystem=xdg-run/discord-ipc-{index}", finish)
         self.assertIn("--filesystem=xdg-run/app/com.discordapp.Discord:create", finish)
+        self.assertIn("--filesystem=xdg-run/.flatpak/dev.vencord.Vesktop/xdg-run:create", finish)
         self.assertIn("--talk-name=org.freedesktop.secrets", finish)
+        self.assertIn("--talk-name=org.freedesktop.Notifications", finish)
         self.assertIn("--socket=wayland", finish)
 
 
@@ -418,7 +423,8 @@ class HostDepsGuardTest(unittest.TestCase):
         self.data = base / "data"
         self.data.mkdir()
         tools = {
-            "readelf": f'cat "{self.data}/readelf"',
+            # -V → the version needs; -d → the dynamic section.
+            "readelf": f'if [ "$1" = -V ]; then cat "{self.data}/versions"; else cat "{self.data}/readelf"; fi',
             "ldd": f'cat "{self.data}/ldd"',
             "ldconfig": f'cat "{self.data}/ldconfig"',
             # -S <path> → "<package>: <path>"; -W -f ${{Provides}} <package> → its Provides.
@@ -431,6 +437,8 @@ class HostDepsGuardTest(unittest.TestCase):
             (self.tools / name).chmod(stat.S_IRWXU)
         self.ldd = {soname: f"/usr/lib/x86_64-linux-gnu/{soname}" for soname in UBUNTU_OWNERS if soname not in host_deps.DLOPENED}
         self.owners = dict(UBUNTU_OWNERS)
+        # The GLIBC_ versions each object needs: libmpv's newest is the floor.
+        self.glibc = ["2.2.5", "2.34", GLIBC_MIN, "2.17"]
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -439,6 +447,12 @@ class HostDepsGuardTest(unittest.TestCase):
         needed = [*self.ldd, *UBUNTU_LIBS, "libc.so.6"]
         (self.data / "readelf").write_text("".join(
             f" 0x0000000000000001 (NEEDED)             Shared library: [{soname}]\n" for soname in needed))
+        (self.data / "versions").write_text(
+            "Version needs section '.gnu.version_r' contains 1 entry:\n"
+            "  000000: Version: 1  File: libc.so.6  Cnt: 4\n"
+            + "".join(f"  0x{16 * (i + 1):04x}:   Name: GLIBC_{version}  Flags: none  Version: {i + 2}\n"
+                      for i, version in enumerate(self.glibc))
+            + "  0x0050:   Name: GLIBC_PRIVATE  Flags: none  Version: 9\n")
         # ldd lists what the object links directly and, like libpcre2 here, what those link in turn: only the former
         # are the app's to declare.
         lines = [f"\t{soname} => {path} (0x0)" for soname, path in self.ldd.items()]
@@ -459,6 +473,19 @@ class HostDepsGuardTest(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("libasound.so.2", result.stdout)
+        self.assertIn(f"needs glibc {GLIBC_MIN}", result.stdout)
+
+    def test_fails_when_the_app_needs_a_newer_glibc_than_the_packages_declare(self):
+        self.glibc.append("2.39")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"need glibc 2.39, not linux_image.py's GLIBC_MIN {GLIBC_MIN}", result.stderr)
+
+    def test_fails_when_the_packages_declare_a_newer_glibc_than_the_app_needs(self):
+        self.glibc = ["2.2.5", "2.35"]
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"need glibc 2.35, not linux_image.py's GLIBC_MIN {GLIBC_MIN}", result.stderr)
 
     def test_fails_on_a_library_no_package_declares(self):
         self.ldd["libfoo.so.1"] = "/usr/lib/x86_64-linux-gnu/libfoo.so.1"
@@ -475,10 +502,10 @@ class HostDepsGuardTest(unittest.TestCase):
         self.assertIn("needs libbar.so.2, which resolves to nothing", result.stderr)
 
     def test_fails_on_a_declared_package_the_app_does_not_need(self):
-        del self.ldd["libXtst.so.6"]
+        del self.ldd["libX11.so.6"]
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        for package in ("libxtst6", "libXtst", "libxtst"):
+        for package in ("libx11-6", "libX11", "libx11"):
             self.assertIn(f"declares {package}, which provides none", result.stderr)
 
 

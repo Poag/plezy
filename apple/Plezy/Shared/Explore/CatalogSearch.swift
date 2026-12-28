@@ -23,7 +23,7 @@ struct CatalogSearchScreen: View {
 
     var body: some View {
         if let model {
-            let state = model.state.state
+            let state = model.state.now
             VStack(alignment: .leading, spacing: 12) {
                 #if !os(tvOS)
                 SearchField(
@@ -80,7 +80,7 @@ struct CatalogSearchResults: View {
                     Color.clear
                 }
             case .failed(let failed):
-                ErrorStateView(message: failed.text, onRetry: onRetry)
+                ErrorStateView(message: failed.text, focusesRetry: false, onRetry: onRetry)
             case .empty(let empty):
                 EmptyStateView(message: empty.text, systemImage: "magnifyingglass")
             case .results(let results):

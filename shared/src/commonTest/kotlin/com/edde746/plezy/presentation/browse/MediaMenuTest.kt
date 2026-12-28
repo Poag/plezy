@@ -30,7 +30,6 @@ import com.edde746.plezy.model.MediaPart
 import com.edde746.plezy.model.MediaPlaylist
 import com.edde746.plezy.model.MediaVersion
 import com.edde746.plezy.model.ServerId
-import com.edde746.plezy.model.SpecialsOrdering
 import com.edde746.plezy.playback.queue.PlayQueueLaunch
 import com.edde746.plezy.playback.queue.PlayQueueResult
 import com.edde746.plezy.playback.session.PlayRequest
@@ -51,22 +50,16 @@ import com.edde746.plezy.profiles.PlexHomeProfile
 import com.edde746.plezy.profiles.Profile
 import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.DeletionNotifier
-import com.edde746.plezy.servers.FakeOfflineWatchDownloads
 import com.edde746.plezy.servers.FakeWatchClients
-import com.edde746.plezy.servers.InMemoryOfflineWatchQueue
 import com.edde746.plezy.servers.LibraryRefreshNotifier
 import com.edde746.plezy.servers.LibraryRefreshType
-import com.edde746.plezy.servers.OfflineWatchProvider
-import com.edde746.plezy.servers.OfflineWatchSyncService
-import com.edde746.plezy.servers.RecordingTrackers
 import com.edde746.plezy.servers.RemovalEvent
 import com.edde746.plezy.servers.RemovalNotifier
 import com.edde746.plezy.servers.RemovedFrom
 import com.edde746.plezy.servers.ToggleOfflineMode
-import com.edde746.plezy.servers.WatchActions
 import com.edde746.plezy.servers.WatchStateNotifier
 import com.edde746.plezy.servers.WatchStateStore
-import com.edde746.plezy.servers.WatchedThresholdSource
+import com.edde746.plezy.servers.watchActions
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -346,6 +339,13 @@ class MediaMenuTest {
             listOf(PLAY_FROM_BEGINNING, WATCH, UNWATCH, SERIES, ADD_TO, PLAY_VERSION, FILE_INFO, SHOW_LINK, DELETE_MEDIA),
             ids(entries),
         )
+    }
+
+    @Test
+    fun anEpisodeOfAServerThatIsDownOffersNothingOnlyTheServerCanDo() = runTest {
+        val server = plex()
+        online -= server.serverId
+        assertEquals(listOf(WATCH, SERIES, SHOW_LINK), ids(menu().opened(episode)))
     }
 
     @Test
@@ -864,6 +864,8 @@ class MediaMenuTest {
     fun anItemWhoseServerHasNoClientIsNeverSentToAnotherServer() = runTest {
         val other = plex("other")
         admins += other.serverId
+        // It answered as the menu opened.
+        online += ServerId("gone")
         val menu = menu()
         menu.opened(episode.copy(serverId = "gone", kind = MediaKind.MOVIE))
 
@@ -999,7 +1001,7 @@ class MediaMenuTest {
         assertIs<MenuPrompt.Picker>(menu.prompt.value).picker.pick("col-1")
         advanceUntilIdle()
 
-        assertEquals(listOf("lib-movies"), server.collectionQueries)
+        assertEquals(listOf(""), server.collectionQueries, "every collection of the server")
         assertEquals(listOf("col-1" to "m-1"), server.addedToCollection)
         assertEquals(null, menu.message.value?.takeIf { it.isError })
     }
@@ -1218,6 +1220,18 @@ class MediaMenuTest {
 
         assertEquals(Duration.ZERO, plays.single().startPosition)
         assertEquals(0L, plays.single().item?.viewOffsetMs)
+    }
+
+    @Test
+    fun playFromBeginningOnADownloadsDetailPlaysTheFileWithItsServerDown() = runTest {
+        online -= plex().serverId
+        val menu = menu()
+        menu.opened(episode.copy(viewOffsetMs = 600_000, durationMs = 2_700_000), MenuPlace(seriesId = "show-1", offline = true))
+
+        menu.select(PLAY_FROM_BEGINNING)
+        advanceUntilIdle()
+
+        assertTrue(plays.single().offline)
     }
 
     @Test
@@ -1486,7 +1500,7 @@ class MediaMenuTest {
         val movie = MediaItem("m-1", BackendKind.PLEX, MediaKind.MOVIE, title = "Heat", serverId = "plex")
         assertEquals(
             listOf(listOf(WATCH), listOf(ADD_TO), listOf(FILE_INFO, SHOW_LINK)),
-            groups(movie, MenuPlace(), MenuGates(), emptyMap()),
+            groups(movie, MenuPlace(), MenuGates(serverOnline = true), emptyMap()),
         )
         val album = MediaItem("al-1", BackendKind.PLEX, MediaKind.ALBUM, title = "Album", serverId = "plex")
         assertEquals(listOf("music"), groups(album, MenuPlace(), MenuGates(), provided).first())
@@ -1775,6 +1789,16 @@ class MediaMenuTest {
         assertTrue(server.calls.none { it.startsWith("markWatched") }, "${server.calls}")
     }
 
+    @Test
+    fun aDownloadsDetailQueuesTheMarkWhileItsServerIsDownAndAnotherAnswers() = runTest {
+        jellyfin(permission = { true })
+        val menu = menu()
+        menu.opened(episode, MenuPlace(seriesId = "show-1", offline = true))
+        menu.select(WATCH)
+        advanceUntilIdle()
+        assertEquals(MenuMessage(T.messages.markedAsWatchedOffline), menu.message.value)
+    }
+
     // Collections and playlists.
 
     @Test
@@ -1925,6 +1949,84 @@ class MediaMenuTest {
     }
 
     @Test
+    fun aPlaylistMadeWhileThePickerIsOpenNeitherRepeatsNorHidesARow() = runTest {
+        val rows = (1..150).mapTo(mutableListOf()) { PickerRow("r$it", "List $it", null, MenuIcon.PLAYLIST) }
+        val pages = mutableListOf<Int>()
+        val picker = ContainerPicker("Pick", "Search", "None", { start, size ->
+            pages += start
+            LibraryPage(rows.drop(start).take(size), rows.size, start)
+        }, foreground())
+        runCurrent()
+        // Newest first: every row moves one down, and the last of the first page is the second one's first.
+        rows.add(0, PickerRow("new", "New", null, MenuIcon.PLAYLIST))
+        picker.loadMore()
+        runCurrent()
+        assertEquals((1..150).map { "r$it" }, picker.state.value.rows.map { it.id })
+        assertFalse(picker.state.value.hasMore)
+        picker.loadMore()
+        runCurrent()
+        assertEquals(listOf(0, 100), pages)
+    }
+
+    /** The list asks for more as its last row comes in: a page of rows already shown brings none in, so the next loads too. */
+    @Test
+    fun aPageOfRowsAlreadyShownLoadsTheNextOne() = runTest {
+        val rows = (1..250).mapTo(mutableListOf()) { PickerRow("r$it", "List $it", null, MenuIcon.PLAYLIST) }
+        val pages = mutableListOf<Int>()
+        val picker = ContainerPicker("Pick", "Search", "None", { start, size ->
+            pages += start
+            LibraryPage(rows.drop(start).take(size), rows.size, start)
+        }, foreground())
+        runCurrent()
+        // A whole page made meanwhile, before the others.
+        rows.addAll(0, (1..100).map { PickerRow("new$it", "New $it", null, MenuIcon.PLAYLIST) })
+        picker.loadMore()
+        runCurrent()
+        assertEquals(listOf(0, 100, 200), pages)
+        assertEquals((1..200).map { "r$it" }, picker.state.value.rows.map { it.id })
+        assertFalse(picker.state.value.loading)
+    }
+
+    /** A server that counts more rows than it sends isn't asked over and over. */
+    @Test
+    fun anEmptyPageEndsTheLoad() = runTest {
+        val rows = (1..100).map { PickerRow("r$it", "List $it", null, MenuIcon.PLAYLIST) }
+        val pages = mutableListOf<Int>()
+        val picker = ContainerPicker("Pick", "Search", "None", { start, size ->
+            pages += start
+            LibraryPage(rows.drop(start).take(size), 150, start)
+        }, foreground())
+        runCurrent()
+        picker.loadMore()
+        runCurrent()
+        picker.loadMore()
+        runCurrent()
+        assertEquals(listOf(0, 100), pages)
+        assertFalse(picker.state.value.loading)
+        assertFalse(picker.state.value.hasMore)
+    }
+
+    /** A server that ignores the start and counts no total: its first page comes back each time. */
+    @Test
+    fun aServerThatAlwaysSendsTheSamePageIsNotAskedForEver() = runTest {
+        for (filter in listOf("", "nothing")) {
+            val pages = mutableListOf<Int>()
+            val picker = ContainerPicker("Pick", "Search", "None", { start, size ->
+                pages += start
+                check(pages.size < 10) { "asked for ever" }
+                LibraryPage((1..size).map { PickerRow("r$it", "List $it", null, MenuIcon.PLAYLIST) }, start + size + 1, start)
+            }, foreground())
+            runCurrent()
+            if (filter.isEmpty()) picker.loadMore() else picker.filter(filter)
+            runCurrent()
+            assertEquals(listOf(0, 100, 200), pages, "filter: $filter")
+            assertFalse(picker.state.value.loading)
+            assertFalse(picker.state.value.hasMore)
+            assertNull(picker.state.value.error)
+        }
+    }
+
+    @Test
     fun thePickerWaitsOnlyForItsFirstPage() = runTest {
         val firstPage = CompletableDeferred<Unit>()
         var failing = false
@@ -1995,20 +2097,6 @@ class MediaMenuTest {
         currentQuality: (suspend () -> TranscodeQualityPreset)? = null,
     ): MediaMenu {
         val notifier = WatchStateNotifier()
-        val trackers = RecordingTrackers()
-        val sync = OfflineWatchSyncService(
-            InMemoryOfflineWatchQueue(), FakeOfflineWatchDownloads(), clients, notifier, trackers,
-            thresholds = object : WatchedThresholdSource {
-                override fun reportsServerThreshold(client: com.edde746.plezy.backend.MediaBackend): Boolean = false
-                override fun cachedPercent(serverId: ServerId): Int? = null
-            },
-            offlineMode = offlineMode,
-            scope = backgroundScope,
-            minSyncInterval = Duration.ZERO,
-            forceSyncOnResume = false,
-            timeSource = testScheduler.timeSource,
-        )
-        val offlineWatch = OfflineWatchProvider(sync, FakeOfflineWatchDownloads(), notifier, backgroundScope, { SpecialsOrdering.SPECIALS_LAST }, { false })
         val watchState = WatchStateStore(notifier, backgroundScope)
         scope = this
         return MediaMenu(
@@ -2021,7 +2109,7 @@ class MediaMenuTest {
             hasMultipleProfiles = { multipleProfiles },
             fresh = watchState::apply,
             watchStateChanges = watchState.changes,
-            watchActions = WatchActions(clients, offlineMode, offlineWatch, notifier, trackers, backgroundScope),
+            watchActions = watchActions(notifier, clients, offlineMode),
             deletions = deletions,
             libraryRefresh = refresh,
             removals = removals,

@@ -15,10 +15,12 @@ import com.edde746.plezy.servers.PlexTransferScopeId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.AfterTest
+import com.edde746.plezy.servers.WatchStateNotifier
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -317,7 +319,7 @@ class DownloadsControllerMetadataTest {
         assertNotNull(dms.library.getDownloadedMedia(key))
         assertEquals(2, dms.library.getValidDownloadOwnersForKey(key).size)
         for ((profile, title) in listOf("profile-a" to "Profile A snapshot", "profile-b" to "Profile B snapshot")) {
-            assertTrue(dms.data.apiCache.isPinned(plexScope(profile), "/library/metadata/123"))
+            assertTrue(dms.data.apiCache.pinnedRows().any { it.key == "${plexScope(profile)}:/library/metadata/123" })
             assertEquals(title, dms.plexCache.getMetadata(plexScope(profile), "123")?.title)
         }
     }
@@ -329,9 +331,8 @@ class DownloadsControllerMetadataTest {
         val transferScope = PlexTransferScopeId.of(srv).value
         val scopeB = plexScope("profile-b")
         dms.pinPlex(plexScope("profile-old-co-owner"), "Preserved download", viewCount = 1, viewOffset = 12000)
-        val h = controller(dms, "profile-a")
 
-        h.controller.detachDownloadsForLogout()
+        dms.library.detachDownloadsForLogout()
 
         assertEquals(transferScope, dms.library.getDownloadedMedia(key)?.client_scope_id)
         assertTrue(dms.library.getValidDownloadOwnersForKey(key).isEmpty())
@@ -365,11 +366,9 @@ class DownloadsControllerMetadataTest {
         dms.data.db.write { q.downloadedMediaQueries.setClientScope(null, key) }
         val transferScope = PlexTransferScopeId.of(srv).value
         dms.pinPlex(plexScope("profile-b"), "Legacy owner snapshot", viewCount = 1, viewOffset = 4000)
-        val h = controller(dms, "profile-a")
 
-        h.manager.preparePlexMetadataForLogoutTransfer()
+        dms.library.detachDownloadsForLogout()
 
-        assertTrue(dms.library.getValidDownloadOwnersForKey(key).isNotEmpty())
         assertEquals(transferScope, dms.library.getDownloadedMedia(key)?.client_scope_id)
         val transferred = assertNotNull(dms.plexCache.getMetadata(transferScope, "123"))
         assertEquals("Legacy owner snapshot", transferred.title)
@@ -421,6 +420,58 @@ class DownloadsControllerMetadataTest {
         h.switchProfile(homeProfile) { h.controller.getMetadata(key)?.title == "Kept download" }
         assertEquals(setOf(key), h.controller.downloads.keys)
         assertEquals(true, h.controller.getMetadata(key)?.isWatched)
+    }
+
+    @Test
+    fun anOfflineDetailOfAServerThatNeverAnsweredShowsTheMarkQueuedForIt() = runTest {
+        val dms = dms()
+        dms.connection("srv", "plex")
+        dms.data.insertDownload("srv", "123", status = COMPLETED, clientScopeId = plexScope("test-profile"))
+        dms.library.addDownloadOwner("test-profile", "srv:123", BackendKind.PLEX.id, plexScope("test-profile"))
+        dms.pinPlex(plexScope("test-profile"), "Film", viewCount = 0, viewOffset = 0)
+        dms.data.offlineWatch.insertMark("test-profile", srv, plexScope("test-profile"), "123", OfflineWatchActionType.WATCHED)
+        val h = controller(dms, "test-profile")
+        h.load()
+
+        assertEquals(true, h.controller.lookupOfflineMetadata(srv, "123")?.isWatched)
+        assertEquals(plexScope("test-profile"), h.watchScopes[srv], "the app's overlay resolves the marks to come by it")
+    }
+
+    @Test
+    fun aMarkItsServerMayStillRefuseStaysOutOfTheOfflineItem() = runTest {
+        val dms = dms()
+        val marks = WatchStateNotifier()
+        val store = DownloadMetadataStore(dms.manager(), dms.data.offlineWatch, { dms.caches[it] }, marks, backgroundScope, null, onChanged = {}, onScopes = {})
+        val film = testMediaItem("1", MediaKind.MOVIE, "srv").copy(viewOffsetMs = 60_000)
+
+        marks.notifyPendingWatched(film, true, null)
+        runCurrent()
+        assertEquals(film, store.applyWatchState(film))
+
+        marks.notifyWatched(film, true)
+        runCurrent()
+        assertEquals(true, store.applyWatchState(film).isWatched, "a mark queued for the server is the download's")
+    }
+
+    @Test
+    fun aProfileSwitchDuringTheOverlaysReadsKeepsTheOldProfilesScopesOutOfTheApps() = runTest {
+        val dms = dms()
+        var switch: () -> Unit = {}
+        val scopes = mutableMapOf<ServerId, String?>()
+        val store = DownloadMetadataStore(
+            dms.manager(clientResolver = { _, _ -> switch(); FakeMediaBackend("srv") }),
+            dms.data.offlineWatch, { dms.caches[it] }, WatchStateNotifier(), backgroundScope, "profile-a", onChanged = {}, onScopes = { scopes += it },
+        )
+        val item = testMediaItem("1", MediaKind.MOVIE, "srv")
+        store.items[item.globalKey] = item
+        store.hydrateOfflineWatchOverlay()
+        assertEquals(plexScope("profile-a"), scopes[srv])
+
+        scopes.clear()
+        switch = { store.setActiveProfileId("profile-b") }
+        store.hydrateOfflineWatchOverlay()
+
+        assertEquals(emptyMap(), scopes)
     }
 
     @Test
@@ -558,8 +609,8 @@ class DownloadsControllerMetadataTest {
         assertEquals(1, h.controller.queueDownload(profileBItem, clientB))
         assertEquals(2, dms.library.getValidDownloadOwnersForKey(key).size)
         assertEquals(1, dms.library.getAllDownloads().count { it.status == COMPLETED.code })
-        assertTrue(dms.data.apiCache.isPinned(scopeA, "/library/metadata/123"))
-        assertTrue(dms.data.apiCache.isPinned(scopeB, "/library/metadata/123"))
+        val pinned = dms.data.apiCache.pinnedRows().map { it.key }
+        assertTrue(pinned.containsAll(listOf("$scopeA:/library/metadata/123", "$scopeB:/library/metadata/123")), "$pinned")
 
         h.controller.deleteDownloadsForProfile("profile-a")
         assertEquals(1, dms.library.getValidDownloadOwnersForKey(key).size)

@@ -94,7 +94,7 @@ internal class AppWatchTogether(
 
     init {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            combine(servers.profiles.active.map { it?.id }, enabled) { profileId, on -> profileId.takeIf { on } }
+            combine(servers.profiles.activeId, enabled) { profileId, on -> profileId.takeIf { on } }
                 .distinctUntilChanged().collect { profileId ->
                 session.value?.watch?.close()
                 session.value = profileId?.let { Session(it, newWatch(it)) }

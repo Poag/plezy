@@ -291,18 +291,18 @@ class WatchTogetherStoreTest {
             together(host, listOf(guest))
             val store = store(host)
             val guestStore = store(guest)
-            assertFalse(store.room.settings!!.everyone.checked)
+            assertTrue(store.room.settings!!.everyone.checked)
             // The host's setting says who controls playback; the header says it to a guest only.
             assertNull(store.room.header.control)
-            assertEquals(text.hostControlsPlayback, store.room.settings!!.everyone.detail)
-            until("the guest's header says it") { guestStore.room.header.control == text.hostControlsPlayback }
-
-            store.execute(WatchCommand.SetEveryoneControls(true))
-            until("the guest controls playback") { guest.watch.canControl }
-            until("the switch is on") { store.room.settings!!.everyone.checked }
-            assertNull(store.room.header.control)
             assertEquals(text.anyoneCanControl, store.room.settings!!.everyone.detail)
-            until("the guest's header follows") { guestStore.room.header.control == text.anyoneCanControl }
+            until("the guest's header says it") { guestStore.room.header.control == text.anyoneCanControl }
+
+            store.execute(WatchCommand.SetEveryoneControls(false))
+            until("only the host controls playback") { !guest.watch.canControl }
+            until("the switch is off") { !store.room.settings!!.everyone.checked }
+            assertNull(store.room.header.control)
+            assertEquals(text.hostControlsPlayback, store.room.settings!!.everyone.detail)
+            until("the guest's header follows") { guestStore.room.header.control == text.hostControlsPlayback }
 
             store.execute(WatchCommand.Lock(true))
             until("the guest sees the lock") { guest.state.locked }
@@ -554,6 +554,8 @@ class WatchTogetherStoreTest {
             store.submitJoin()
             assertEquals(text.errors.invalidCode, store.join.error)
 
+            store.editJoin("K7MQ0X")
+            assertEquals(text.errors.invalidCode, store.join.error, "the same code in another spelling is no edit")
             store.editJoin("K7M-Q2")
             assertNull(store.join.error, "editing clears the error")
             store.submitJoin()

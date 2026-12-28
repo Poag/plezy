@@ -222,6 +222,14 @@ class DevLaunchTest {
     }
 
     @Test
+    fun liveHistoryIsANumberOfMinutes() {
+        assertEquals(10, parse("--dev", "--dev-live-history", "10").liveHistory)
+        assertNull(parse("--dev").liveHistory)
+        refused("--dev", "--dev-live-history", "0")
+        refused("--dev", "--dev-live-history", "10", "--dev-fail-live-tv", "guide")
+    }
+
+    @Test
     fun theHomeFakesAreFlagsAndARevokeNeedsAServer() {
         val launch = parse("--dev", "--dev-server-tasks", "--dev-revoke-token", "--dev-server", "jellyfin=a:b@http://media.test:8096")
         assertTrue(launch.serverTasks)

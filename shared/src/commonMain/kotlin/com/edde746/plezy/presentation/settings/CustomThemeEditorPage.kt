@@ -3,6 +3,7 @@ package com.edde746.plezy.presentation.settings
 import com.edde746.plezy.data.settings.DeviceSettingsRepository
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.presentation.theme.AppTheme
+import com.edde746.plezy.presentation.theme.Hsv
 import com.edde746.plezy.presentation.theme.Palette
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.settings.AppSettings
@@ -19,11 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlin.math.abs
 import kotlin.math.floor
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.roundToLong
 
 /**
  * The Custom theme editor: a draft of the six colours, opened from the saved Custom palette, else from the
@@ -31,12 +28,17 @@ import kotlin.math.roundToLong
  * saturation, brightness and opacity (kept apart from the colour so a hue survives grey, each move 8-bit quantised) or
  * by another theme's colour; Start from replaces the whole draft. Contrast below WCAG's bar warns, never blocks Save.
  * Save stores the palette, then makes Custom the theme ([CustomThemeEditorUiState.saved] once both are stored).
+ *
+ * The editor starts from [kept], the draft an earlier one was left with, and hands each change to [keep]: null once
+ * nothing is unsaved. Discarding the draft is [reset].
  */
 class CustomThemeEditorPage internal constructor(
     private val settings: DeviceSettingsRepository,
     perks: StateFlow<ThemePerks>,
     facts: StateFlow<SettingsFacts>,
     systemDark: Boolean,
+    private val kept: Palette?,
+    private val keep: (Palette?) -> Unit,
     parentScope: CoroutineScope,
 ) {
     private val scope = parentScope.childScope()
@@ -61,7 +63,7 @@ class CustomThemeEditorPage internal constructor(
             val custom = settings.value(AppSettings.customThemePalette)?.let(Palette::of)
             val stored = settings.value(AppSettings.themeMode)
             initial = custom ?: AppTheme.resolve(stored, null, perks.value.unlocked, facts.value.tv).paletteFor(systemDark)
-            draft = initial
+            draft = kept ?: initial
             opened = true
             sync()
         }
@@ -150,6 +152,7 @@ class CustomThemeEditorPage internal constructor(
     }
 
     private fun publish() {
+        if (opened) keep(draft.takeIf { it != initial && !saved })
         mutableState.value = buildState()
     }
 
@@ -178,46 +181,6 @@ class CustomThemeEditorPage internal constructor(
 
     /** A colour as the hex field shows it: `#RRGGBB` when opaque, else `#AARRGGBB`. */
     private fun hexFor(color: Long): String = Palette.toHex(color).let { if (color ushr 24 == 0xFFL) "#" + it.substring(3) else it }
-
-    /** A colour in hue (0..360), saturation, value and alpha (0..1). */
-    internal data class Hsv(val hue: Float, val saturation: Float, val value: Float, val alpha: Float) {
-        /** The colour, each channel rounded to 8 bits. */
-        fun toArgb(): Long {
-            val c = value * saturation
-            val h = (hue % 360f) / 60f
-            val x = c * (1 - abs(h % 2 - 1))
-            val (r, g, b) = when (floor(h).toInt()) {
-                0 -> Triple(c, x, 0f)
-                1 -> Triple(x, c, 0f)
-                2 -> Triple(0f, c, x)
-                3 -> Triple(0f, x, c)
-                4 -> Triple(x, 0f, c)
-                else -> Triple(c, 0f, x)
-            }
-            val m = value - c
-            fun channel(v: Float) = ((v + m) * 255).roundToLong().coerceIn(0, 255)
-            return ((alpha * 255).roundToLong().coerceIn(0, 255) shl 24) or (channel(r) shl 16) or (channel(g) shl 8) or channel(b)
-        }
-
-        companion object {
-            fun of(argb: Long): Hsv {
-                val a = ((argb ushr 24) and 0xFF) / 255f
-                val r = ((argb ushr 16) and 0xFF) / 255f
-                val g = ((argb ushr 8) and 0xFF) / 255f
-                val b = (argb and 0xFF) / 255f
-                val maxC = max(r, max(g, b))
-                val minC = min(r, min(g, b))
-                val delta = maxC - minC
-                val hue = when {
-                    delta == 0f -> 0f
-                    maxC == r -> 60f * (((g - b) / delta) % 6f)
-                    maxC == g -> 60f * ((b - r) / delta + 2f)
-                    else -> 60f * ((r - g) / delta + 4f)
-                }.let { if (it < 0) it + 360f else it }
-                return Hsv(hue, if (maxC == 0f) 0f else delta / maxC, maxC, a)
-            }
-        }
-    }
 
     /**
      * The pairs whose contrast is checked (WCAG 2): text and secondary text on the background and on surfaces 4.5:1,

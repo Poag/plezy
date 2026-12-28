@@ -1,5 +1,6 @@
 package com.edde746.plezy.music
 
+import com.edde746.plezy.backend.HealthStatus
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.PlaybackException
 import com.edde746.plezy.backend.PlaybackFailureReason
@@ -76,7 +77,8 @@ import kotlin.time.TimeSource
  *
  * Errors: a failed resolve, open or engine error goes out on [errors] and skips to the next track; three failures in a
  * row without playback progress, or one with no next track, park the session on the failed track with
- * [MusicPlaybackStatus.ERROR] ([parkOnFailure]): its queue and saved session stay, and play tries it again.
+ * [MusicPlaybackStatus.ERROR] ([parkOnFailure]): its queue and saved session stay, and play tries it again. An engine
+ * error that lands while an open hasn't handed its track to the engine yet is the replaced entry's, and is dropped.
  *
  * Main thread. [scope] is the app's: the final reports, the session writes and the volume write outlive [close].
  *
@@ -114,6 +116,9 @@ class MusicPlaybackService(
     /** A gapless-armed next track: what [AudioPlayer.setNext] got, so a transition maps back to its entry and source. */
     private class ArmedTrack(val track: MediaItem, val source: MusicSource)
 
+    /** The current track played out and the session parked on it ([parkAtEnd]); [hadNext]: with an entry after it. */
+    private class PlayedOut(val hadNext: Boolean)
+
     /** A restored session's resume point: the first [play] opens the still-current track there. */
     private class PendingResume(val globalKey: String, var position: Duration)
 
@@ -146,7 +151,10 @@ class MusicPlaybackService(
     private var currentSource: MusicSource? = null
     private var playContext: MusicPlayContext? = null
 
-    /** The queue plays local copies only: set by the session's start, kept for every open and arm until the next. */
+    /**
+     * The queue plays local copies only: set by the session's start, kept for every open and arm until the next or
+     * until tracks are added, which may stream.
+     */
     private var queueOffline = false
     private var player: AudioPlayer? = null
     private var playerEvents: Job? = null
@@ -158,6 +166,12 @@ class MusicPlaybackService(
     private var staleArm: ArmedTrack? = null
     private var staleArmGeneration = -1
     private var completedConfirm: Job? = null
+
+    /** Until a play or another track. */
+    private var playedOut: PlayedOut? = null
+
+    /** The current track is at its end: nothing is armed meanwhile, as the engine would roll on into it at once. */
+    private val atTrackEnd: Boolean get() = playedOut != null || player?.state?.completed == true
 
     /** Bumped on every open, advance and stop: stale continuations drop out. */
     private var generation = 0
@@ -174,8 +188,15 @@ class MusicPlaybackService(
     /** The generation whose replacement open hasn't committed; arm requests wait while an open owns the playlist. */
     private var openingGeneration: Int? = null
 
+    /** Whether that open starts playback once it commits: a pause or play meanwhile changes it. */
+    private var openPlays = false
+    private val opening: Boolean get() = openingGeneration == generation
+
     private var consecutiveFailures = 0
     private var pendingResume: PendingResume? = null
+
+    /** The generation whose failed track's server is being asked whether it answers ([isServerAway]). */
+    private var settlingGeneration: Int? = null
     private var lastPositionPersist: TimeMark? = null
 
     /** A system pause (focus loss, interruption) paused a playing session: the system's resume plays it again. */
@@ -275,6 +296,9 @@ class MusicPlaybackService(
     }
 
     private val isPlaying: Boolean get() = status == MusicPlaybackStatus.PLAYING
+
+    /** Whether the session plays, or will once the track opening is open. */
+    private val plays: Boolean get() = if (opening) openPlays else isPlaying
 
     override fun beginPlayIntent(pending: MusicPendingPlay?): Int {
         val intent = ++playIntentGeneration
@@ -386,18 +410,20 @@ class MusicPlaybackService(
         playContext = context
         queueOffline = offline
         consecutiveFailures = 0
-        pendingResume = null
+        pendingResume = queue.current?.let { track -> initialPosition?.let { PendingResume(track.globalKey, it) } }
         persistSessionSnapshot(positionOverride = Duration.ZERO)
-        openCurrent(generation, autoplay, initialPosition)
+        openCurrent(generation, autoplay)
         return isPlayIntentCurrent(intent) && generation == this.generation
     }
 
     // ---- Opening and advancing ----------------------------------------------------------------------------------
 
     /** Resolves and opens the queue's current track; every failure goes to [handlePlaybackFailure]. */
-    private suspend fun openCurrent(generation: Int, play: Boolean = true, initialPosition: Duration? = null) {
+    private suspend fun openCurrent(generation: Int, play: Boolean = true) {
         val track = queue.current ?: return
         openingGeneration = generation
+        openPlays = play
+        playedOut = null
         fun current() = generation == this.generation
         var committed: AudioPlayer? = null
         try {
@@ -432,33 +458,30 @@ class MusicPlaybackService(
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, e) { "Music source resolve failed for ${track.id}" }
-                if (current()) handlePlaybackFailure(e, play)
+                if (current()) handlePlaybackFailure(e)
                 return
             }
             if (!current() || this.player !== player) return
             currentSource = source
 
-            val shouldPlay = play && playbackAllowed()
-            // A restored session's first open resumes at the persisted playhead; any other open discards it.
-            val resumeAt = initialPosition ?: consumePendingResume(track)
+            val shouldPlay = openPlays && playbackAllowed()
             try {
-                player.open(AudioMedia(source.url, mpvHeaders(source.headers), resumeAt), shouldPlay)
+                player.open(AudioMedia(source.url, mpvHeaders(source.headers), resumePoint(track)), shouldPlay)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, e) { "Music open failed for ${track.id}" }
-                if (current()) handlePlaybackFailure(e, play)
+                if (current()) handlePlaybackFailure(e)
                 return
             }
             if (!current() || this.player !== player) return
 
-            val started = shouldPlay && playbackAllowed()
-            if (shouldPlay && !started) {
-                player.pause()
+            if (shouldPlay != (openPlays && playbackAllowed())) {
+                if (shouldPlay) player.pause() else player.play()
                 if (!current() || this.player !== player) return
             }
             committed = player
-            setStatus(if (started) MusicPlaybackStatus.PLAYING else MusicPlaybackStatus.PAUSED)
+            setStatus(if (openPlays && playbackAllowed()) MusicPlaybackStatus.PLAYING else MusicPlaybackStatus.PAUSED)
             bindTrackServices(track, source)
         } finally {
             // A stale open never releases a newer one's ownership; only a committed current open arms its successor.
@@ -529,10 +552,10 @@ class MusicPlaybackService(
     }
 
     private fun isCurrentArmRequest(player: AudioPlayer, generation: Int, armRequest: Int) =
-        !disposed && openingGeneration == null && generation == this.generation && armRequest == armRequestGeneration && this.player === player
+        !disposed && openingGeneration == null && !atTrackEnd && generation == this.generation && armRequest == armRequestGeneration && this.player === player
 
     private fun requestArmNext() {
-        if (disposed || !playbackAllowed()) return
+        if (disposed || atTrackEnd || !playbackAllowed()) return
         armRequestGeneration++
         armRequestPending = true
         ensureArmDrain()
@@ -640,7 +663,10 @@ class MusicPlaybackService(
     private fun onPosition(position: Duration) {
         mutablePosition.value = position
         // Real progress proves the pipeline recovered.
-        if (consecutiveFailures != 0 && position > Duration.ZERO && isPlaying) consecutiveFailures = 0
+        if (position > Duration.ZERO && isPlaying) {
+            consecutiveFailures = 0
+            pendingResume = null
+        }
         updateControls()
         if (isPlaying) maybePersistPositionTick(position)
     }
@@ -718,10 +744,12 @@ class MusicPlaybackService(
     /**
      * mpv pulses completed at every gapless boundary too, in no fixed order against the transition, so it is never
      * acted on raw: with something armed the transition handles it; otherwise it must stay true for
-     * [completedConfirmDelay] (a boundary pulse is contradicted within milliseconds).
+     * [completedConfirmDelay] (a boundary pulse is contradicted within milliseconds). What could not be armed meanwhile
+     * ([atTrackEnd]) is armed once it is contradicted.
      */
     private fun onCompleted(done: Boolean) {
-        if (!done || currentTrack == null || status == MusicPlaybackStatus.IDLE) return
+        if (currentTrack == null || status == MusicPlaybackStatus.IDLE) return
+        if (!done) return requestArmNext()
         if (armed != null) return
         val generation = generation
         completedConfirm?.cancel()
@@ -746,11 +774,12 @@ class MusicPlaybackService(
 
     /**
      * The queue played out: the last track reports stopped at its duration and the session parks paused on it (the
-     * mini-player stays); play restarts it from the top.
+     * mini-player stays); play goes on to a track added since, else restarts it from the top.
      */
     private fun parkAtEnd() {
         generation++
         invalidateArmRequests()
+        playedOut = PlayedOut(hadNext = queue.nextIndex() != null)
         finalizeCurrentTrack(currentTrack?.durationMs?.milliseconds)
         setStatus(MusicPlaybackStatus.PAUSED)
         // A played-out queue restores at the top of its last track; after the pause's own flush.
@@ -761,35 +790,70 @@ class MusicPlaybackService(
     private fun onPlayerError(message: String) {
         if (status == MusicPlaybackStatus.IDLE || status == MusicPlaybackStatus.ERROR) return
         Log.w(TAG) { "Music player error: $message" }
-        handlePlaybackFailure(PlaybackException(T.messages.playbackFailed), play = status != MusicPlaybackStatus.PAUSED)
+        if (settlingGeneration == generation) return
+        // Not the new track's: the open hasn't given it to the engine yet. The entry it replaces failed, such as the armed
+        // one the engine moved on into as the track before it failed.
+        if (opening && currentSource == null) return
+        val position = currentPosition()
+        // As an open: a pause or play until the failure is settled decides whether the next track plays.
+        val generation = generation
+        if (!opening) openPlays = status != MusicPlaybackStatus.PAUSED
+        openingGeneration = generation
+        if (openPlays) setStatus(MusicPlaybackStatus.LOADING)
+        spawn {
+            try {
+                handlePlaybackFailure(PlaybackException(T.messages.playbackFailed), position)
+            } finally {
+                if (openingGeneration == generation) openingGeneration = null
+            }
+        }
     }
 
-    /** Skips the failed track, playing the next one when [play] (a paused session stays paused), or parks on it. */
-    private fun handlePlaybackFailure(error: Throwable, play: Boolean) {
+    /**
+     * Skips the track that failed at [reached], the next one paused while the session is ([openPlays]), or parks on it:
+     * after [MAX_CONSECUTIVE_FAILURES] in a row, with nothing after it, or at once when its server doesn't answer,
+     * where every track after it would fail too.
+     */
+    private suspend fun handlePlaybackFailure(error: Throwable, reached: Duration = Duration.ZERO) {
+        if (settlingGeneration == generation) return
+        val track = currentTrack ?: return
+        val generation = generation
+        val position = resumePoint(track) ?: reached
         mutableErrors.tryEmit(error)
         consecutiveFailures++
-        val next = queue.nextIndex(manual = true)
-        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES || next == null) {
-            spawn { parkOnFailure() }
-            return
+        val park = consecutiveFailures >= MAX_CONSECUTIVE_FAILURES || isServerAway(track)
+        if (disposed || generation != this.generation) return
+        val next = if (park) null else queue.nextIndex(manual = true)
+        spawn { if (next == null) parkOnFailure(position) else advanceTo(next, openPlays) }
+    }
+
+    /** Whether [track] streams from a server that isn't connected or doesn't answer now; a downloaded copy needs none. */
+    private suspend fun isServerAway(track: MediaItem): Boolean {
+        val source = currentSource
+        if (queueOffline || source != null && source.reporting != PlaybackReportingMode.ONLINE) return false
+        val client = clientFor(track) ?: return true
+        val generation = generation
+        settlingGeneration = generation
+        return try {
+            client.checkHealth() == HealthStatus.OFFLINE
+        } finally {
+            if (settlingGeneration == generation) settlingGeneration = null
         }
-        spawn { advanceTo(next, play) }
     }
 
     /**
      * Playback failed for good: the session parks on the failed track with [MusicPlaybackStatus.ERROR], as a restored
-     * session parks (no audio core, the queue and the saved session kept), at the point it reached (its start when it
-     * never opened). Play opens it there again; Next, Previous and the queue move on from it.
+     * session parks (no audio core, the queue and the saved session kept), at the [position] it reached. Play opens it there again; Next, Previous and the queue move on from it.
      */
-    private suspend fun parkOnFailure() {
+    private suspend fun parkOnFailure(position: Duration) {
         val track = currentTrack ?: return
-        val position = if (status == MusicPlaybackStatus.LOADING) Duration.ZERO else currentPosition()
         generation++
         invalidateArmRequests()
         cancelTimersAndFinalizeTrack()
         currentSource = null
         armed = null
         staleArm = null
+        playedOut = null
         resumeAfterInterruption = false
         pausedByCarRestriction = false
         pendingResume = PendingResume(track.globalKey, position)
@@ -803,9 +867,10 @@ class MusicPlaybackService(
 
     /**
      * (Re)binds the track's progress reports and its OS controls; the previous track is already finalized. The first
-     * report pins the track's own start and length: on a gapless advance the player still reads the finished track's.
+     * report pins the track's own start ([startAt]) and length: on a gapless advance the player still reads the
+     * finished track's.
      */
-    private fun bindTrackServices(track: MediaItem, source: MusicSource) {
+    private fun bindTrackServices(track: MediaItem, source: MusicSource, startAt: Duration = Duration.ZERO) {
         tracker = null
         val player = player ?: return
         val offline = source.reporting == PlaybackReportingMode.OFFLINE_QUEUE || source.reportingBackend == null
@@ -822,7 +887,7 @@ class MusicPlaybackService(
                 playMethod = source.playMethod,
                 playSessionId = source.playSessionId,
                 mediaInfo = source.mediaInfo,
-            ).also { it.startTracking(initialPosition = Duration.ZERO, initialDuration = track.durationMs?.milliseconds) }
+            ).also { it.startTracking(initialPosition = startAt, initialDuration = track.durationMs?.milliseconds) }
         }
         publish()
         updateControls(force = true)
@@ -874,7 +939,7 @@ class MusicPlaybackService(
             MediaCommand.Stop -> spawn { stop() }
             MediaCommand.SystemPause -> {
                 // Music resumes even in the background: background audio is the product.
-                val wasPlaying = player?.state?.isActive ?: false
+                val wasPlaying = plays
                 spawn { pause(PauseOrigin.SYSTEM) }
                 resumeAfterInterruption = wasPlaying
             }
@@ -901,6 +966,11 @@ class MusicPlaybackService(
             return
         }
         if (currentTrack == null) return
+        if (opening) {
+            openPlays = true
+            setStatus(MusicPlaybackStatus.LOADING)
+            return
+        }
         val player = player
         if (player == null) {
             // A parked restored session: the first play opens it at the persisted offset.
@@ -910,13 +980,21 @@ class MusicPlaybackService(
             return
         }
         val generation = generation
-        if (player.state.completed) {
-            // Parked at the queue's end: the last track again from the top.
-            player.seek(Duration.ZERO)
-            if (!isCurrentTransport(player, generation)) return
+        val playedOut = playedOut
+        if (playedOut != null || player.state.completed) {
+            // At the queue's end, parked or about to: a track added since, else the last one again from the top, or
+            // from where it was taken back to.
+            if (player.state.completed) {
+                val added = if (playedOut?.hadNext != true) queue.nextIndex() else null
+                if (added != null) return advanceTo(added)
+                finalizeCurrentTrack(currentTrack?.durationMs?.milliseconds)
+                player.seek(Duration.ZERO)
+                if (!isCurrentTransport(player, generation)) return
+            }
+            this.playedOut = null
             val track = currentTrack
             val source = currentSource
-            if (track != null && source != null) bindTrackServices(track, source)
+            if (track != null && source != null) bindTrackServices(track, source, startAt = player.state.position)
             requestArmNext()
         }
         if (!playbackAllowed()) return
@@ -938,7 +1016,8 @@ class MusicPlaybackService(
 
     /**
      * Only a [PauseOrigin.CAR] pause is resumed when the restrictions lift, only a [PauseOrigin.SYSTEM] one on the
-     * system's resume: any other pause (the user, a command, the sleep timer) takes both claims away.
+     * system's resume: any other pause (the user, a command, the sleep timer) takes both claims away. A track still
+     * opening opens paused (after the car's pause, as the vehicle then allows).
      */
     private suspend fun pause(origin: PauseOrigin) {
         if (origin != PauseOrigin.CAR) pausedByCarRestriction = false
@@ -946,6 +1025,7 @@ class MusicPlaybackService(
             resumeAfterInterruption = false
             if (controlsActive) controls?.userPaused()
         }
+        if (opening && origin != PauseOrigin.CAR) openPlays = false
         val player = player ?: return
         if (currentTrack == null) return
         val generation = generation
@@ -958,12 +1038,8 @@ class MusicPlaybackService(
         !disposed && currentTrack != null && generation == this.generation && this.player === player
 
     override suspend fun togglePlayPause() {
-        val player = player
-        if (player == null) {
-            if (currentTrack != null) play()
-            return
-        }
-        if (player.state.isActive) pause() else play()
+        // By what the button shows: the engine still waits for data after a pause in a stall.
+        if (plays) pause() else if (currentTrack != null) play()
     }
 
     override suspend fun next() {
@@ -1077,7 +1153,8 @@ class MusicPlaybackService(
             }
             persistSessionSnapshot(positionOverride = Duration.ZERO)
             // The cursor is on what was next already.
-            spawn { advanceTo(queue.cursor) }
+            val play = plays
+            spawn { advanceTo(queue.cursor, play) }
             return
         }
         afterQueueEdit()
@@ -1089,20 +1166,21 @@ class MusicPlaybackService(
         afterQueueEdit()
     }
 
-    override fun addNext(tracks: List<MediaItem>) = enqueue(tracks, next = true)
+    override fun addNext(tracks: List<MediaItem>, offline: Boolean) = enqueue(tracks, next = true, offline)
 
-    override fun addToEnd(tracks: List<MediaItem>) = enqueue(tracks, next = false)
+    override fun addToEnd(tracks: List<MediaItem>, offline: Boolean) = enqueue(tracks, next = false, offline)
 
     /** While idle, an enqueue starts a session parked paused on the first added track. */
-    private fun enqueue(tracks: List<MediaItem>, next: Boolean) {
+    private fun enqueue(tracks: List<MediaItem>, next: Boolean, offline: Boolean) {
         if (tracks.isEmpty()) return
         if (queue.isEmpty || currentTrack == null) {
             val first = tracks.first()
             val context = MusicPlayContext(first.albumTitle ?: first.title ?: "", MusicPlayContextKind.TRACKS)
-            spawn { startQueue(tracks, null, context, shuffle = false, autoplay = false) }
+            spawn { startQueue(tracks, null, context, shuffle = false, autoplay = false, offline = offline) }
             return
         }
         if (next) queue.addNext(tracks) else queue.addToEnd(tracks)
+        if (!offline) queueOffline = false
         afterQueueEdit()
     }
 
@@ -1161,6 +1239,8 @@ class MusicPlaybackService(
         if (disposed || store === sessionStore) return
         persistSessionProgress()
         stopSession(forgetSaved = false)
+        // Switching back reads what this one leaves: a write still running would land under the next store.
+        sessionStore?.settle()
         sessionStore = store
         if (store != null) restoreSession(store)
     }
@@ -1180,9 +1260,12 @@ class MusicPlaybackService(
         currentSource = null
         armed = null
         staleArm = null
+        playedOut = null
         playContext = null
         queueOffline = false
         pendingResume = null
+        // No session, no playhead: the next one, new or restored, starts from its own.
+        mutablePosition.value = Duration.ZERO
         if (forgetSaved) clearPersistedSession()
         resumeAfterInterruption = false
         // The car's claim dies with the session.
@@ -1338,7 +1421,7 @@ class MusicPlaybackService(
             carResumeInFlight = false
         }
         if (disposed) return
-        if (isPlaying || failed) {
+        if (isPlaying || opening || failed) {
             // A refused play would spin straight back here: the track is left for the user.
             pausedByCarRestriction = false
             return
@@ -1411,13 +1494,9 @@ class MusicPlaybackService(
         setStatus(MusicPlaybackStatus.PAUSED)
     }
 
-    /** The resume point applies once, to the still-current restored track; any other open discards it. */
-    private fun consumePendingResume(track: MediaItem): Duration? {
-        val pending = pendingResume ?: return null
-        pendingResume = null
-        if (pending.globalKey != track.globalKey || pending.position <= Duration.ZERO) return null
-        return pending.position
-    }
+    /** Where a parked session's [track], or a new one's start, opens: until it plays on ([onPosition]) or another opens. */
+    private fun resumePoint(track: MediaItem): Duration? =
+        pendingResume?.takeIf { it.globalKey == track.globalKey && it.position > Duration.ZERO }?.position
 
     /** The whole snapshot: queue shape and mode changes only; the playhead goes through [persistSessionProgress]. */
     private fun persistSessionSnapshot(positionOverride: Duration? = null) {
@@ -1498,7 +1577,7 @@ class MusicPlaybackService(
             sleepTimerActive = sleepTimer != null || sleepTimerEndOfTrack,
             sleepTimerDuration = sleepTimerDuration,
             sleepTimerEndOfTrack = sleepTimerEndOfTrack,
-            canGoPrevious = queue.previousIndex() != null,
+            canGoPrevious = currentTrack != null,
             canGoNext = queue.nextIndex(manual = true) != null,
             volume = volume,
             pending = pending,
@@ -1544,7 +1623,7 @@ class MusicPlaybackService(
             status = status,
             canSeek = true,
             canSkipNext = queue.nextIndex(manual = true) != null,
-            canSkipPrevious = queue.previousIndex() != null,
+            canSkipPrevious = true,
             live = false,
             kind = NowPlayingKind.MUSIC,
             album = track.albumTitle,

@@ -1,11 +1,37 @@
 package com.edde746.plezy.desktop
 
 import com.edde746.plezy.app.DeviceIdentity
+import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class DesktopDeviceTest {
+    @Test
+    fun noConnectedOutputLeavesTheDisplayUnknown() {
+        val drm = Files.createTempDirectory("drm")
+        connector(drm, "card0-HDMI-A-1", "disconnected", "1920x1080")
+        assertNull(drmMode(drm))
+    }
+
+    @Test
+    fun theFirstConnectedOutputsPreferredModeIsTheDisplay() {
+        val drm = Files.createTempDirectory("drm")
+        connector(drm, "card1-eDP-1", "connected", "1280x800\n1024x768")
+        connector(drm, "card0-HDMI-A-1", "disconnected", "")
+        connector(drm, "card0-DP-1", "connected", "3840x2160\n1920x1080")
+        Files.createDirectories(drm.resolve("card0"))
+        assertEquals(3840 to 2160, drmMode(drm))
+    }
+
+    private fun connector(drm: Path, name: String, status: String, modes: String) {
+        val dir = Files.createDirectories(drm.resolve(name))
+        Files.writeString(dir.resolve("status"), status + "\n")
+        Files.writeString(dir.resolve("modes"), modes)
+    }
+
     @Test
     fun windowsDescribesItsEditionVersionAndBuild() {
         assertEquals("\"Windows 10 Home\" 10.0 (Build 19045)", windowsOsVersion("Windows 10 Home", "10.0", "19045"))

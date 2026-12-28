@@ -30,7 +30,8 @@ sealed interface MenuTarget {
 /**
  * Where a menu opens, which changes what it offers: [continueWatching] a Continue Watching card; [collectionId] a card
  * inside that collection; [seriesId] a card on that show's own detail screen (no Go to series to it); [albumId] /
- * [artistId] a card on that album's or artist's screen (no Go to album / artist to it).
+ * [artistId] a card on that album's or artist's screen (no Go to album / artist to it); [offline] the detail of a
+ * download, whose items play from their files.
  */
 data class MenuPlace(
     val continueWatching: Boolean = false,
@@ -38,6 +39,7 @@ data class MenuPlace(
     val seriesId: String? = null,
     val albumId: String? = null,
     val artistId: String? = null,
+    val offline: Boolean = false,
 )
 
 /** A menu entry's icon; each UI draws its own glyph for it. */
@@ -64,8 +66,11 @@ data class MenuEntry(
     val group: Int = 0,
 )
 
-/** An open menu: [title] names exactly what its [entries] act on (the episode, not its show). */
-data class ItemMenu(val title: String, val entries: List<MenuEntry>) {
+/**
+ * An open menu: [title] names exactly what its [entries] act on (the episode, not its show). [opening] counts the menus
+ * opened: a menu that changes while it is open keeps its number.
+ */
+data class ItemMenu(val title: String, val entries: List<MenuEntry>, val opening: Int = 0) {
     /** [entries] in their groups, in order, which the UIs set apart with a divider between each two: none is empty. */
     val groups: List<List<MenuEntry>> = buildList {
         var start = 0
@@ -242,7 +247,7 @@ internal fun itemMenuEntries(
     }
     val keep = buildList {
         if (RowAction.DOWNLOAD !in onRow) addAll(provided[MenuSlot.DOWNLOADS].orEmpty())
-        if (video) {
+        if (video && gates.serverOnline) {
             val targets = if (canManageCollections) {
                 listOf(
                     MenuEntry(ADD_TO_PLAYLIST, T.playlists.playlist, MenuIcon.PLAYLIST),
@@ -262,7 +267,7 @@ internal fun itemMenuEntries(
             add(MenuEntry(PLAY_VERSION, menu.playVersion, MenuIcon.VIDEO_FILE, children = playVersionChoices(item, gates)))
         }
         if (gates.externalPlayers && movieOrEpisode) add(MenuEntry(PLAY_EXTERNAL, T.externalPlayer.playInExternalPlayer, MenuIcon.OPEN_IN_NEW))
-        if (kind.hasFileInfo) add(MenuEntry(FILE_INFO, menu.fileInfo, MenuIcon.INFO))
+        if (kind.hasFileInfo && gates.serverOnline) add(MenuEntry(FILE_INFO, menu.fileInfo, MenuIcon.INFO))
         if (serverItemLink(item) != null) add(MenuEntry(SHOW_LINK, T.deepLinks.showLink, MenuIcon.LINK))
     }
     val delete = if (gates.canDeleteFromServer) listOf(MenuEntry(DELETE_MEDIA, deleteMenuLabel(kind), MenuIcon.DELETE_FOREVER, destructive = true)) else emptyList()

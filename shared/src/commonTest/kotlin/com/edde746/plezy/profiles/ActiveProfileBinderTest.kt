@@ -3,9 +3,14 @@ package com.edde746.plezy.profiles
 import com.edde746.plezy.backend.HealthStatus
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.plex.tv.jsonResponse
+import com.edde746.plezy.jellyfin.JellyfinConnection
 import com.edde746.plezy.servers.PlexTvUser
 import com.edde746.plezy.settings.AppSettings
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -16,6 +21,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /** Lets the background work run until [condition] holds. */
@@ -49,13 +55,79 @@ class ActiveProfileBinderTest {
         identity.setActiveProfileId("local-a")
     }
 
-    private suspend fun ProfileHarness.activeLocalJellyfin(health: HealthStatus) {
-        val jf = jellyfin()
+    private suspend fun ProfileHarness.activeLocalJellyfin(health: HealthStatus, jf: JellyfinConnection = jellyfin()) {
         store(jf)
         mediaBrowser.health[jf.id] = health
         data.profiles.upsert(local("local-a"))
         bindings.upsert(ProfileConnection("local-a", jf.id, jf.accessToken, jf.userId))
         identity.setActiveProfileId("local-a")
+    }
+
+    private val srv2 = ServerId("srv-2")
+
+    /** The Home user with two stored servers, the second answering after [slow]; plex.tv lists the same two. */
+    private suspend fun ProfileHarness.twoServersOneSlow(slow: Duration) {
+        activePlexHome(servers = listOf(plexServer("srv-1", "home-user-token"), plexServer("srv-2", "home-user-token")))
+        plex.answersAfter[srv2] = slow
+        plexTv = { plexTvAnswer(it, resourcesBody = resources(serverJson("srv-1", "home-user-token"), serverJson("srv-2", "home-user-token"))) }
+    }
+
+    @Test
+    fun aSlowServerIsWaitedForOnceAndConnectsOnce() = profileTest { h ->
+        h.twoServersOneSlow(12.seconds)
+        val started = testScheduler.currentTime
+
+        assertTrue(h.startAndSettle())
+        assertTrue(testScheduler.currentTime - started < 8_000, "settled after ${testScheduler.currentTime - started} ms")
+        assertEquals(setOf(srv1), h.manager.visibleServerIds)
+
+        advanceTimeBy(12.seconds)
+        runCurrent()
+        assertEquals(listOf(srv1, srv2), h.plex.raced, "plex.tv listing the same servers starts no connect anew")
+        assertTrue(h.manager.isServerOnline(srv2))
+        assertEquals(setOf(srv1, srv2), h.manager.visibleServerIds)
+    }
+
+    @Test
+    fun aServerOnlineWhileAnotherConnectionStillBindsShows() = profileTest { h ->
+        h.twoServersOneSlow(8.seconds)
+        val jf = jellyfin()
+        h.store(jf)
+        h.bindings.upsert(ProfileConnection(homeId, jf.id, jf.accessToken, jf.userId))
+        h.mediaBrowser.healthDelay[jf.id] = 9.seconds
+
+        assertTrue(h.startAndSettle())
+
+        assertEquals(setOf(srv1, srv2, ServerId("jf-machine")), h.manager.visibleServerIds)
+    }
+
+    @Test
+    fun serversThatNeverAnswerHoldTheStartForSecondsOnlyAndAreTriedAgain() = profileTest { h ->
+        h.twoServersOneSlow(Duration.INFINITE)
+        h.plex.answersAfter[srv1] = Duration.INFINITE
+        val started = testScheduler.currentTime
+
+        assertFalse(h.startAndSettle())
+        assertTrue(testScheduler.currentTime - started <= 16_000, "settled after ${testScheduler.currentTime - started} ms")
+
+        h.plex.answersAfter.clear()
+        advanceTimeBy(60.seconds)
+        runCurrent()
+        assertTrue(h.manager.isServerOnline(srv1) && h.manager.isServerOnline(srv2))
+    }
+
+    @Test
+    fun aRefusedAccountsLateServerStaysRefused() = profileTest { h ->
+        h.activePlexHome(servers = listOf(plexServer("srv-1", "home-user-token"), plexServer("srv-2", "home-user-token")))
+        h.plex.answersAfter[srv2] = 12.seconds
+        h.plexTv = { jsonResponse("""{"errors":[]}""", 401) }
+
+        h.startAndSettle()
+        advanceTimeBy(30.seconds)
+        runCurrent()
+
+        assertTrue(srv2 in h.manager.authErrorServerIds)
+        assertFalse(h.manager.isServerOnline(srv2))
     }
 
     @Test
@@ -139,8 +211,10 @@ class ActiveProfileBinderTest {
         assertEquals(BootRoute.PICK_PROFILE, h.services.bootRoute())
         assertTrue(h.services.awaitBindingSettle())
         assertEquals(emptyList(), h.manager.registeredServerIds)
+        assertTrue(h.services.bindState.value.awaitsPick)
 
         assertEquals(ProfileSwitchResult.SWITCHED, h.services.switchProfile(h.services.active.value!!, h.pinPrompt))
+        assertFalse(h.services.bindState.value.awaitsPick)
         assertEquals(setOf(ServerId("jf-machine")), h.manager.visibleServerIds)
     }
 
@@ -235,6 +309,22 @@ class ActiveProfileBinderTest {
     }
 
     @Test
+    fun `a server that still answers after plex tv refused the profile never acts as the owner of the account`() = profileTest { h ->
+        h.plexTv = { jsonResponse("""{"errors":[]}""", 401) }
+        h.activePlexHome(servers = listOf(plexServer(accessToken = "home-user-token"), plexServer("srv-2", accessToken = "owner-server-token")))
+        assertTrue(h.startAndSettle())
+        eventually { h.manager.authErrorServerIds == setOf(srv1, ServerId("srv-2")) }
+
+        h.manager.checkServerHealth()
+        h.manager.reconnectOfflineServers()
+
+        assertEquals(setOf(srv1), h.plex.clients.keys)
+        val client = h.plex.clients.getValue(srv1)
+        assertEquals("home-user-token", client.token)
+        assertEquals("home-user-token", client.plexTvUser?.token)
+    }
+
+    @Test
     fun aKeptTokenListingNoServerIsMintedAgain() = profileTest { h ->
         var resourceCalls = 0
         h.plexTv = { request ->
@@ -249,6 +339,47 @@ class ActiveProfileBinderTest {
         assertEquals(1, h.requestsTo("/switch").size)
         assertEquals("fresh-user-token", h.bindings.get("local-a", "plex.account")?.userToken)
         assertEquals(listOf(srv1), h.manager.onlineServerIds)
+    }
+
+    @Test
+    fun aKeptTokenListingNoServerKeepsTheStoredServerItConnected() = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, switchToken = "fresh-user-token", resourcesBody = "[]") }
+        h.activePlexHome(servers = listOf(plexServer(accessToken = "home-user-token"), plexServer("srv-2", accessToken = "home-user-token")))
+        h.plex.offline = setOf(ServerId("srv-2"))
+
+        assertTrue(h.startAndSettle())
+
+        assertEquals(listOf(srv1), h.manager.onlineServerIds)
+        assertTrue(h.requestsTo("/switch").isEmpty())
+        assertEquals("home-user-token", h.bindings.get(homeId, "plex.account")?.userToken)
+    }
+
+    @Test
+    fun plexTvListingNoServerAfterAColdStartKeepsTheStoredServers() = profileTest { h ->
+        val stored = listOf(plexServer(accessToken = "home-user-token"))
+        h.plexTv = { plexTvAnswer(it, resourcesBody = "[]") }
+        h.activePlexHome(servers = stored)
+
+        assertTrue(h.startAndSettle())
+        eventually { h.requestsTo("/resources").size == 1 }
+        repeat(5) {
+            runCurrent()
+            advanceTimeBy(10)
+        }
+
+        assertEquals(listOf(srv1), h.manager.onlineServerIds)
+        assertEquals(stored, h.connections.get("plex.account")?.plexAccount()?.servers)
+        assertTrue(h.requestsTo("/switch").isEmpty())
+    }
+
+    @Test
+    fun aFreshTokenListingNoServerConnectsNoStoredServerOfAnotherToken() = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, switchToken = "fresh-user-token", resourcesBody = "[]") }
+        h.activeLocalPlex(null, servers = listOf(plexServer(accessToken = "other-user-token")))
+
+        assertFalse(h.startAndSettle())
+
+        assertNull(h.plex.clients[srv1])
     }
 
     @Test
@@ -296,6 +427,69 @@ class ActiveProfileBinderTest {
     }
 
     @Test
+    fun aPassiveRebindOfAProtectedHomeUserKeepsItsBoundServersVisible() = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, switchToken = "fresh", resourcesBody = resources(serverJson(accessToken = "home-user-token"))) }
+        h.activePlexHome(protected = true)
+        assertTrue(h.startAndSettle())
+        assertEquals(setOf(srv1), h.manager.visibleServerIds)
+
+        h.services.rebindActive()
+
+        assertTrue(h.settled().succeeded)
+        assertEquals(setOf(srv1), h.manager.visibleServerIds)
+    }
+
+    @Test
+    fun aRebindTheUserStartedWhosePinIsCancelledStillHidesTheBoundServers() = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, switchToken = "fresh", resourcesBody = resources(serverJson(accessToken = "home-user-token"))) }
+        h.services.pinPrompt = h.pinPrompt
+        h.activePlexHome(protected = true)
+        assertTrue(h.startAndSettle())
+
+        h.services.rebindActiveIfUses("plex.account")
+
+        assertEquals(1, h.prompts.size)
+        assertEquals(emptySet(), h.manager.visibleServerIds)
+    }
+
+    @Test
+    fun aPassiveRebindDropsABoundServerThatRejectsTheToken() = aPassiveRebindDropsABoundServerThat(HealthStatus.AUTH_ERROR)
+
+    @Test
+    fun aPassiveRebindDropsABoundServerThatRefusesTheAccount() = aPassiveRebindDropsABoundServerThat(HealthStatus.ACCESS_DENIED)
+
+    private fun aPassiveRebindDropsABoundServerThat(refusal: HealthStatus) = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, switchToken = "fresh", resourcesBody = resources(serverJson(accessToken = "home-user-token"))) }
+        h.activePlexHome(protected = true)
+        assertTrue(h.startAndSettle())
+        h.plex.clients.getValue(srv1).health = { refusal }
+        h.manager.checkServerHealth()
+        assertTrue(srv1 in h.manager.refusedServerIds)
+
+        h.services.rebindActive()
+
+        assertEquals(emptySet(), h.manager.visibleServerIds)
+    }
+
+    @Test
+    fun aPassiveRebindDoesNotKeepABoundServerThatWentOffline() = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, switchToken = "fresh", resourcesBody = resources(serverJson(accessToken = "home-user-token"))) }
+        h.activePlexHome(protected = true)
+        assertTrue(h.startAndSettle())
+        assertTrue(h.manager.isServerOnline(srv1))
+        h.plex.clients.getValue(srv1).health = { HealthStatus.OFFLINE }
+        h.manager.checkServerHealth()
+        assertFalse(h.manager.isServerOnline(srv1))
+
+        h.services.rebindActive()
+        h.settled()
+
+        assertTrue(srv1 in h.manager.registeredServerIds)
+        assertFalse(srv1 in h.manager.refusedServerIds)
+        assertEquals(emptySet(), h.manager.visibleServerIds)
+    }
+
+    @Test
     fun changedServersFromPlexTvBindAgain() = profileTest { h ->
         val gate = CompletableDeferred<Unit>()
         h.plexTv = {
@@ -312,6 +506,80 @@ class ActiveProfileBinderTest {
         assertEquals(listOf("srv-2"), h.connections.get("plex.account")?.plexAccount()?.servers?.map { it.clientIdentifier })
         assertTrue(srv1 !in h.manager.registeredServerIds)
         assertTrue(h.requestsTo("/switch").isEmpty())
+    }
+
+    @Test
+    fun plexTvListingTheStoredServersUnchangedStoresAndBindsNothing() = profileTest { h ->
+        h.plexTv = { plexTvAnswer(it, resourcesBody = resources(serverJson(accessToken = "home-user-token"))) }
+        h.activePlexHome()
+        suspend fun row() = h.data.db.read { connectionQueries.selectById("plex.account").executeAsOne() }
+        val stored = row()
+
+        assertTrue(h.startAndSettle())
+        eventually { h.requestsTo("/resources").size == 1 }
+        h.services.refreshPlexServers("plex.account")
+
+        assertEquals(stored, row())
+        assertFalse("applyToken" in h.plex.clients.getValue(srv1).calls)
+        assertEquals(listOf(srv1), h.manager.onlineServerIds)
+    }
+
+    @Test
+    fun aServerTheStartCouldNotBindYetIsBoundByTheSameListOnceItComes() = profileTest { h ->
+        val shared = ServerId("srv-2")
+        h.plexTv = { throw IOException("DNS failed") }
+        h.activePlexHome(servers = listOf(plexServer(accessToken = "home-user-token"), plexServer("srv-2", accessToken = "shared-token")))
+        assertTrue(h.startAndSettle())
+        assertEquals(listOf(srv1), h.manager.onlineServerIds)
+
+        h.plexTv = { plexTvAnswer(it, resourcesBody = resources(serverJson(accessToken = "home-user-token"), serverJson("srv-2", "shared-token"))) }
+        h.services.refreshPlexServers("plex.account")
+        runCurrent()
+
+        assertEquals(setOf(srv1, shared), h.manager.visibleOnlineClients.keys)
+        assertEquals("shared-token", h.plex.clients.getValue(shared).token)
+        assertFalse("applyToken" in h.plex.clients.getValue(srv1).calls)
+    }
+
+    @Test
+    fun aConnectionRemovedOrChangedDuringItsFirstConnectIsNeitherBoundNorStoredAgain() {
+        val jf = jellyfin().copy(baseUrls = listOf("https://jellyfin.local", "https://jellyfin.example"))
+        for (stored in listOf(null, jf.copy(accessToken = "new"), jf.copy(baseUrls = listOf("https://jellyfin.local")))) profileTest { h ->
+            h.activeLocalJellyfin(HealthStatus.ONLINE, jf)
+            val racing = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            h.mediaBrowser.race = {
+                racing.complete(Unit)
+                gate.await()
+                it.copy(baseUrl = "https://jellyfin.example")
+            }
+            h.services.start()
+            racing.await()
+
+            if (stored == null) h.connections.remove(jf.id) else h.store(stored)
+            gate.complete(Unit)
+            h.services.awaitBindingSettle()
+
+            assertEquals(stored, h.connections.get(jf.id)?.mediaBrowser())
+            assertNull(h.manager.client(ServerId("jf-machine")))
+        }
+    }
+
+    @Test
+    fun aConnectionWhoseChangeCannotBeStoredIsBoundAllTheSame() {
+        val secrets = ControllableSecretStore()
+        profileTest(secrets) { h ->
+            val jf = jellyfin().copy(baseUrls = listOf("https://jellyfin.local", "https://jellyfin.example"))
+            h.activeLocalJellyfin(HealthStatus.ONLINE, jf)
+            // Its token and its binding's are stored: the third write is the connect's.
+            secrets.failPutNumber = 2
+            h.mediaBrowser.race = { it.copy(baseUrl = "https://jellyfin.example") }
+
+            h.startAndSettle()
+
+            assertTrue(h.manager.isServerOnline(ServerId("jf-machine")))
+            assertEquals(jf, h.connections.get(jf.id)?.mediaBrowser())
+        }
     }
 
     @Test
@@ -365,6 +633,115 @@ class ActiveProfileBinderTest {
         assertTrue(h.startAndSettle())
 
         assertEquals(PlexTvUser("plex.${user.uuid}", "fresh-user-token"), h.plex.clients.getValue(srv1).plexTvUser)
+    }
+
+    @Test
+    fun aSwitchBackWhileTheNextProfileStillBindsEndsWithTheFirstBoundAgain() = profileTest { h ->
+        val jfA = jellyfin("user-a", machineId = "jf-a")
+        val jfB = jellyfin("user-b", machineId = "jf-b")
+        h.activeLocalJellyfin(HealthStatus.ONLINE, jfA)
+        h.store(jfB)
+        h.data.profiles.upsert(local("local-b"))
+        h.bindings.upsert(ProfileConnection("local-b", jfB.id, jfB.accessToken, jfB.userId))
+        assertTrue(h.startAndSettle())
+        val connecting = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        h.mediaBrowser.race = {
+            if (it.id == jfB.id) {
+                connecting.complete(Unit)
+                gate.await()
+            }
+            it
+        }
+        fun profile(id: String) = h.services.profiles.value.single { it.id == id }
+
+        async { h.services.switchProfile(profile("local-b"), h.pinPrompt) }
+        connecting.await()
+        val back = async { h.services.switchProfile(profile("local-a"), h.pinPrompt) }
+        runCurrent()
+        gate.complete(Unit)
+
+        assertEquals(ProfileSwitchResult.SWITCHED, back.await())
+        val state = h.settled()
+        assertEquals("local-a", state.profileId)
+        assertTrue(state.succeeded)
+        assertEquals(setOf(ServerId("jf-a")), h.manager.visibleServerIds)
+        assertNull(h.manager.client(ServerId("jf-b")))
+    }
+
+    @Test
+    fun aBindThatFailsBeforeItsSweepLeavesNoServerOfTheProfileBefore() {
+        val secrets = ControllableSecretStore()
+        profileTest(secrets) { h ->
+            h.activeLocalJellyfin(HealthStatus.ONLINE)
+            h.store(plexAccount(servers = emptyList()))
+            h.data.profiles.upsert(local("local-b"))
+            h.bindings.upsert(ProfileConnection("local-b", "plex.account", null, user.uuid))
+            h.plexTv = { plexTvAnswer(it, switchToken = "fresh-user-token") }
+            assertTrue(h.startAndSettle())
+            assertEquals(setOf(ServerId("jf-machine")), h.manager.visibleServerIds)
+            // What the servers are as the failed bind of local-b settles, before anything rolls it back.
+            val atFailure = mutableListOf<Set<ServerId>>()
+            backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                h.services.bindState.collect {
+                    if (!it.binding && it.profileId == "local-b") atFailure += h.manager.registeredServerIds.toSet()
+                }
+            }
+            // Storing the token minted for local-b fails.
+            secrets.failNextPut()
+
+            h.services.switchProfile(h.services.profiles.value.single { it.id == "local-b" }, h.pinPrompt)
+
+            assertEquals(listOf(emptySet<ServerId>()), atFailure)
+        }
+    }
+
+    @Test
+    fun aSwitchBackWhoseBindFailsEarlyLeavesNoServerOfTheProfileItInterrupted() {
+        val secrets = ControllableSecretStore()
+        profileTest(secrets) { h ->
+            h.activeLocalJellyfin(HealthStatus.ONLINE)
+            val fast = jellyfin("user-b", machineId = "jf-fast")
+            val slow = jellyfin("user-b", machineId = "jf-slow")
+            h.store(fast)
+            h.store(slow)
+            h.data.profiles.upsert(local("local-b"))
+            h.bindings.upsert(ProfileConnection("local-b", fast.id, fast.accessToken, fast.userId))
+            h.bindings.upsert(ProfileConnection("local-b", slow.id, slow.accessToken, slow.userId))
+            assertTrue(h.startAndSettle())
+            val connecting = CompletableDeferred<Unit>()
+            val gate = CompletableDeferred<Unit>()
+            h.mediaBrowser.race = {
+                if (it.id == slow.id) {
+                    connecting.complete(Unit)
+                    gate.await()
+                }
+                it
+            }
+            val atFailure = mutableListOf<Set<ServerId>>()
+            backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                h.services.bindState.collect {
+                    if (!it.binding && !it.succeeded && it.profileId == "local-a") atFailure += h.manager.registeredServerIds.toSet()
+                }
+            }
+            fun profile(id: String) = h.services.profiles.value.single { it.id == id }
+
+            async { h.services.switchProfile(profile("local-b"), h.pinPrompt) }
+            connecting.await()
+            runCurrent()
+            assertTrue(ServerId("jf-fast") in h.manager.registeredServerIds)
+            val back = async { h.services.switchProfile(profile("local-a"), h.pinPrompt) }
+            runCurrent()
+            // local-a's own pass can't read its bindings.
+            secrets.failReads = true
+            gate.complete(Unit)
+            h.services.bindState.first { !it.binding && it.profileId == "local-a" }
+            secrets.failReads = false
+            back.await()
+
+            assertEquals(1, atFailure.size, "local-a's pass failed once")
+            assertTrue(ServerId("jf-fast") !in atFailure.single(), "${atFailure.single()}")
+        }
     }
 
     @Test

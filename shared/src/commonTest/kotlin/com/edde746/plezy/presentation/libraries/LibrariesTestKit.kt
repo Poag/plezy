@@ -30,7 +30,7 @@ fun mediaItem(id: String, kind: MediaKind = MediaKind.MOVIE, server: String = "s
     MediaItem(id = id, backend = backend, kind = kind, title = id, serverId = server)
 
 /**
- * A server answering a library's browse calls; each records its query in [queries]. [gate] holds page fetches open. A
+ * A server answering a library's browse calls; each records its query in [queries]. [gate] holds the tabs' content fetches open. A
  * name prefix keeps the [pageItems] whose title starts with it.
  */
 class BrowseBackend(serverId: String = "s1", backend: BackendKind = BackendKind.JELLYFIN) : FakeMediaBackend(serverId, backend) {
@@ -90,18 +90,31 @@ class BrowseBackend(serverId: String = "s1", backend: BackendKind = BackendKind.
         return hubs
     }
 
-    override suspend fun fetchLibraryGenres(libraryId: String, libraryKind: MediaKind): List<LibraryGenre> = genres
+    var genreCalls = 0
+
+    override suspend fun fetchLibraryGenres(libraryId: String, libraryKind: MediaKind): List<LibraryGenre> {
+        genreCalls++
+        gate?.await()
+        return genres
+    }
 
     var rootFolders: List<MediaItem> = emptyList()
+
+    /** The root listing's pages in place of [rootFolders]; a null page fails it there. */
+    var rootPages: List<List<MediaItem>?>? = null
 
     /** A folder's children, delivered as these pages; a null page fails the listing there. */
     var folderPages: List<List<MediaItem>?> = emptyList()
 
-    override suspend fun fetchLibraryFolders(libraryId: String, onPage: ((List<MediaItem>) -> Unit)?): List<MediaItem> = rootFolders
+    override suspend fun fetchLibraryFolders(libraryId: String, onPage: ((List<MediaItem>) -> Unit)?): List<MediaItem> =
+        rootPages?.let { deliver(it, onPage) } ?: rootFolders
 
-    override suspend fun fetchFolderChildren(folder: MediaItem, libraryId: String?, libraryTitle: String?, onPage: ((List<MediaItem>) -> Unit)?): List<MediaItem> {
+    override suspend fun fetchFolderChildren(folder: MediaItem, libraryId: String?, libraryTitle: String?, onPage: ((List<MediaItem>) -> Unit)?): List<MediaItem> =
+        deliver(folderPages, onPage)
+
+    private fun deliver(pages: List<List<MediaItem>?>, onPage: ((List<MediaItem>) -> Unit)?): List<MediaItem> {
         var shown = emptyList<MediaItem>()
-        for (page in folderPages) {
+        for (page in pages) {
             if (page == null) throw IllegalStateException("page failed")
             shown = shown + page
             onPage?.invoke(shown)
@@ -128,6 +141,7 @@ class BrowseBackend(serverId: String = "s1", backend: BackendKind = BackendKind.
 
     override suspend fun fetchCollectionsPage(libraryId: String, start: Int?, size: Int?): LibraryPage<MediaItem> {
         collectionRequests += Triple(libraryId, start, size)
+        gate?.await()
         collectionsFailure?.let { throw it }
         val from = start ?: 0
         return LibraryPage(collections.drop(from).take(size ?: collections.size), collections.size, from)
@@ -138,19 +152,27 @@ class BrowseBackend(serverId: String = "s1", backend: BackendKind = BackendKind.
 
     override suspend fun fetchPlaylistsPage(playlistType: String, smart: Boolean?, start: Int?, size: Int?): LibraryPage<MediaPlaylist> {
         playlistRequests += playlistType to size
+        gate?.await()
         val from = start ?: 0
         val typed = playlists.filter { it.playlistType == playlistType }
         return LibraryPage(typed.drop(from).take(size ?: typed.size), typed.size, from)
     }
 }
 
-/** A library list over fixed [libraries], loaded at once. */
-suspend fun loadedLibraries(prefs: LibraryPreferences, scope: CoroutineScope, events: Flow<LibraryChangeEvent>, libraries: () -> List<MediaLibrary>): LibrariesStore {
+/** A library list over fixed [libraries], loaded at once; their servers answer, [empty] ones with none, [failed] ones don't. */
+suspend fun loadedLibraries(
+    prefs: LibraryPreferences,
+    scope: CoroutineScope,
+    events: Flow<LibraryChangeEvent>,
+    empty: () -> Set<ServerId> = { emptySet() },
+    failed: () -> Set<ServerId> = { emptySet() },
+    libraries: () -> List<MediaLibrary>,
+): LibrariesStore {
     val store = LibrariesStore(prefs, scope, events)
     store.initialize(
-        LibrariesFetcher {
+        LibrariesFetcher { _, _ ->
             val list = libraries()
-            LibraryAggregationResult(list, list.mapNotNull { ServerId.tryParse(it.serverId) }.toSet(), emptySet(), emptySet())
+            LibraryAggregationResult(list, list.mapNotNull { ServerId.tryParse(it.serverId) }.toSet() + empty(), emptySet(), failed())
         },
     )
     store.loadLibraries()

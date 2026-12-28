@@ -34,6 +34,10 @@ import kotlinx.coroutines.flow.map
  *   stack. A route on no stack gets nothing. A destination's route stays at the bottom of its stack until [close] (the
  *   session ends), so a destination shown again finds its screens as they were.
  * - A sheet is only ever the top entry: whatever opens next replaces it ([navigate]).
+ * - The profile picker a return to the app asked for ([Route.ProfilePicker.covers]) stays on the shown stack, over it and
+ *   over whichever stack shows next, until it is popped itself ([pop]) or the stack is replaced ([replaceStack]): Back,
+ *   another destination, a screen under it closing or one opening ([navigate]) leaves it up. Only what the pick itself
+ *   opens, and a cast's player, goes over it ([navigateOverPicker]).
  *
  * @param start the stacks to start on ([NavigationStacks.of] of one first screen).
  */
@@ -52,6 +56,12 @@ class PlezyNavigator(start: NavigationStacks) {
 
     /** The top screen. */
     val current: Route get() = shownStack.value.last()
+
+    /** The sign-in or the required picker is the bottom of the shown stack: the app isn't entered yet. */
+    val gated: Boolean get() = state.value.current.first().let { it == Route.SignIn || it == Route.ProfilePicker(required = true) }
+
+    /** The profile picker a return to the app asked for covers the shown stack ([Route.ProfilePicker.covers]). */
+    val pickerCovers: Boolean get() = shownStack.value.cover.isNotEmpty()
 
     /** The destination [back] returns to from another's root: the first the chrome shows. */
     var first: TopLevelDestination = TopLevelDestination.HOME
@@ -74,15 +84,29 @@ class PlezyNavigator(start: NavigationStacks) {
      * kept objects and saved state its own: Detail A → More like this B → More like this A returns to A). A sheet on top
      * ([layout]) closes first: [route] replaces it, or, when [route] is the screen under the sheet, closing the sheet is
      * all it does. A destination's route shows its stack as it was left. A screen is on one destination's stack at a
-     * time: [route] on another's leaves it, with the screens over it, and opens anew, its kept objects made again.
+     * time: [route] on another's leaves it, with the screens over it, and opens anew, its kept objects made again. Under
+     * the picker covering the stack [route] opens on what it covers, to show once a profile is picked.
      */
     fun navigate(route: Route) {
         TopLevelDestination.of(route)?.let { return show(it) }
-        val stacks = state.value
-        val current = stacks.current
-        val base = if (layout.sheet != null) current.dropLast(1) else current
+        val current = state.value.current
+        val below = current.dropLast(current.cover.size)
+        val base = if (BackStackLayout.of(below).sheet != null) below.dropLast(1) else below
         val next = base.opened(route)
-        if (next == current) return
+        if (next != below) open(route, next)
+    }
+
+    /** [navigate], for what goes over a picker covering the stack: [route] leaves what the picker covers for its place on top. */
+    internal fun navigateOverPicker(route: Route) {
+        val current = shownStack.value
+        val cover = current.cover
+        if (cover.isEmpty()) return navigate(route)
+        if (route != current.last()) open(route, current.dropLast(cover.size).takeWhile { it != route } + cover.opened(route))
+    }
+
+    /** Sets the shown stack to [next], which [route] was opened on. */
+    private fun open(route: Route, next: List<Route>) {
+        val stacks = state.value
         val left = stacks.stacks.filter { (destination, stack) -> destination != stacks.shown && route in stack }
             .mapValues { (destination, stack) -> stack.take(stack.indexOf(route)).ifEmpty { listOf(destination.route) } }
         if (left.isNotEmpty()) retained.remove(route)?.values?.forEach { it.release() }
@@ -124,7 +148,7 @@ class PlezyNavigator(start: NavigationStacks) {
      */
     fun replaceStack(routes: List<Route>) {
         require(routes.isNotEmpty()) { "A stack needs a screen" }
-        change(routes)
+        change(routes, uncover = true)
     }
 
     /** Pops [route] (and anything above it) off the shown stack; false when it isn't on it or is its root. */
@@ -132,7 +156,7 @@ class PlezyNavigator(start: NavigationStacks) {
         val stack = shownStack.value
         val index = stack.lastIndexOf(route)
         if (index <= 0) return false
-        change(stack.take(index))
+        change(stack.take(index), uncover = route is Route.ProfilePicker && route.covers)
         return true
     }
 
@@ -207,8 +231,11 @@ class PlezyNavigator(start: NavigationStacks) {
         return create().also { forRoute[key] = Retained(it, release) }
     }
 
-    /** What [retain] keeps for [route] under [key], if anything (diagnostics and test reports). */
-    fun retained(route: Route, key: String): Any? = retained[route]?.get(key)?.value
+    /** [retain] for the one store most routes have, under a key of its own. */
+    fun <S : Any> retain(route: Route, create: () -> S, release: (S) -> Unit): S? = retain(route, STORE, create, release)
+
+    /** What [retain] keeps for [route] under [key], if anything. */
+    fun retained(route: Route, key: String = STORE): Any? = retained[route]?.get(key)?.value
 
     /** Calls [listener] with every route that leaves the last stack it was on. */
     fun addRemovalListener(listener: (Route) -> Unit) {
@@ -242,10 +269,10 @@ class PlezyNavigator(start: NavigationStacks) {
         all.forEach { it.release() }
     }
 
-    /** Replaces the shown stack with [next]. */
-    private fun change(next: List<Route>) {
+    /** Replaces the shown stack with [next]; [uncover] takes the picker covering it off as well ([commit]). */
+    private fun change(next: List<Route>, uncover: Boolean = false) {
         val stacks = state.value
-        commit(NavigationStacks(stacks.shown, stacks.stacks + (stacks.shown to next)))
+        commit(NavigationStacks(stacks.shown, stacks.stacks + (stacks.shown to next)), uncover)
     }
 
     /**
@@ -266,15 +293,23 @@ class PlezyNavigator(start: NavigationStacks) {
 
     /**
      * Sets the stacks to [change], whose [NavigationStacks.libraries] add to the routes' known ones (those of routes that
-     * left every stack go), then releases and reports what left them all.
+     * left every stack go), then releases and reports what left them all. A picker covering the shown stack that [change]
+     * would take off it covers the stack shown then, unless the change means to [uncover].
      */
-    private fun commit(change: NavigationStacks) {
+    private fun commit(change: NavigationStacks, uncover: Boolean = false) {
         val before = state.value
-        val live = change.routes
-        val next = change.copy(libraries = (before.libraries + change.libraries).filterKeys { it in live })
+        val cover = before.current.cover
+        val stacks = if (uncover || cover.isEmpty() || cover.first() in change.current) {
+            change.stacks
+        } else {
+            change.stacks.mapValues { (destination, stack) -> stack.dropLast(stack.cover.size) + if (destination == change.shown) cover else emptyList() }
+        }
+        val live = stacks.values.flatMapTo(HashSet()) { it }
+        val next = change.copy(stacks = stacks, libraries = (before.libraries + change.libraries).filterKeys { it in live })
         if (next == before) return
         state.value = next
-        shownStack.value = next.current
+        // As the stacks are now: a collector of theirs runs at once, and may have changed them again.
+        shownStack.value = state.value.current
         val gone = before.routes - live
         // A destination's own object stays until [close] or [restart], shown or not: the side rail's Libraries section
         // holds the Libraries store from the launch, whatever opens meanwhile.
@@ -289,6 +324,9 @@ class PlezyNavigator(start: NavigationStacks) {
     }
 
     private companion object {
+        /** The key of a route's one store. */
+        const val STORE = "store"
+
         /** This stack with [route] on top: pushed, or popped back to where it is (a route is on a stack once). */
         fun List<Route>.opened(route: Route): List<Route> = indexOf(route).let { if (it < 0) this + route else take(it + 1) }
     }

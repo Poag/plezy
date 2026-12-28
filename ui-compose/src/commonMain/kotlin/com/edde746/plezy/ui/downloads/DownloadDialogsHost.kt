@@ -116,7 +116,7 @@ fun DownloadDialogView(
             hint = dialog.hint,
             error = dialog.error,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            inputTransformation = { if (!asCharSequence().all(Char::isDigit)) revertAllChanges() },
+            inputTransformation = { if (!asCharSequence().all { it in '0'..'9' }) revertAllChanges() },
             submitLabel = dialog.confirmLabel,
             fieldProbe = "downloads.dialog.count",
             submitProbe = "downloads.dialog.confirm",
@@ -166,7 +166,6 @@ fun DeletionProgressDialog(dialog: DeletionDialog) {
         dialog.fraction?.let { fraction ->
             LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 16.dp))
         }
-        dialog.operation?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted, modifier = Modifier.padding(top = 8.dp)) }
     }
 }
 

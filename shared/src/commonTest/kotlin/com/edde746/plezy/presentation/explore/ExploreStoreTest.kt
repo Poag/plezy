@@ -80,7 +80,7 @@ class ExploreStoreTest {
         assertTrue(providerHub.hub.more)
         assertEquals(ExploreRowIcon.RECOMMENDED, providerHub.icon)
 
-        val all = h.store.loadAll(providerHub)
+        val all = h.store.loadAll(providerHub, h.store.activeSource!!)
         assertEquals(listOf(1, 2), source.hubPageFetches)
         assertEquals(listOf("Recommendation Page 1", "Recommendation Page 2"), all.map { it.title })
     }
@@ -151,7 +151,7 @@ class ExploreStoreTest {
         h.show(source)
         runCurrent()
 
-        assertEquals(ExploreBody.Failed("watchlist failed"), h.body)
+        assertEquals(ExploreBody.Failed(T.errors.unableToLoad(isolate(source.displayName))), h.body)
     }
 
     @Test
@@ -302,7 +302,7 @@ class ExploreStoreTest {
         runCurrent()
         source.fetchedPages.clear()
 
-        val all = h.store.loadAll(h.rows.first())
+        val all = h.store.loadAll(h.rows.first(), h.store.activeSource!!)
         assertEquals(listOf(1, 2, 3), source.fetchedPages)
         assertEquals(listOf("trakt:watchlist:1", "trakt:watchlist:2", "trakt:watchlist:3"), all.map { it.title })
         assertTrue(h.rows.first().hub.more)

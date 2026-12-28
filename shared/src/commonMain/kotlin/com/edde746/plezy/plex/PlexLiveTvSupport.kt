@@ -25,6 +25,7 @@ import com.edde746.plezy.livetv.SubscriptionTemplate
 import com.edde746.plezy.livetv.favoriteChannelFromJson
 import com.edde746.plezy.livetv.toJson
 import com.edde746.plezy.log.Log
+import com.edde746.plezy.model.objectList
 import com.edde746.plezy.model.parseFlexibleJsonList
 import com.edde746.plezy.strings.T
 import kotlin.time.Instant
@@ -69,15 +70,17 @@ internal class PlexLiveTvSupport(
     /**
      * The channels of each EPG provider serving [lineup] (every provider when none does), from `Channel` or `Metadata`
      * rows with a key. The cloud guide reads `/lineups/plex/channels` first and falls back to
-     * `/{provider}/lineups/dvr/channels`; a provider that fails contributes nothing.
+     * `/{provider}/lineups/dvr/channels`; a provider that fails contributes nothing, all failing throws.
      */
     override suspend fun fetchChannels(lineup: String?): List<LiveTvChannel> = client.onRequests {
         val channels = mutableListOf<LiveTvChannel>()
+        var answered = false
+        var failure: Exception? = null
         for (provider in providersForLineup(lineup)) {
             val legacyEndpoint = "/${provider.identifier}/lineups/dvr/channels"
             if (provider.identifier.startsWith(CLOUD_EPG_PREFIX)) {
                 val cloud = try {
-                    channelsFrom("/lineups/plex/channels")
+                    channelsFrom("/lineups/plex/channels").also { answered = true }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -91,12 +94,15 @@ internal class PlexLiveTvSupport(
             }
             try {
                 channels += channelsFrom(legacyEndpoint)
+                answered = true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, e) { "Failed to get EPG channels from ${provider.identifier} via $legacyEndpoint" }
+                failure = e
             }
         }
+        failure?.let { if (!answered) throw it }
         channels
     }
 
@@ -107,25 +113,31 @@ internal class PlexLiveTvSupport(
 
     /**
      * Every provider's airings from its grid endpoint (`endsAt>` [from], `beginsAt<` [to]): the `Metadata` rows and
-     * those nested in `Hub` rows. A provider that fails contributes nothing.
+     * those nested in `Hub` rows. A provider that fails contributes nothing; all failing throws.
      */
-    override suspend fun fetchSchedule(from: Instant?, to: Instant?): List<LiveTvProgram> = client.onRequests {
+    override suspend fun fetchSchedule(from: Instant?, to: Instant?, channelKey: String?): List<LiveTvProgram> = client.onRequests {
         val query = buildMap<String, Any?> {
             if (from != null) put("endsAt>", from.epochSeconds)
             if (to != null) put("beginsAt<", to.epochSeconds)
         }
         val programs = mutableListOf<LiveTvProgram>()
+        var answered = false
+        var failure: Exception? = null
         for (provider in client.providers.epg) {
             try {
-                val container = client.getWithFailover(provider.gridEndpoint, query).data.mediaContainer() ?: continue
+                val container = client.getWithFailover(provider.gridEndpoint, query).data.mediaContainer()
+                answered = true
+                if (container == null) continue
                 programs += parsePrograms(container["Metadata"], provider.identifier)
                 for (hub in container["Hub"].objectList()) programs += parsePrograms(hub["Metadata"], provider.identifier)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, e) { "Failed to get EPG grid from ${provider.identifier}" }
+                failure = e
             }
         }
+        failure?.let { if (!answered) throw it }
         programs
     }
 
@@ -154,7 +166,7 @@ internal class PlexLiveTvSupport(
     /** `server://{machineId}/{provider}` for the first provider serving [lineup]. */
     override suspend fun buildFavoriteChannelSource(lineup: String?): String {
         val provider = providersForLineup(lineup).firstOrNull()?.identifier ?: DEFAULT_EPG_PROVIDER
-        return "server://${client.config.machineIdentifier ?: client.serverId.value}/$provider"
+        return "server://${client.serverId.value}/$provider"
     }
 
     /** The plex.tv user's list (each Home user has their own): the client identifier is shared by every account on the device. */
@@ -166,7 +178,7 @@ internal class PlexLiveTvSupport(
      * The plex.tv user's favourites. Never fails the media server over: plex.tv's health says nothing about the
      * server's endpoints. A missing container or a non-list `FavoriteChannel` throws; a missing list is empty.
      */
-    override suspend fun fetchFavoriteChannels(migrate: Boolean, checkCurrent: (() -> Unit)?): List<FavoriteChannel> = client.onRequests {
+    override suspend fun fetchFavoriteChannels(): List<FavoriteChannel> = client.onRequests {
         val response = client.http.get(FAVORITE_CHANNELS_URL, headers = plexTvHeaders(), allowEndpointFailover = false)
         throwIfHttpError(response)
         val container = response.data.mediaContainer() ?: error("Plex favorite-channel response is missing MediaContainer")
@@ -177,11 +189,8 @@ internal class PlexLiveTvSupport(
     }
 
     /** Replaces the plex.tv user's list with [channels], sent as JSON. */
-    override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>, checkCurrent: (() -> Unit)?) {
-        checkCurrent?.invoke()
-        client.onRequests {
-            throwIfHttpError(client.http.put(FAVORITE_CHANNELS_URL, headers = plexTvHeaders(), body = JsonArray(channels.map { it.toJson() })))
-        }
+    override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>): Unit = client.onRequests {
+        throwIfHttpError(client.http.put(FAVORITE_CHANNELS_URL, headers = plexTvHeaders(), body = JsonArray(channels.map { it.toJson() })))
     }
 
     /** plex.tv's provider API takes the bound plex.tv user's token, when the client has one. */
@@ -236,13 +245,10 @@ internal class PlexLiveTvSupport(
     }
 
     /** `PUT /media/subscriptions/{id}?prefs[{id}]=…`. */
-    override suspend fun updateRecordingRule(subscriptionId: String, prefs: Map<String, Any?>, checkCurrent: (() -> Unit)?): MediaSubscription? {
-        checkCurrent?.invoke()
-        return client.onRequests {
-            val response = client.http.put("/media/subscriptions/$subscriptionId", prefs.mapKeys { (id, _) -> "prefs[$id]" })
-            throwIfHttpError(response)
-            response.containerRows("MediaSubscription").firstOrNull()?.let(MediaSubscription::fromJson)
-        }
+    override suspend fun updateRecordingRule(subscriptionId: String, prefs: Map<String, Any?>): MediaSubscription? = client.onRequests {
+        val response = client.http.put("/media/subscriptions/$subscriptionId", prefs.mapKeys { (id, _) -> "prefs[$id]" })
+        throwIfHttpError(response)
+        response.containerRows("MediaSubscription").firstOrNull()?.let(MediaSubscription::fromJson)
     }
 
     override suspend fun deleteRecordingRule(subscriptionId: String): Unit = client.onRequests {
@@ -283,9 +289,11 @@ internal class PlexLiveTvSupport(
         ).containerRows("MediaSubscription").map(MediaSubscription::fromJson)
     }
 
-    /** Every provider's `/{provider}/hubs/discover` hubs with at least one item. A provider that fails contributes nothing. */
+    /** Every provider's `/{provider}/hubs/discover` hubs with at least one item. A provider that fails contributes nothing; all failing throws. */
     override suspend fun fetchHubs(count: Int): List<LiveTvHub> = client.onRequests {
         val hubs = mutableListOf<LiveTvHub>()
+        var answered = false
+        var failure: Exception? = null
         for (provider in client.providers.epg) {
             try {
                 val response = client.getWithFailover(
@@ -293,12 +301,15 @@ internal class PlexLiveTvSupport(
                     mapOf("count" to count, "includeStations" to 1, "includeRecentChannels" to 1, "includeMeta" to 1, "includeExternalMetadata" to 1),
                 )
                 response.containerRows("Hub").mapNotNullTo(hubs) { parseHub(it, provider.identifier) }
+                answered = true
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, e) { "Failed to get live TV hubs from ${provider.identifier}" }
+                failure = e
             }
         }
+        failure?.let { if (!answered) throw it }
         hubs
     }
 

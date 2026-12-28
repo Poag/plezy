@@ -28,8 +28,6 @@ data class DeletionDialog(val globalKey: String, val progress: DeletionProgress?
     val fraction: Float? get() = progress?.progressPercent?.toFloat()
 
     val percentLabel: String? get() = progress?.let { "${it.progressPercentInt}%" }
-
-    val operation: String? get() = progress?.currentOperation
 }
 
 /**
@@ -44,7 +42,7 @@ class SmartDeletion(private val controller: DownloadsController, private val del
     suspend fun deleteWithProgress(globalKey: String): DownloadFeedback? = coroutineScope {
         val shower = launch {
             delay(delay)
-            controller.changes.collect { mutableDialog.value = DeletionDialog(globalKey, controller.getDeletionProgress(globalKey)) }
+            controller.deletionProgress.collect { mutableDialog.value = DeletionDialog(globalKey, it[globalKey]) }
         }
         try {
             controller.deleteDownload(globalKey)

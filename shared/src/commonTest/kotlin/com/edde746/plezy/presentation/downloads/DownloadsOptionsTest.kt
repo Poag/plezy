@@ -2,6 +2,7 @@ package com.edde746.plezy.presentation.downloads
 
 import com.edde746.plezy.downloads.DownloadedLibrary
 import com.edde746.plezy.model.BackendKind
+import com.edde746.plezy.model.DOWNLOAD_FILTER_UNWATCHED
 import com.edde746.plezy.model.DownloadedCollection
 import com.edde746.plezy.model.LibraryFilter
 import com.edde746.plezy.model.LibraryFilterOperator
@@ -18,6 +19,7 @@ import com.edde746.plezy.model.MEDIA_SORT_KEY_SIZE
 import com.edde746.plezy.model.MEDIA_SORT_KEY_TITLE
 import com.edde746.plezy.model.groupByDownloadedCollection
 import com.edde746.plezy.data.testData
+import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.settings.LibraryPrefs
 import com.edde746.plezy.strings.T
 import kotlin.test.BeforeTest
@@ -47,7 +49,7 @@ class DownloadsOptionsTest {
     )
 
     private suspend fun TestScope.options(tab: DownloadsTab, prefs: LibraryPrefs): DownloadsTabOptions {
-        val options = DownloadsTabOptions(tab, prefs, backgroundScope)
+        val options = DownloadsTabOptions(tab, prefs, null, backgroundScope)
         options.restored.join()
         return options
     }
@@ -68,6 +70,75 @@ class DownloadsOptionsTest {
         assertEquals(DownloadsGrouping.EPISODES, options.state.value.grouping)
         assertEquals("episodes", prefs.grouping("downloads:tv"))
         assertEquals(DownloadsGrouping.EPISODES, options(DownloadsTab.TV_SHOWS, prefs).state.value.grouping)
+    }
+
+    @Test
+    fun choicesMadeAsAnotherProfileBecomesActiveStayTheScreensProfiles() = runTest {
+        val data = testData()
+        val identity = ProfileIdentity(data)
+        identity.setActiveProfileId("profile-a")
+        val options = DownloadsTabOptions(DownloadsTab.MOVIES, data.libraryPrefs, "profile-a", backgroundScope)
+        options.restored.join()
+        identity.setActiveProfileId("profile-b")
+
+        options.selectGrouping(DownloadsGrouping.LIBRARY)
+        options.setSort(options.sortOptions.first { it.key == MEDIA_SORT_KEY_SIZE }, descending = true)
+        options.setFilters(listOf(LibraryFilter(DOWNLOAD_FILTER_UNWATCHED, listOf("true"))))
+        options.awaitSaved()
+
+        assertEquals(Triple(null, null, emptyList()), data.libraryPrefs.stored("downloads:movies"))
+        identity.setActiveProfileId("profile-a")
+        assertEquals(
+            Triple(DownloadsGrouping.LIBRARY.id, MEDIA_SORT_KEY_SIZE, listOf(DOWNLOAD_FILTER_UNWATCHED)),
+            data.libraryPrefs.stored("downloads:movies"),
+        )
+    }
+
+    private suspend fun LibraryPrefs.stored(sectionId: String) =
+        Triple(grouping(sectionId), sort(sectionId)?.field, filters(sectionId, legacyGlobalFallback = false).map { it.field })
+
+    @Test
+    fun choicesStoredByAnImportShowOnceReadAgain() = runTest {
+        val prefs = prefs()
+        val options = options(DownloadsTab.MOVIES, prefs)
+        options.setSort(options.sortOptions.first { it.key == MEDIA_SORT_KEY_TITLE }, descending = false)
+        options.awaitSaved()
+        prefs.setSort("downloads:movies", MEDIA_SORT_KEY_SIZE, descending = true)
+        prefs.setGrouping("downloads:movies", DownloadsGrouping.LIBRARY.id)
+
+        options.readAgain().join()
+
+        val shown = options.state.value
+        assertEquals(Triple(MEDIA_SORT_KEY_SIZE, true, DownloadsGrouping.LIBRARY), Triple(shown.sort?.key, shown.sortDescending, shown.grouping))
+    }
+
+    @Test
+    fun aChoiceMadeWhileTheStoredOnesAreReadAgainStays() = runTest {
+        val prefs = prefs()
+        val options = options(DownloadsTab.MOVIES, prefs)
+        prefs.setSort("downloads:movies", MEDIA_SORT_KEY_SIZE, descending = true)
+        prefs.setGrouping("downloads:movies", DownloadsGrouping.LIBRARY.id)
+
+        val read = options.readAgain()
+        options.selectGrouping(DownloadsGrouping.COLLECTIONS)
+        read.join()
+
+        val shown = options.state.value
+        assertEquals(Triple(MEDIA_SORT_KEY_SIZE, true, DownloadsGrouping.COLLECTIONS), Triple(shown.sort?.key, shown.sortDescending, shown.grouping))
+        assertEquals(DownloadsGrouping.COLLECTIONS.id, prefs.grouping("downloads:movies"))
+    }
+
+    @Test
+    fun aStoredGroupingTheTabLacksReadsAgainAsItsFirst() = runTest {
+        val prefs = prefs()
+        val options = options(DownloadsTab.MOVIES, prefs)
+        options.selectGrouping(DownloadsGrouping.LIBRARY)
+        options.awaitSaved()
+        prefs.setGrouping("downloads:movies", DownloadsGrouping.EPISODES.id)
+
+        options.readAgain().join()
+
+        assertEquals(DownloadsGrouping.MOVIES, options.state.value.grouping)
     }
 
     @Test

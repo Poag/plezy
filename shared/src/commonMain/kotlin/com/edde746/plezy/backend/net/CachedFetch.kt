@@ -1,65 +1,65 @@
 package com.edde746.plezy.backend.net
 
 import com.edde746.plezy.backend.ApiCacheStore
+import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.log.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 
 /**
- * Network first with the cache as fallback. Offline ([offline]): the cached row only, null on a miss, never the
- * network. Online: the response must pass [throwIfHttpError], is parsed, then stored (with [cacheResponse]). On a
- * failure, [shouldFallback] (null: every failure) decides whether the cached row may answer instead: a rejected failure
- * rethrows without reading the cache; an accepted one serves the cached row, or rethrows on a miss. A response that
- * fails to parse is never cached.
+ * Network first with the cache as fallback: the response must pass [throwIfHttpError], is parsed, then stored. On a
+ * failure, [shouldFallback] (every failure but the server's refusal, [refused]) decides whether the cached row may
+ * answer instead: a rejected failure rethrows without reading the cache; an accepted one serves the cached row, or
+ * rethrows on a miss. A response that fails to parse is never cached.
  */
 suspend fun <T> fetchWithCacheFallback(
     cache: ApiCacheStore,
     cacheServerId: String,
     cacheKey: String,
-    offline: Boolean,
     networkCall: suspend () -> MediaServerResponse,
     parseCache: suspend (JsonObject) -> T?,
     parseResponse: suspend (MediaServerResponse) -> T?,
-    shouldFallback: ((Throwable) -> Boolean)? = null,
-    cacheResponse: Boolean = true,
+    shouldFallback: (Throwable) -> Boolean = { !refused(it) },
 ): T? {
-    if (offline) return cache.get(cacheServerId, cacheKey)?.let { parseCache(it) }
     try {
         val response = networkCall()
         throwIfHttpError(response)
         val parsed = parseResponse(response)
-        if (cacheResponse) putCacheResponse(cache, cacheServerId, cacheKey, response)
+        putCacheResponse(cache, cacheServerId, cacheKey, response)
         return parsed
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        if (shouldFallback != null && !shouldFallback(e)) throw e
+        if (!shouldFallback(e)) throw e
         Log.w(TAG, e) { "Network request failed for $cacheKey, trying cache" }
         val cached = cache.get(cacheServerId, cacheKey) ?: throw e
         return parseCache(cached)
     }
 }
 
+/** The server answered that it won't give this (a 401 or 403) or no longer has it (a 404): what was cached is not for now. */
+private fun refused(error: Throwable): Boolean {
+    val status = (error as? MediaServerHttpException)?.statusCode ?: return false
+    return status in 400..499 && status != 408 && status != 429
+}
+
 /**
- * Cache first: a cached row answers without touching the network or [parseResponse]. On a miss: null offline, else the
- * network, validated by [throwIfHttpError], parsed, then stored (with [cacheResponse]).
+ * Cache first: a cached row answers without touching the network or [parseResponse]. On a miss: the network, validated
+ * by [throwIfHttpError], parsed, then stored.
  */
 suspend fun <T> fetchWithCacheFirst(
     cache: ApiCacheStore,
     cacheServerId: String,
     cacheKey: String,
-    offline: Boolean,
     networkCall: suspend () -> MediaServerResponse,
     parseCache: suspend (JsonObject) -> T?,
     parseResponse: suspend (MediaServerResponse) -> T?,
-    cacheResponse: Boolean = true,
 ): T? {
     cache.get(cacheServerId, cacheKey)?.let { return parseCache(it) }
-    if (offline) return null
     val response = networkCall()
     throwIfHttpError(response)
     val parsed = parseResponse(response)
-    if (cacheResponse) putCacheResponse(cache, cacheServerId, cacheKey, response)
+    putCacheResponse(cache, cacheServerId, cacheKey, response)
     return parsed
 }
 

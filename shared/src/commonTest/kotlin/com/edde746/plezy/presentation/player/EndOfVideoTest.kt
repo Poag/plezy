@@ -65,6 +65,21 @@ class EndOfVideoTest {
     }
 
     @Test
+    fun `after the sleep timer stopped it at its end a video watched again leaves at its end`() = playerTest {
+        playing(position = 590.0, duration = 600.0)
+        dispatch(PlayerCommand.SleepAtEndOfVideo)
+        ends()
+        sessionInfo { it.copy(ended = true) }
+        assertEquals(0, host.closed)
+
+        sessionInfo { it.copy(ended = false) }
+        playing(position = 300.0, duration = 600.0)
+        ends()
+        sessionInfo { it.copy(ended = true) }
+        assertEquals(1, host.closed)
+    }
+
+    @Test
     fun `in picture in picture the end plays the next episode at once with auto play`() = playerTest {
         sessionInfo { it.copy(episode = true, nextEpisode = next) }
         store.onPictureInPictureChanged(true)
@@ -244,7 +259,9 @@ class EndOfVideoTest {
         assertEquals(progress, state.prompt?.progress)
         assertEquals(0, session.nextEpisodes)
         store.resumeAfterBackground(play = true)
-        advance(3.seconds)
+        advance(2.seconds)
+        assertEquals(1, state.prompt?.secondsLeft, "it runs on from where it held")
+        ends()
         assertEquals(1, session.nextEpisodes)
     }
 

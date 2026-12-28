@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.OutputTransformation
 import androidx.compose.foundation.text.input.TextFieldBuffer
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -32,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -46,9 +48,7 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -88,6 +88,9 @@ import com.edde746.plezy.ui.components.contentColumn
 import com.edde746.plezy.ui.components.groupShape
 import com.edde746.plezy.ui.components.qrSize
 import dev.edde746.focus.FocusInto
+import dev.edde746.focus.FocusMemory
+import dev.edde746.focus.RestoreFocus
+import dev.edde746.focus.rememberFocusMemory
 import com.edde746.plezy.ui.focus.StayInViewSpec
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
@@ -179,6 +182,8 @@ internal fun WatchTogetherScreen(state: WatchTogetherUiState, actions: WatchScre
     val scroll = rememberScrollState()
     // Each view's first control: Create Room, Cancel, Copy Code (on TV the room's first).
     val first = remember { FocusRequester() }
+    val focus = key(content::class) { rememberFocusMemory() }
+    val opening = remember(focus) { focus.lastFocused == null }
     val joinField = remember { FocusRequester() }
     val opensJoin = content is WatchScreenContent.Lobby && state.join == null
     LaunchedEffect(opensJoin) { if (opensJoin) actions.openJoin() }
@@ -210,22 +215,36 @@ internal fun WatchTogetherScreen(state: WatchTogetherUiState, actions: WatchScre
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     when (content) {
-                        is WatchScreenContent.Lobby -> Lobby(content.lobby, state.join, actions, first, joinField)
+                        is WatchScreenContent.Lobby -> Lobby(content.lobby, state.join, actions, focus, first, joinField)
                         is WatchScreenContent.Connecting -> {
                             ProgressLine(content.label, Modifier.layoutProbe("watch.connecting", reportsFocus = false))
-                            PlezyButton(content.cancel, actions::cancel, Modifier.focusRequester(first).layoutProbe("watch.cancel"), icon = PlezyIcons.Close)
+                            PlezyButton(content.cancel, actions::cancel, Modifier.focusRequester(first).control(focus, CANCEL_PROBE), icon = PlezyIcons.Close)
                         }
-                        is WatchScreenContent.Room -> Room(content.room, actions, toasts, wide, first)
+                        is WatchScreenContent.Room -> Room(content.room, actions, toasts, wide, focus, first)
                     }
                 }
             }
         }
     }
-    FocusInto(first, key = content::class)
-    // A join the relay refused comes back to the lobby: focus to the field that says why, not to Create Room.
-    if (content is WatchScreenContent.Lobby) state.join?.error?.let { FocusInto(joinField, key = it) }
+    FocusInto(first, key = content::class, ready = opening)
+    // Come back to (from a player, say): the control it was left from, else one the view always has.
+    val always = when (content) {
+        is WatchScreenContent.Lobby -> CREATE_PROBE
+        is WatchScreenContent.Connecting -> CANCEL_PROBE
+        is WatchScreenContent.Room -> LEAVE_PROBE
+    }
+    RestoreFocus(focus, ready = !opening, fallback = always)
+    // A join the relay refused comes back to the lobby: focus to the field that says why, not to Create Room. Not for a
+    // refusal the user has already seen before leaving the screen.
+    var seen by remember(focus) { mutableStateOf(state.join?.error.takeUnless { opening }) }
+    LaunchedEffect(state.join?.error) { if (state.join?.error != seen) seen = null }
+    if (content is WatchScreenContent.Lobby) state.join?.error?.let { FocusInto(joinField, key = it, ready = it != seen) }
     toasts.Host()
 }
+
+/** Create Room's and the connecting view's Cancel's harness names, also their keys in the screen's focus memory. */
+private const val CREATE_PROBE = "watch.create"
+private const val CANCEL_PROBE = "watch.cancel"
 
 /**
  * The lobby: what the screen is for and the relays rooms use; the last create's or recent join's failure; Create Room
@@ -235,7 +254,7 @@ internal fun WatchTogetherScreen(state: WatchTogetherUiState, actions: WatchScre
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun Lobby(lobby: WatchLobbyUi, join: JoinRoomUi?, actions: WatchScreenActions, first: FocusRequester, joinField: FocusRequester) {
+private fun Lobby(lobby: WatchLobbyUi, join: JoinRoomUi?, actions: WatchScreenActions, focus: FocusMemory, first: FocusRequester, joinField: FocusRequester) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(lobby.description, style = MaterialTheme.typography.bodyLarge, color = PlezyColors.TextMuted)
         Text(lobby.relay, Modifier.layoutProbe("watch.relay", reportsFocus = false), style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted)
@@ -244,7 +263,7 @@ private fun Lobby(lobby: WatchLobbyUi, join: JoinRoomUi?, actions: WatchScreenAc
     GroupRow(
         lobby.create,
         onClick = actions::create,
-        modifier = Modifier.focusRequester(first).layoutProbe("watch.create"),
+        modifier = Modifier.focusRequester(first).control(focus, CREATE_PROBE),
         icon = PlezyIcons.Add,
         enabled = !lobby.busy,
         trailing = { if (lobby.creating) LoadingIndicator(Modifier.size(24.dp)) else Chevron() },
@@ -252,7 +271,7 @@ private fun Lobby(lobby: WatchLobbyUi, join: JoinRoomUi?, actions: WatchScreenAc
     join?.let {
         Column {
             GroupHeader(it.fieldLabel)
-            JoinField(it, lobby.busy, actions, joinField)
+            JoinField(it, lobby.busy, actions, focus, joinField)
         }
     }
     if (lobby.recentRooms.isNotEmpty()) {
@@ -260,24 +279,51 @@ private fun Lobby(lobby: WatchLobbyUi, join: JoinRoomUi?, actions: WatchScreenAc
             GroupHeader(lobby.recentTitle)
             RowGroup {
                 lobby.recentRooms.forEachIndexed { index, room ->
-                    RecentRoomRow(room, lobby.recentActions, index, lobby.recentRooms.size, enabled = !lobby.busy, actions)
+                    RecentRoomRow(room, lobby.recentActions, index, lobby.recentRooms.size, enabled = !lobby.busy, actions, focus)
                 }
             }
         }
     }
 }
 
-/** A room code as it is typed: upper case, letters and digits, 6 at most, `K7M-Q2X`, the caret after the same symbols. */
+/**
+ * A room code as it is typed: letters and digits, 6 at most, the caret after the same symbols; the rest is dropped. The
+ * text the keyboard typed stays as it is, so a keyboard composing it (Android TV's) keeps its word: [RoomCodeOutput]
+ * shows it upper case as `K7M-Q2X`. A selection alone (select all, a drag) is no edit and stays.
+ */
 private object RoomCodeInput : InputTransformation {
     override fun TextFieldBuffer.transformInput() {
-        val typed = WatchPartyRelays.typedRoomCode(asCharSequence().toString(), selection.end)
-        if (typed.text != asCharSequence().toString()) replace(0, length, typed.text)
-        selection = TextRange(typed.caret)
+        if (changes.changeCount == 0) return
+        val text = asCharSequence()
+        val kept = text.filter(::isCodeSymbol).take(CODE_SYMBOLS)
+        if (kept.length == text.length) return
+        val caret = text.subSequence(0, selection.end).count(::isCodeSymbol).coerceAtMost(kept.length)
+        replace(0, length, kept)
+        selection = TextRange(caret)
     }
 }
 
+/** The room code's symbols ([RoomCodeInput]) as shown: upper case, `-` after the third. */
+private object RoomCodeOutput : OutputTransformation {
+    override fun TextFieldBuffer.transformOutput() {
+        for (i in 0 until length) {
+            val c = asCharSequence()[i]
+            if (c.isLowerCase()) replace(i, i + 1, c.uppercase())
+        }
+        if (length > 3) replace(3, 3, "-")
+    }
+}
+
+private fun isCodeSymbol(c: Char) = c.uppercaseChar().let { it in 'A'..'Z' || it in '0'..'9' }
+
+private const val CODE_SYMBOLS = 6
+
+/** The field's text for the store's [code] (`K7M-Q2X`): its symbols alone ([RoomCodeInput]). */
+private fun fieldText(code: String) = code.replace("-", "")
+
 /**
- * Join a Room inline: what to enter, then the code field ([field], a pill, `K7M-Q2X` as it is typed) and Join beside
+ * Join a Room inline: what to enter, then the code field ([field], a pill, `K7M-Q2X` as it is typed: it holds the
+ * symbols, [RoomCodeOutput] draws the rest; the store holds the code as shown) and Join beside
  * it, as tall as the field; why it can't join under it. Enter (the keyboard's, or the soft keyboard's Go) joins; Down
  * leaves the field for what is under it, and on TV Right at the text's end goes on to Join ([remoteLeavesField]). The
  * join itself shows as the connecting view, whose Cancel stops it; while it or a create runs the field and Join are
@@ -285,22 +331,23 @@ private object RoomCodeInput : InputTransformation {
  * `watch.join.error`.
  */
 @Composable
-private fun JoinField(join: JoinRoomUi, busy: Boolean, actions: WatchScreenActions, field: FocusRequester) {
+private fun JoinField(join: JoinRoomUi, busy: Boolean, actions: WatchScreenActions, focus: FocusMemory, field: FocusRequester) {
     val tv = LocalWindowLayout.current.formFactor == FormFactor.TV
     val keyboard = rememberKeyboardOnSelect()
     val focusManager = LocalFocusManager.current
-    val text = rememberTextFieldState(join.text)
-    // The edits sent to the store, its echoes still to come: fast typing runs ahead of them, so an echo is never set
-    // back. What the store set itself replaces what is shown.
+    val text = rememberTextFieldState(fieldText(join.text))
+    // The edits sent to the store (as shown, `K7M-Q2X`), its echoes still to come: fast typing runs ahead of them, so an
+    // echo is never set back. What the store set itself replaces what is shown.
     val sent = remember { ArrayDeque<String>() }
     LaunchedEffect(join.text) {
         val echo = sent.indexOf(join.text)
         if (echo >= 0) {
             repeat(echo + 1) { sent.removeFirst() }
-        } else if (text.text.toString() != join.text) {
+        } else if (WatchPartyRelays.typedRoomCode(text.text.toString()).text != join.text) {
+            val symbols = fieldText(join.text)
             text.edit {
-                replace(0, length, join.text)
-                selection = TextRange(join.caret.coerceIn(0, join.text.length))
+                replace(0, length, symbols)
+                selection = TextRange((join.caret - if (join.caret > 3) 1 else 0).coerceIn(0, symbols.length))
             }
         }
     }
@@ -309,8 +356,9 @@ private fun JoinField(join: JoinRoomUi, busy: Boolean, actions: WatchScreenActio
     // Each change of the text, not the text it comes back with (after a join the relay refused): that would clear the
     // refusal shown under it.
     OnTextChange(text) { value ->
-        if (value != shown) sent.addLast(value)
-        current.editJoin(value, text.selection.end)
+        val typed = WatchPartyRelays.typedRoomCode(value, text.selection.end)
+        if (typed.text != shown) sent.addLast(typed.text)
+        current.editJoin(typed.text, typed.caret)
     }
     val enabled = !join.joining && !busy
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -325,6 +373,7 @@ private fun JoinField(join: JoinRoomUi, busy: Boolean, actions: WatchScreenActio
                 isError = join.error != null,
                 placeholder = { Text(join.hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 inputTransformation = RoomCodeInput,
+                outputTransformation = RoomCodeOutput,
                 shape = CircleShape,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = PlezyColors.Primary,
@@ -357,12 +406,12 @@ private fun JoinField(join: JoinRoomUi, busy: Boolean, actions: WatchScreenActio
                             else -> false
                         }
                     }
-                    .remoteLeavesField(text, keyboard)
+                    .remoteLeavesField(text, keyboard, RoomCodeInput)
                     .inViewAboveKeyboard()
                     .focusRequester(field)
-                    .layoutProbe("watch.join.field"),
+                    .control(focus, "watch.join.field"),
             )
-            PlezyButton(join.join, actions::submitJoin, Modifier.fillMaxHeight().layoutProbe("watch.join"), style = ButtonStyle.PRIMARY, enabled = enabled)
+            PlezyButton(join.join, actions::submitJoin, Modifier.fillMaxHeight().control(focus, "watch.join"), style = ButtonStyle.PRIMARY, enabled = enabled)
         }
         join.error?.let { InlineError(it, Modifier.padding(horizontal = 16.dp).layoutProbe("watch.join.error", reportsFocus = false)) }
     }
@@ -375,7 +424,7 @@ private fun JoinField(join: JoinRoomUi, busy: Boolean, actions: WatchScreenActio
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun RecentRoomRow(room: RecentRoomUi, labels: RecentRoomActionsUi, index: Int, count: Int, enabled: Boolean, actions: WatchScreenActions) {
+private fun RecentRoomRow(room: RecentRoomUi, labels: RecentRoomActionsUi, index: Int, count: Int, enabled: Boolean, actions: WatchScreenActions, focus: FocusMemory) {
     var menu by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
     val shape = groupShape(index, count)
@@ -388,7 +437,7 @@ private fun RecentRoomRow(room: RecentRoomUi, labels: RecentRoomActionsUi, index
         ) {
             PlezySurface(
                 onClick = { actions.joinRecent(room.code) },
-                modifier = Modifier.weight(1f).heightIn(min = 56.dp).layoutProbe(probe),
+                modifier = Modifier.weight(1f).heightIn(min = 56.dp).control(focus, probe),
                 shape = shape,
                 color = PlezyColors.SurfaceHigh,
                 enabled = enabled,
@@ -403,7 +452,7 @@ private fun RecentRoomRow(room: RecentRoomUi, labels: RecentRoomActionsUi, index
                 }
             }
             if (room.joining) LoadingIndicator(Modifier.size(24.dp))
-            PlezyIconButton(PlezyIcons.MoreVert, labels.menuLabel, { menu = true }, Modifier.layoutProbe("$probe.menu"), style = IconButtonStyle.PLAIN, enabled = enabled)
+            PlezyIconButton(PlezyIcons.MoreVert, labels.menuLabel, { menu = true }, Modifier.control(focus, "$probe.menu"), style = IconButtonStyle.PLAIN, enabled = enabled)
         }
         ItemMenu(
             expanded = menu,
@@ -441,21 +490,9 @@ private fun RecentRoomRow(room: RecentRoomUi, labels: RecentRoomActionsUi, index
 }
 
 /** The room, laid out by [WatchRoomContent]: its controls copy with the clipboard and say so in [toasts]. */
-@Suppress("DEPRECATION")
 @Composable
-private fun Room(room: WatchRoomUi, actions: WatchScreenActions, toasts: WatchToasts, wide: Boolean, first: FocusRequester) {
-    val clipboard = LocalClipboardManager.current
-    val current by rememberUpdatedState(actions)
-    val roomActions = remember(clipboard, toasts) {
-        RoomActions(
-            execute = { current.execute(it) },
-            copy = { text, done ->
-                clipboard.setText(AnnotatedString(text))
-                toasts.show(done)
-            },
-        )
-    }
-    WatchRoomContent(room, roomActions, wide, qrSize(), firstFocus = first)
+private fun Room(room: WatchRoomUi, actions: WatchScreenActions, toasts: WatchToasts, wide: Boolean, focus: FocusMemory, first: FocusRequester) {
+    WatchRoomContent(room, rememberRoomActions(toasts, actions::execute), wide, qrSize(), focus, firstFocus = first)
 }
 
 /**

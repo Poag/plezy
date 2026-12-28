@@ -25,6 +25,7 @@ class JellyfinSequentialLauncherTest {
         val episodes: List<MediaItem>? = emptyList(),
         val playlist: List<MediaItem> = emptyList(),
         val random: List<MediaItem> = emptyList(),
+        val collection: List<MediaItem>? = null,
         val gate: CompletableDeferred<Unit>? = null,
     ) {
         val playableCalls = mutableListOf<String>()
@@ -43,6 +44,11 @@ class JellyfinSequentialLauncherTest {
             fetchPlayableFolderDescendants = { folderCalls += it; gate?.await(); folder },
             fetchClientSideEpisodeQueue = { episodeCalls += it; gate?.await(); episodes },
             fetchRandomLibraryVideos = { id, limit -> randomCalls += id to limit; random },
+            fetchCollectionPage = if (collection == null) {
+                null
+            } else {
+                { _, start, size -> LibraryPage(collection.drop(start).take(size), collection.size, start) }
+            },
             random = Random(seed),
         )
     }
@@ -74,6 +80,17 @@ class JellyfinSequentialLauncherTest {
     }
 
     @Test
+    fun aCollectionPlaysInTheOrderItIsShown() = runTest {
+        fun episode(id: String) = ep(id).copy(parentId = "season-1", grandparentId = "show")
+        val byName = listOf(item("alien", MediaKind.MOVIE), item("alien-3", MediaKind.MOVIE), item("aliens", MediaKind.MOVIE), episode("e1"), episode("e2"), ep("nested"))
+        val shown = listOf(item("alien", MediaKind.MOVIE), item("show", MediaKind.SHOW), item("aliens", MediaKind.MOVIE), item("alien-3", MediaKind.MOVIE))
+
+        val launch = FakeSource(playable = byName, collection = shown).launcher().buildCollectionQueue(collection, shuffle = false)
+
+        assertEquals(listOf("alien", "e1", "e2", "aliens", "alien-3", "nested"), launch.queue.items.map { it.id })
+    }
+
+    @Test
     fun playlistQueuesEveryPageInPlaylistOrder() = runTest {
         val items = List(JellyfinSequentialLauncher.PLAYLIST_PAGE_SIZE + 1) { ep("p$it") }
         val source = FakeSource(playlist = items)
@@ -97,24 +114,10 @@ class JellyfinSequentialLauncherTest {
     }
 
     @Test
-    fun startItemPositionsTheCursorWithoutReordering() = runTest {
-        val fetched = listOf(ep("a"), ep("b"), ep("c"), ep("d"))
-        val launch = FakeSource(playable = fetched).launcher().buildCollectionQueue(collection, shuffle = false, startItem = fetched[2])
-        assertEquals(listOf("a", "b", "c", "d"), launch.queue.items.map { it.id })
-        assertEquals(2, launch.queue.currentIndex)
-    }
-
-    @Test
     fun aPlaylistEntryListedTwiceStartsAtTheTappedEntry() = runTest {
         val items = listOf(ep("a"), ep("b"), ep("a"), ep("c"))
         val launch = FakeSource(playlist = items).launcher().buildPlaylistQueue(playlist, shuffle = false, startIndex = 2)
         assertEquals(2, launch.queue.currentIndex)
-    }
-
-    @Test
-    fun startItemWithNoMatchFallsBackToHead() = runTest {
-        val launch = FakeSource(playable = listOf(ep("a"), ep("b"))).launcher().buildCollectionQueue(collection, shuffle = false, startItem = ep("missing"))
-        assertEquals(0, launch.queue.currentIndex)
     }
 
     @Test

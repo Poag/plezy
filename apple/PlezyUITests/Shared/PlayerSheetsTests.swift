@@ -1,8 +1,9 @@
 import XCTest
 
 /// The player's controls and each of its menus and sheets, shot over a test server's episode: a `--dev` session signed
-/// in with `PLEZY_SERVER` (`--dev-server`'s `<kind>=<user>:<password>@<url>`) playing `PLEZY_PLAY` (`--dev-play`'s
-/// `<server>:<item>`, percent-encoded so a title's spaces survive the run's environment). Skipped without them.
+/// in to the test server playing `PLEZY_PLAY` (`--dev-play`'s `<server>:<item>`, percent-encoded so a title's spaces
+/// survive the run's environment); what the item lacks, `PLEZY_PLAY_LACKS` names (`subtitles,chapters`), and the rest
+/// of them have to show. Skipped without an item.
 ///
 /// iPhone, iPad and the Mac: the audio and subtitle buttons open native menus listing the track playing, the audio's
 /// with the audio settings after its sync; the options button (`player.more`) a native menu with the speed, version and
@@ -14,36 +15,40 @@ final class PlayerSheetsTests: PlezyUITestCase {
     func testControlsAndSheets() throws {
         try openPlayer()
         trackMenu("player.audio", "audio", sync: "Audio Sync")
-        trackMenu("player.subtitles", "subtitles", sync: "Subtitle Sync")
-        subtitleSearch()
+        if itemHas("subtitles") {
+            trackMenu("player.subtitles", "subtitles", sync: "Subtitle Sync")
+            if itemHas("subtitleSearch") { subtitleSearch() }
+        }
         #if os(iOS)
-        optionsKeepsItsOwnFrame()
+        if itemHas("chapters") { optionsKeepsItsOwnFrame() }
         #endif
         options()
         #if os(tvOS)
-        panel()
+        if itemHas("chapters") || itemHas("queue") { panel() }
         #else
-        listSheet("player.chapters", sheet: "player.chapters.sheet", "chapters")
-        queueSheet(picks: false)
+        if itemHas("chapters") { listSheet("player.chapters", sheet: "player.chapters.sheet", "chapters") }
+        if itemHas("queue") { queueSheet(picks: false) }
         #endif
     }
 
     /// While the server transcodes (the lowest quality), the subtitle menu lists the server's subtitles, and a pick of
-    /// one reopens the video with it: the subtitle button then shows it. `PLEZY_PLAY` an item with a Spanish subtitle
-    /// among several (Codec Many Tracks).
+    /// one reopens the video with it: the subtitle button then shows it. Over Codec Many Tracks, which has a French and
+    /// a Spanish subtitle among several, as an account of the test's own: the server keeps the pick.
     func testTranscodeListsTheServersSubtitles() throws {
         #if os(tvOS)
         throw XCTSkip("the iPhone, iPad and Mac menus")
         #else
-        try openPlayer(settings: ["default_quality_preset=p240_320"])
+        try openPlayer(item: "jellyfin:6df9a90dfad5e1d4913adaedefd517ba", on: newAccount().spec, settings: ["default_quality_preset=p240_320"])
         let listed = Int(state("sourceSubtitles")) ?? 0
         if listed < 3 { fail("the transcode's subtitle menu lists \(listed) of the server's subtitles (Off counted): \(stateReading)") }
+        let shown = { (self.element("player.subtitles").value as? String) ?? "" }
+        // Jellyfin starts a new account with the pick of a deleted one: the language that isn't showing.
+        let language = shown().hasPrefix("Spanish") ? "French" : "Spanish"
         activate("player.subtitles")
         shotOfMenu("transcode subtitles")
-        pick(entry("Spanish", "the transcode's subtitle menu lists the server's Spanish subtitle"))
-        let shown = { (self.element("player.subtitles").value as? String) ?? "" }
-        if !waitUntil(60, every: 2, { self.raiseControls(); return shown().hasPrefix("Spanish") }) {
-            fail("the subtitle button shows '\(shown())' after picking Spanish")
+        pick(entry(language, "the transcode's subtitle menu lists the server's \(language) subtitle"))
+        if !waitUntil(60, every: 2, { self.raiseControls(); return shown().hasPrefix(language) }) {
+            fail("the subtitle button shows '\(shown())' after picking \(language)")
         }
         activate("player.subtitles")
         shotOfMenu("transcode subtitles after the pick")
@@ -108,10 +113,10 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// In German the audio menu's entries keep the German strings' own casing: title case is for English alone.
     func testGermanMenuEntriesKeepTheirCasing() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
-        launchDev(languages: ["de"], arguments: ["--dev-server", server, "--dev-play", play])
+        launchDev(languages: ["de"], arguments: ["--dev-server", Self.testServer, "--dev-play", play])
         require("player.video", timeout: 90, "the player opening on \(play)")
         sleep(8)
         raiseControls()
@@ -135,7 +140,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         _ = element("player.option.fileInfo").waitForNonExistence(timeout: 10)
         // The focus look's animation ends before the shot and the colour reads.
         sleep(2)
-        let field = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        let field = focusedElement
         guard field.exists(within: 10) else { return fail("no field of File Info took focus") }
         shot("file info field focused")
         requireReadable(field, "File Info's first field")
@@ -152,7 +157,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
     #if os(iOS)
     /// On a slow server a quality pick shows the player loading at once, and a second pick made while the first switch
     /// still resolves replaces it: once the new stream is up, the second is the quality checked. Runs with
-    /// `PLEZY_SLOW_SERVER` set, `PLEZY_SERVER` through a proxy that holds each request a few seconds and `PLEZY_PLAY` an
+    /// `PLEZY_SLOW_SERVER` set, `PLEZY_DEV_SERVER` through a proxy that holds each request a few seconds and `PLEZY_PLAY` an
     /// item whose menu offers 240p and 320p (Codec Remux); skipped otherwise, since on a fast server the first switch is
     /// over before the second pick.
     func testAQualityPickedWhileAnotherResolvesReplacesIt() throws {
@@ -208,7 +213,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
     func testQueueOpensWithThePlayingEntryWhole() throws {
         executionTimeAllowance = 600
         let steps = LibrarySteps(test: self)
-        launchDev(arguments: ["--dev-server", try steps.libraryServer(), "--dev-open", "libraries"])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-open", "libraries"])
         require("libraries.screen", timeout: 60, "Libraries")
         steps.pickLibrary("Movies")
         let shuffle = element("libraries.shuffle")
@@ -259,11 +264,11 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// left and its extension in German units.
     func testSleepTimerBannerInGerman() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
         // openPlayer's checks read the English play/pause label: this test opens the player itself.
-        launchDev(languages: ["de"], arguments: ["--dev-server", server, "--dev-play", play])
+        launchDev(languages: ["de"], arguments: ["--dev-server", Self.testServer, "--dev-play", play])
         require("player.video", timeout: 90, "the player opening on \(play)")
         sleep(5)
         raiseControls()
@@ -314,10 +319,70 @@ final class PlayerSheetsTests: PlezyUITestCase {
         #if os(tvOS)
         if focus(on: "player.stillWatching.keepWatching", at: keepWatching.frame) { XCUIRemote.shared.press(.select) }
         #else
-        tap(keepWatching)
+        press(keepWatching)
         #endif
         if !waitUntil(5, { !self.element("player.stillWatching").exists }) { fail("Continue leaves the question up") }
     }
+
+    #if os(iOS)
+    /// The options menu tells the sleep timer's time as it opens, paused since the timer was set, when nothing but the
+    /// time changes: 15 minutes set, 20 s later its entry shows less than that.
+    func testAPausedPlayersMenuTellsTheTimeLeft() throws {
+        try openPlayer()
+        pickOption(label: "Sleep Timer", id: "player.option.sleepTimer", choice: "15 minutes")
+        if !waitUntil(5, { self.minutes(self.state("sleep")) > 0 }) { return fail("picking 15 minutes starts no sleep timer: \(stateReading)") }
+        raiseControls()
+        if transportLabel != "Play" { activate(transport) }
+        // The timer's own time passes; nothing else marks it.
+        sleep(20)
+        // iPhone's submenu opens under its entry, at its head; iPad's opens beside the options, whose entries then leave
+        // the tree: there the entry is read in the options.
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            openOptionsMenu()
+        } else {
+            openOption(label: "Sleep Timer", id: "player.option.sleepTimer")
+        }
+        let entry = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Sleep Timer, '")).firstMatch
+        guard entry.exists(within: 5) else { return fail("the sleep timer's entry shows no time left: \(stateReading)") }
+        let told = minutes(entry.label.replacingOccurrences(of: ",", with: ""))
+        shotOfMenu("sleep timer paused")
+        XCTAssertLessThan(told, 14 * 60 + 50, "the entry's time left (\(entry.label)) is from before the menu opened")
+        dismissMenu()
+    }
+
+    /// A finger that goes up from the timeline scrubs, whichever way it leaves it; from the title over it the same drag
+    /// opens the bottom bar's list (the chapters, else the queue).
+    func testAnUpwardDragFromTheTimelineOpensNoList() throws {
+        try openPlayer()
+        func drag(from start: XCUICoordinate) {
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 6, dy: -140)), withVelocity: .fast, thenHoldForDuration: 0)
+            _ = waitUntil(3) { self.state("menu") != "none" }
+        }
+        raiseControls()
+        drag(from: require("player.scrub", timeout: 5, "the timeline").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)))
+        if state("menu") != "none" { return fail("a drag up from the timeline opened \(state("menu"))") }
+        raiseControls()
+        let bar = require("player.bar.bottom", timeout: 5, "the bottom bar")
+        drag(from: bar.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 40, dy: 12)))
+        if state("menu") == "none" { fail("a drag up from the title opened no list: \(stateReading)") }
+        shot("list by a swipe")
+    }
+    #endif
+
+    #if os(macOS)
+    /// The keypad's Enter over the video does what Return does.
+    func testTheKeypadsEnterIsReturn() throws {
+        try openPlayer()
+        for key in [XCUIKeyboardKey.return, .enter] {
+            // In the credits the first Escape takes down the next episode's offer, the second the controls.
+            app.typeKey(.escape, modifierFlags: [])
+            if !waitUntil(2, { self.state("controls") == "false" }) { app.typeKey(.escape, modifierFlags: []) }
+            if !waitUntil(5, { self.state("controls") == "false" }) { return fail("Escape left the controls up: \(stateReading)") }
+            app.typeKey(key, modifierFlags: [])
+            if !waitUntil(5, { self.state("controls") == "true" }) { return fail("\(key == .enter ? "Enter" : "Return") did nothing: \(stateReading)") }
+        }
+    }
+    #endif
 
     /// The playback info's switch shows its card over the video; with auto-hide (on by default) the card fades with the
     /// controls as they go down and the state says it is hidden, and the switch turns it off. Zoom 150 % from the
@@ -391,7 +456,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         XCUIRemote.shared.press(.right)
         XCUIRemote.shared.press(.select)
         #else
-        tap(require("player.speed.increase", timeout: 5, "Custom opens the custom speed"))
+        press(require("player.speed.increase", timeout: 5, "Custom opens the custom speed"))
         #endif
         if !waitUntil(5, { self.engineSetting("speed") == "1.55" }) { fail("+ from 1.5× plays at \(engineSetting("speed"))") }
         // The Mac reports a text's string as its value, the others as its label.
@@ -437,7 +502,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         guard let custom = optionalEntry("Custom · \(speed)") else { return fail("the speed menu shows no Custom · \(speed)") }
         shotOfMenu("speed menu custom")
         pick(custom)
-        tap(require("player.speed.reset", timeout: 5, "Custom opens the custom speed again"))
+        press(require("player.speed.reset", timeout: 5, "Custom opens the custom speed again"))
         #endif
         if !waitUntil(5, { self.engineSetting("speed") == "1.00" }) { fail("Normal plays at \(engineSetting("speed"))") }
         dismissMenu()
@@ -551,13 +616,13 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// no frame has come (`player.state`'s firstFrame), the loading line over it, for as long as none comes.
     func testSurfaceStaysBlackUntilTheFirstFrame() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
         #if os(iOS)
         if UIDevice.current.userInterfaceIdiom == .phone { turn(to: .landscapeLeft) }
         #endif
-        launchDev(arguments: ["--dev-server", server, "--dev-play", play, "-mpvOption", "vd-lavc-skipframe=all"])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-play", play, "-mpvOption", "vd-lavc-skipframe=all"])
         require("player.video", timeout: 90, "the player opening on \(play)")
         // Past the player's opening transition, and long after a frame would have come.
         sleep(6)
@@ -623,12 +688,12 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// while it is down, and the press pauses the video as it lifts.
     func testAControlHeldPastTheTimerActsAsItLifts() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
         // The player holds landscape on a phone: the device turned to match.
         if UIDevice.current.userInterfaceIdiom == .phone { turn(to: .landscapeLeft) }
-        launchDev(arguments: ["--dev-server", server, "--dev-play", play])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-play", play])
         require("player.video", timeout: 90, "the player opening on \(play)")
         if !waitUntil(30, { self.state("firstFrame") == "true" }) { return fail("no first frame: \(stateReading)") }
         raiseControls()
@@ -776,13 +841,118 @@ final class PlayerSheetsTests: PlezyUITestCase {
         shot("previous focused back on")
     }
 
+    /// Seeking on the timeline with Right into the credits of Second Season Finale (75–90 s), the controls up: the prompt
+    /// button (skip credits, or up next) comes up and focus stays on the timeline, so the next press seeks again (Left,
+    /// out of the credits, the button going); back in, once the controls go down by themselves, the button takes focus.
+    func testPromptButtonLeavesFocusOnTheTimelineWhileTheViewerSeeks() throws {
+        let account = try newAccount()
+        try openPlaying("jellyfin:574dda91cc4c19f4bd706b42897b3deb", on: account.spec, from: 57)
+        XCUIRemote.shared.press(.up)
+        if !waitUntil(3, { self.state("controls") == "true" && self.focusedId == "player.scrub" }) {
+            return fail("Up doesn't bring the controls up on the timeline: \(stateReading)")
+        }
+        let prompt = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["player.skip", "player.upNext"])).firstMatch
+        func seekIntoTheCredits(_ when: String) -> Bool {
+            for _ in 0..<4 where !prompt.exists {
+                guard let before = enginePosition(), before < 75 else { break }
+                XCUIRemote.shared.press(.right)
+                _ = waitUntil(3) { (self.enginePosition() ?? 0) > before + 5 }
+                _ = prompt.exists(within: 1)
+            }
+            guard prompt.exists(within: 3) else {
+                fail("no prompt button in the credits \(when): \(enginePosition() ?? -1) s, \(stateReading)")
+                return false
+            }
+            // The button's focus move comes with the next update.
+            Thread.sleep(forTimeInterval: 1)
+            shot("prompt button \(when)")
+            if focusedId != "player.scrub" {
+                fail("the prompt button coming up \(when) took focus from the timeline: on \(focusedId)")
+                return false
+            }
+            return true
+        }
+        guard seekIntoTheCredits("mid-seek") else { return }
+        guard let inCredits = enginePosition() else { return fail("no engine position: \(stateReading)") }
+        XCUIRemote.shared.press(.left)
+        if !waitUntil(4, { (self.enginePosition() ?? 100) < inCredits - 5 }) {
+            fail("Left on the timeline after the skip button came up seeks nothing: \(enginePosition() ?? -1) s")
+        }
+        if focusedId != "player.scrub" { fail("Left moved focus off the timeline to \(focusedId)") }
+        guard seekIntoTheCredits("seeking back in") else { return }
+        let id = prompt.identifier
+        if !waitUntil(8, { self.state("controls") == "false" && self.focusedId == id }) {
+            fail("the prompt button doesn't take focus once the controls go down: on \(focusedId), \(stateReading)")
+        }
+    }
+
+    /// The audio card open as Maestro Episode 2 plays on into Episode 3 (from 60 s, the card opened before the credits
+    /// count down, so nothing stops it): the card stays, and focus stays on the selected track, as the new episode's
+    /// tracks come.
+    func testAudioCardKeepsFocusOnTheTrackAsTheNextEpisodeStarts() throws {
+        executionTimeAllowance = 300
+        let account = try newAccount()
+        try openPlaying("jellyfin:b18dffe6dedf0bd83157a3f2fa0da3fe", on: account.spec, from: 60)
+        let before = state("item")
+        raiseControls()
+        activate("player.audio")
+        require("player.menu", timeout: 5, "the audio button opens its card")
+        guard waitUntil(3, { self.focusedId.hasPrefix("player.menu.item.") }) else {
+            return fail("the audio card opens with focus on \(focusedId), not a track")
+        }
+        let track = focusedId
+        shot("audio card before the next episode")
+        // Focus and the card's tracks through the change, for the failure message.
+        var trace: [String] = []
+        func look() {
+            let now = "\(focusedId) \(element(track).exists ? "with" : "without") \(track)"
+            if trace.last != now { trace.append(now) }
+        }
+        if !waitUntil(60, { look(); let now = self.state("item"); return !now.isEmpty && now != before }) {
+            return fail("Episode 3 never started: \(stateReading)")
+        }
+        guard waitUntil(20, { look(); return self.element(track).exists }) else {
+            return fail("the audio card lists no \(track) for Episode 3: \(stateReading)")
+        }
+        // Whatever tvOS moves focus to as the tracks go and come, it has moved by now.
+        _ = waitUntil(2) { look(); return false }
+        shot("audio card after the next episode")
+        if !element("player.menu").exists { return fail("the audio card closed as the next episode started") }
+        if focusedId != track { fail("focus moved from \(track) to \(focusedId) as the next episode started: \(trace)") }
+    }
+
+    /// The cast picker opened from the controls' Cast as the video plays, left open past the controls' own timer, then
+    /// closed with Menu: the controls are still up and focus is back on Cast.
+    func testCastPickerGivesFocusBackToCast() throws {
+        try openPlaying()
+        raiseControls()
+        activate("player.cast")
+        require("cast.picker.panel", timeout: 10, "Cast opens the picker")
+        // At a viewer's pace: longer than the controls stay up by themselves.
+        sleep(8)
+        shot("cast picker over the player")
+        XCUIRemote.shared.press(.menu)
+        if !element("cast.picker.panel").waitForNonExistence(timeout: 5) { return fail("Menu doesn't close the picker") }
+        _ = waitUntil(3) { self.focusedId == "player.cast" }
+        shot("cast picker closed")
+        if focusedId != "player.cast" { fail("the picker closing leaves focus on \(focusedId), not Cast: \(stateReading)") }
+    }
+
+    /// Opens the player on `item` of the server `spec` from `seconds` in, and waits for its first frame, playing.
+    private func openPlaying(_ item: String, on spec: String, from seconds: Int) throws {
+        launchDev(arguments: ["--dev-server", spec, "--dev-play", item], playFrom: seconds)
+        require("player.video", timeout: 90, "the player opening on \(item)")
+        if !waitUntil(30, { self.state("firstFrame") == "true" }) { return fail("no first frame: \(stateReading)") }
+        _ = waitUntil(10) { (self.enginePosition() ?? 0) >= Double(seconds) + 1 }
+    }
+
     /// Opens the player on `PLEZY_PLAY` and waits for its first frame, playing.
     private func openPlaying() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
-        launchDev(arguments: ["--dev-server", server, "--dev-play", play])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-play", play])
         require("player.video", timeout: 90, "the player opening on \(play)")
         if !waitUntil(30, { self.state("firstFrame") == "true" }) { return fail("no first frame: \(stateReading)") }
         _ = waitUntil(10) { (self.enginePosition() ?? 0) >= 3 }
@@ -843,10 +1013,10 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// Escape leaves it.
     func testEscapeLeavesThePlayerWhileOpening() throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
-        launchDev(arguments: ["--dev-server", server, "--dev-play", play, "-mpvOption", "vd-lavc-skipframe=all"])
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-play", play, "-mpvOption", "vd-lavc-skipframe=all"])
         require("player.video", timeout: 90, "the player opening on \(play)")
         sleep(3)
         if state("firstFrame") != "false" { return fail("a first frame came with no frame decoded: \(stateReading)") }
@@ -950,12 +1120,20 @@ final class PlayerSheetsTests: PlezyUITestCase {
 
     // MARK: - Steps
 
-    /// Opens the player (with this device's `settings` and the launch's extra `arguments`), waits for the first frame
-    /// and the server's extras (chapters, markers, thumbnails), pauses and shoots the controls.
-    private func openPlayer(settings: [String] = [], arguments: [String] = []) throws {
+    /// Whether the item played has `part`: `PLEZY_PLAY_LACKS` names those it has none of (`subtitles`, `subtitleSearch`
+    /// for a server without one, `versions` for one without other versions or qualities, `fileInfo`, `chapters`,
+    /// `queue`), split at commas.
+    private func itemHas(_ part: String) -> Bool {
+        !(ProcessInfo.processInfo.environment["PLEZY_PLAY_LACKS"] ?? "").split(separator: ",").contains(Substring(part))
+    }
+
+    /// Opens the player on `item`, else on `PLEZY_PLAY`'s, signed in to `server` (with this device's `settings` and the
+    /// launch's extra `arguments`), waits for the first frame and the server's extras (chapters, markers, thumbnails),
+    /// pauses and shoots the controls.
+    private func openPlayer(item: String? = nil, on server: String = testServer, settings: [String] = [], arguments: [String] = []) throws {
         let env = ProcessInfo.processInfo.environment
-        guard let server = env["PLEZY_SERVER"], let play = env["PLEZY_PLAY"]?.removingPercentEncoding else {
-            throw XCTSkip("PLEZY_SERVER and PLEZY_PLAY name the server and the item to play")
+        guard let play = item ?? env["PLEZY_PLAY"]?.removingPercentEncoding else {
+            throw XCTSkip("PLEZY_PLAY names the item to play")
         }
         #if os(iOS)
         // The player holds landscape on a phone: the device turned to match, so the shots come out upright.
@@ -1001,7 +1179,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// Reset takes it back (iOS and macOS).
     private func trackMenu(_ button: String, _ name: String, sync: String) {
         raiseControls()
-        guard element(button).exists(within: 3) else { return }
+        guard element(button).exists(within: 3) else { return fail("no \(button) with the controls up: \(stateReading)") }
         let playing = element(button).value as? String ?? ""
         #if !os(tvOS)
         let lit = videoPatchLuminance()
@@ -1039,7 +1217,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         }
         let before = delay()
         if before.isEmpty { fail("\(sync)'s popover shows no delay") }
-        tap(element("player.delay.increase"))
+        press(element("player.delay.increase"))
         if !waitUntil(3, { delay() != before }) { fail("\(sync)'s + left the delay at \(before)") }
         shot("\(name) sync stepped")
         #if os(iOS)
@@ -1062,7 +1240,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         if seconds() != held { fail("\(sync)'s delay kept moving after + was let go: \(held) → \(seconds())") }
         shot("\(name) sync held")
         #endif
-        tap(element("player.delay.reset"))
+        press(element("player.delay.reset"))
         if !waitUntil(3, { delay() == before }) { fail("\(sync)'s Reset left \(delay())") }
         #endif
         dismissMenu()
@@ -1088,10 +1266,10 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// The subtitle menu's Search Subtitles, where the server offers a search: its sheet (Apple TV: its page).
     private func subtitleSearch() {
         raiseControls()
-        guard element("player.subtitles").exists(within: 3) else { return }
+        guard element("player.subtitles").exists(within: 3) else { return fail("no subtitle button: \(stateReading)") }
         activate("player.subtitles")
         #if os(tvOS)
-        guard element("player.menu.search").exists(within: 3) else { return dismissMenu() }
+        guard element("player.menu.search").exists(within: 3) else { return fail("the subtitle card offers no search") }
         activate("player.menu.search")
         require("player.search.title", timeout: 5, "Search Subtitles opens its page")
         // The search's results load from the network before the shot.
@@ -1099,8 +1277,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         shot("subtitle-search")
         dismissMenu()
         #else
-        guard let search = optionalEntry("Search Subtitles") else { return dismissMenu() }
-        pick(search)
+        pick(entry("Search Subtitles", "the subtitle menu offers Search Subtitles"))
         require("player.search.sheet", timeout: 5, "Search Subtitles opens its sheet")
         // The search's results load from the network before the shot.
         sleep(3)
@@ -1116,13 +1293,16 @@ final class PlayerSheetsTests: PlezyUITestCase {
         #if os(tvOS)
         require("player.menu", timeout: 5, "the options button opens its card")
         shot("options")
-        for (option, name) in [("speed", "speed"), ("versions", "quality"), ("sleepTimer", "sleep timer"), ("fileInfo", "file info")] {
+        for (option, name) in [("speed", "speed"), ("versions", "quality"), ("sleepTimer", "sleep timer"), ("fileInfo", "file info")] where itemHas(option) {
             let id = "player.option.\(option)"
             if !element(id).exists(within: 2) {
                 raiseControls()
                 activate("player.more")
             }
-            guard element(id).exists(within: 3) else { continue }
+            guard element(id).exists(within: 3) else {
+                fail("the options card has no \(option)")
+                continue
+            }
             activate(id)
             // The page's animation and contents settle before the shot.
             sleep(2)
@@ -1135,43 +1315,37 @@ final class PlayerSheetsTests: PlezyUITestCase {
         #else
         shotOfMenu("options")
         dismissMenu()
-        for (label, name) in [("Playback Speed", "speed"), ("Version & Quality", "quality"), ("Sleep Timer", "sleep timer")] {
+        for (option, label, name) in [("speed", "Playback Speed", "speed"), ("versions", "Version & Quality", "quality"), ("sleepTimer", "Sleep Timer", "sleep timer")] where itemHas(option) {
             raiseControls()
             activate("player.more")
-            guard let page = optionalEntry(label) else {
-                dismissMenu()
-                continue
-            }
-            open(page)
+            open(entry(label, "the options menu holds \(label)"))
             // The submenu's opening animation ends before the shot.
             sleep(1)
             shotOfMenu(name)
             dismissMenu()
         }
+        guard itemHas("fileInfo") else { return }
         raiseControls()
         activate("player.more")
-        if let info = optionalEntry("File Info") {
-            pick(info)
-            require("player.fileInfo.sheet", timeout: 5, "File Info opens its sheet")
-            // The sheet's presentation ends before the shot.
-            sleep(2)
-            shot("file info")
-            #if os(iOS)
-            // A path copied says so in a toast at the sheet's bottom edge, not over the fields mid-sheet. (The Mac's copy
-            // would write the host's own pasteboard: there the toast's place is read from the sheet's layout instead.)
-            let path = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'player.fileInfo.path.'")).firstMatch
-            if path.exists(within: 5) {
-                tap(path)
-                let toast = require("player.fileInfo.copied", timeout: 5, "the toast saying the path was copied")
-                shot("file info path copied")
-                let sheet = element("player.fileInfo.sheet").frame
-                XCTAssertGreaterThan(toast.frame.maxY, sheet.maxY - 100, "the copied toast sits at the sheet's bottom edge (toast \(toast.frame), sheet \(sheet))")
-            }
-            #endif
-            closeSheet("player.fileInfo.sheet")
-        } else {
-            dismissMenu()
+        pick(entry("File Info", "the options menu holds File Info"))
+        require("player.fileInfo.sheet", timeout: 5, "File Info opens its sheet")
+        // The sheet's presentation ends before the shot.
+        sleep(2)
+        shot("file info")
+        #if os(iOS)
+        // A path copied says so in a toast at the sheet's bottom edge, not over the fields mid-sheet. (The Mac's copy
+        // would write the host's own pasteboard: there the toast's place is read from the sheet's layout instead.)
+        let path = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'player.fileInfo.path.'")).firstMatch
+        if path.exists(within: 5) {
+            press(path)
+            // Read before the shot, which can outlast the toast.
+            let toast = require("player.fileInfo.copied", timeout: 5, "the toast saying the path was copied").frame
+            shot("file info path copied")
+            let sheet = element("player.fileInfo.sheet").frame
+            XCTAssertGreaterThan(toast.maxY, sheet.maxY - 100, "the copied toast sits at the sheet's bottom edge (toast \(toast), sheet \(sheet))")
         }
+        #endif
+        closeSheet("player.fileInfo.sheet")
         #endif
     }
 
@@ -1182,11 +1356,12 @@ final class PlayerSheetsTests: PlezyUITestCase {
         raiseControls()
         guard focus(on: transport, at: element(transport).frame) else { return fail("the timeline never took focus") }
         XCUIRemote.shared.press(.down)
-        let tabs = ["chapters", "queue"].map { "player.panel.\($0)" }
+        let tabs = ["chapters", "queue"].filter(itemHas).map { "player.panel.\($0)" }
         guard waitUntil(5, { tabs.contains { self.element($0).exists } }) else { return fail("Down from the timeline opens no panel") }
         // The panel's slide-in ends before its tabs are read.
         sleep(1)
         let shown = tabs.filter { element($0).exists }
+        if shown != tabs { fail("the panel's tabs are \(shown), not \(tabs)") }
         for tab in shown {
             guard focusTab(tab, among: shown) else { return fail("\(tab) never took focus: focus on \(focusedId)") }
             _ = element("player.menu.item.0").exists(within: 5)
@@ -1202,29 +1377,24 @@ final class PlayerSheetsTests: PlezyUITestCase {
             // Down from the tab to the chapters' cards, then along to the second.
             XCUIRemote.shared.press(.down)
             let second = "player.menu.item.1"
-            if element(second).exists(within: 2), focus(on: second, at: element(second).frame) {
-                XCUIRemote.shared.press(.select)
-                if !waitUntil(5, { !self.element("player.chapters.panel").exists }) { fail("picking a chapter leaves the panel open") }
-                raiseControls()
-                guard focus(on: transport, at: element(transport).frame) else { return }
-                XCUIRemote.shared.press(.down)
-                _ = element(shown[0]).exists(within: 5)
-                _ = waitUntil(3) { self.element(second).isSelected }
-                // The chapter picked is the current one now (its card selected, its check and bold name).
-                if element(second).exists(within: 3), !element(second).isSelected {
-                    fail("after picking the second chapter it isn't the current one")
-                }
+            guard element(second).exists(within: 2), focus(on: second, at: element(second).frame) else {
+                return fail("the second chapter never took focus: focus on \(focusedId)")
+            }
+            XCUIRemote.shared.press(.select)
+            if !waitUntil(5, { !self.element("player.chapters.panel").exists }) { fail("picking a chapter leaves the panel open") }
+            raiseControls()
+            guard focus(on: transport, at: element(transport).frame) else { return fail("the timeline never took focus after the pick") }
+            XCUIRemote.shared.press(.down)
+            require(shown[0], timeout: 5, "Down from the timeline opens the panel again")
+            // The chapter picked is the current one now (its card selected, its check and bold name).
+            if !waitUntil(5, { self.element(second).exists && self.element(second).isSelected }) {
+                fail("after picking the second chapter it isn't the current one")
             }
         }
         // Up from the tabs closes the panel.
         guard focusTab(shown[0], among: shown) else { return fail("\(shown[0]) never took focus: focus on \(focusedId)") }
         XCUIRemote.shared.press(.up)
         if !waitUntil(5, { !tabs.contains { self.element($0).exists } }) { fail("Up from the panel's tabs leaves it open") }
-    }
-
-    private var focusedId: String {
-        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
-        return (try? focused.snapshot())?.identifier ?? "nothing"
     }
 
     /// Focus onto the panel's tab `tab`: Up from a card to the tab shown, then along the tabs (`shown`, in order).
@@ -1246,11 +1416,14 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// closes it; the second row seeks there and closes it, and the sheet opened again has that row as the current one.
     private func listSheet(_ button: String, sheet: String, _ name: String) {
         raiseControls()
-        guard element(button).exists(within: 3) else { return }
+        guard element(button).exists(within: 3) else { return fail("no \(button) with the controls up: \(stateReading)") }
         activate(button)
         require(sheet, timeout: 5, "\(button) opens its sheet")
         // The sheet's presentation and its scroll to the current row end before the shot and the frame reads.
         sleep(2)
+        #if os(macOS)
+        requireRowsShown(name)
+        #endif
         shot(name)
         let items = rows()
         guard let current = items.firstIndex(where: \.isSelected) else { return fail("the \(name) sheet marks no row as the current one") }
@@ -1263,10 +1436,10 @@ final class PlayerSheetsTests: PlezyUITestCase {
         let row = element("player.menu.item.1")
         raiseControls()
         activate(button)
-        guard element(sheet).exists(within: 5), row.exists(within: 2) else { return }
+        guard element(sheet).exists(within: 5), row.exists(within: 2) else { return fail("\(button) opened again shows no second row") }
         // The sheet's presentation ends before the tap: a tap read mid-slide (iPad's form sheet) lands where the row was.
         sleep(1)
-        tap(row)
+        press(row)
         if !waitUntil(5, { !self.element(sheet).exists }) { fail("picking a row of \(name) leaves its sheet open") }
         raiseControls()
         activate(button)
@@ -1280,12 +1453,15 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// (the title changes) and closes the sheet.
     private func queueSheet(picks: Bool) {
         raiseControls()
-        guard element("player.queue").exists(within: 3) else { return }
+        guard element("player.queue").exists(within: 3) else { return fail("no queue button: \(stateReading)") }
         let before = state("item")
         activate("player.queue")
         require("player.queue.sheet", timeout: 5, "the queue button opens its sheet")
         // The sheet's presentation and its scroll to the current row end before the shot and the frame reads.
         sleep(2)
+        #if os(macOS)
+        requireRowsShown("queue")
+        #endif
         shot("queue")
         let items = rows()
         guard let current = items.firstIndex(where: \.isSelected) else { return fail("the queue marks no item as playing") }
@@ -1293,12 +1469,13 @@ final class PlayerSheetsTests: PlezyUITestCase {
         requireCurrentRowInView(items[current], sheet: "player.queue.sheet", "queue")
         requireEveryRowShownOnIPad(items, sheet: "player.queue.sheet", "queue")
         requireFirstRowNearTop(items, sheet: "player.queue.sheet", "queue")
-        guard picks, current + 1 < items.count else {
+        guard picks else {
             closeSheet("player.queue.sheet")
             if !waitUntil(5, { !self.element("player.queue.sheet").exists }) { fail("Close leaves the queue sheet open") }
             return
         }
-        tap(items[current + 1])
+        guard current + 1 < items.count else { return fail("the queue holds nothing after the item playing") }
+        press(items[current + 1])
         if !waitUntil(5, { !self.element("player.queue.sheet").exists }) { fail("picking a queue item leaves the sheet open") }
         // The playing item as the state has it (`player.state`'s item: the title and the episode line the top bar shows).
         if !waitUntil(30, { let now = self.state("item"); return !now.isEmpty && now != before }) {
@@ -1470,7 +1647,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         }
         fail("no \(id) to tap with the controls up: \(stateReading)")
         #else
-        tap(target)
+        press(target)
         #endif
         #endif
     }
@@ -1501,7 +1678,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
     /// its line first when the two share one, else across, and the other way where a move left focus where it was. One
     /// query a move, for the focused element's identifier and frame.
     private func focus(on id: String, at goal: CGRect) -> Bool {
-        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        let focused = focusedElement
         var last: (id: String, frame: CGRect, move: XCUIRemote.Button)?
         var stuck: Set<XCUIRemote.Button> = []
         var unreported = 0
@@ -1562,12 +1739,12 @@ final class PlayerSheetsTests: PlezyUITestCase {
 
     /// Opens the submenu `entry` of the open menu.
     private func open(_ entry: XCUIElement) {
-        tap(entry)
+        press(entry)
     }
 
     /// Picks the entry `entry` of the open menu, which closes it.
     private func pick(_ entry: XCUIElement) {
-        tap(entry)
+        press(entry)
         // The menu's closing animation ends before the next tap.
         Thread.sleep(forTimeInterval: 0.3)
     }
@@ -1580,39 +1757,13 @@ final class PlayerSheetsTests: PlezyUITestCase {
     }
     #endif
 
-    private func tap(_ element: XCUIElement) {
-        #if os(macOS)
-        element.click()
-        #elseif os(iOS)
-        element.tap()
-        #endif
-    }
-
     // MARK: - The state probe and the options
-
-    /// The player's state probe (`player.state`: `firstFrame=…; performance=…; zoom=…; sleep=…; extend=…; osd=…`).
-    private var stateReading: String {
-        let probe = element("player.state")
-        guard probe.exists else { return "" }
-        if let value = probe.value as? String, !value.isEmpty { return value }
-        return probe.label
-    }
-
-    /// The probe's field `key`.
-    private func state(_ key: String) -> String {
-        stateReading.components(separatedBy: "; ").first { $0.hasPrefix("\(key)=") }.map { String($0.dropFirst(key.count + 1)) } ?? ""
-    }
 
     /// Whether the playback goes on for `seconds` more: the item has that long left (Now Playing's `duration`, less the
     /// position, `player.livePosition`) or has an item after it (Now Playing's `next`). Fails naming the item's numbers
     /// otherwise: the item, not the player, is what doesn't suit the test.
     private func requirePlaysOn(seconds: Int) -> Bool {
         let nowPlaying = require("player.nowPlaying", timeout: 30, "the player's Now Playing probe")
-        // The Mac reports no plain element's value: the probes carry their readings as their labels too.
-        func reading(_ probe: XCUIElement) -> String {
-            if let value = probe.value as? String, !value.isEmpty { return value }
-            return probe.label
-        }
         func field(_ key: String) -> String {
             reading(nowPlaying).components(separatedBy: "; ").first { $0.hasPrefix("\(key)=") }
                 .map { String($0.dropFirst(key.count + 1)) } ?? ""
@@ -1691,7 +1842,7 @@ final class PlayerSheetsTests: PlezyUITestCase {
         #if os(tvOS)
         dismissMenu()
         _ = waitUntil(3) { !self.element("player.menu").exists }
-        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        let focused = focusedElement
         if !element(transport).exists || (try? focused.snapshot()) == nil {
             XCUIRemote.shared.press(.up)
             _ = element("player.more").exists(within: 3)

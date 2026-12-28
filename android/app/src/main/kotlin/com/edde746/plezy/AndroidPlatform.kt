@@ -137,11 +137,7 @@ internal class AndroidPlatform(context: Context, override val downloads: Android
 
     override val appleTv = false
 
-    override val lowEndHardware: Boolean by lazy {
-        val activities = this.context.getSystemService(ActivityManager::class.java)
-        val memory = ActivityManager.MemoryInfo().also(activities::getMemoryInfo)
-        activities.isLowRamDevice || !Process.is64Bit() || memory.totalMem <= LOW_END_MEMORY_BYTES
-    }
+    override val lowEndHardware: Boolean by lazy { artworkDevice.lowEndHardware }
 
     override val automotive: Boolean = this.context.packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)
 
@@ -301,13 +297,15 @@ internal class AndroidPlatform(context: Context, override val downloads: Android
             override val hardwareDecoder = HardwareDecoder.ANDROID
             override val runsAmbientLighting = true
             override val mediaControls: MediaControlsHost = this@AndroidPlatform.mediaControls
-            override val output: PlaybackOutputHost = AndroidPlaybackOutput(context, mpv, { activity?.window }) {
+            override val output: PlaybackOutputHost = AndroidPlaybackOutput(context, mpv, { activity?.window }, restoresBeforeExit = isTelevision) {
                 this@AndroidPlatform.mediaControls.displaySwitching = it
             }
 
             override fun keepDisplayAwake(awake: Boolean) {
                 keepScreenOn = awake
             }
+
+            override fun setHdrSubtitleBrightness(percent: Int) = mpv.setHdrSubtitleBrightness(percent)
 
             override val pictureInPictureStarting: Boolean get() = activityPictureInPicture?.autoEntering == true
         }
@@ -385,7 +383,7 @@ internal class AndroidPlatform(context: Context, override val downloads: Android
      * with no app at all it returns false, and the app shows the link as a QR code for a phone. Anything but an
      * `http`/`https` link is refused ([WebUrl.isWeb]).
      */
-    override fun openUrl(url: String): Boolean {
+    override suspend fun openUrl(url: String): Boolean {
         if (!WebUrl.isWeb(url)) {
             Log.w(TAG) { "Not opening a link with scheme ${WebUrl.scheme(url)}" }
             return false
@@ -411,7 +409,7 @@ internal class AndroidPlatform(context: Context, override val downloads: Android
      * app's own, full screen over the activity, [BrowserMode.EXTERNAL] as [openUrl] does. False with no browser (a
      * Custom Tab) or no system web view.
      */
-    override fun openUrl(url: String, mode: BrowserMode): Boolean {
+    override suspend fun openUrl(url: String, mode: BrowserMode): Boolean {
         if (mode == BrowserMode.EXTERNAL) return openUrl(url)
         if (!WebUrl.isWeb(url)) {
             Log.w(TAG) { "Not opening a link with scheme ${WebUrl.scheme(url)}" }
@@ -577,9 +575,6 @@ internal class AndroidPlatform(context: Context, override val downloads: Android
         /** Where the viewer's imported subtitle fonts are kept, in the app's files. */
         const val IMPORTED_FONTS = "subtitle_fonts"
 
-        /** Total memory at or under which the device counts as low-end: below 3 GB Shield-class devices. */
-        const val LOW_END_MEMORY_BYTES = 2252L * 1024 * 1024
-
         /** The asset folder of the shaders the app ships, by preset (`nvscaler/`, `artcnn/`, `anime4k/`). */
         const val SHADER_ASSETS = "shaders"
 
@@ -603,14 +598,12 @@ internal class AndroidPlatform(context: Context, override val downloads: Android
 internal fun isTelevision(context: Context): Boolean = TvSignals.read(context).isTv
 
 /**
- * The name the user gave the device (Settings → About → Device name, as Cast and Nearby show it), else its Bluetooth
- * name, which usually mirrors it and reads without the Bluetooth permission; null when neither is set.
+ * The name the user gave the device (Settings → About → Device name, as Cast and Nearby show it), which the system
+ * fills in at its first start; null when it is blank. The Bluetooth name that mirrors it can't stand in: reading it
+ * throws from Android 13 on, and on some Android 12 devices.
  */
-private fun assignedDeviceName(context: Context): String? {
-    val name = Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()
-    if (!name.isNullOrEmpty()) return name
-    return Settings.Secure.getString(context.contentResolver, "bluetooth_name")?.trim()?.takeIf { it.isNotEmpty() }
-}
+private fun assignedDeviceName(context: Context): String? =
+    Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)?.trim()?.takeIf { it.isNotEmpty() }
 
 /** A browser is installed (TVs often have none): an app other than Android TV's framework stubs ([isTvStub]) opens [BROWSER_PROBE]. */
 internal fun hasBrowser(context: Context): Boolean =

@@ -1,17 +1,14 @@
 package com.edde746.plezy.playback.queue
 
-import com.edde746.plezy.backend.AudioTrackPreference
-import com.edde746.plezy.backend.SubtitlePreference
-import com.edde746.plezy.backend.TranscodeQualityPreset
 import com.edde746.plezy.jellyfin.JellyfinClient
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.LocalPlayQueue
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
-import com.edde746.plezy.model.MediaVersion
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.SpecialsOrdering
+import com.edde746.plezy.model.buildGlobalKey
 import com.edde746.plezy.model.formatQueueItemSubtitle
 import com.edde746.plezy.model.nextEpisodeSkippingSameFile
 import com.edde746.plezy.model.previousEpisodeSkippingSameFile
@@ -45,41 +42,6 @@ data class AdjacentEpisodes(
     }
 }
 
-/**
- * What moves on with the viewer to the next or previous item: the playing version by its signature (another item
- * lists its versions in its own order), the quality, and the audio and subtitle choices. With
- * `follow_server_track_selections` on, no track choice moves on and the server's selection plays.
- */
-data class EpisodeCarry(
-    val versionSignature: String? = null,
-    val quality: TranscodeQualityPreset? = null,
-    val audio: AudioTrackPreference? = null,
-    val subtitle: SubtitlePreference? = null,
-    val secondarySubtitle: SubtitlePreference? = null,
-) {
-    companion object {
-        /**
-         * The carry from the item playing [versions]'s [versionIndex] at [quality]; [audio], [subtitle] and
-         * [secondarySubtitle] are the session's preferences, dropped when [followServerTrackSelections].
-         */
-        fun of(
-            versions: List<MediaVersion>,
-            versionIndex: Int,
-            quality: TranscodeQualityPreset?,
-            audio: AudioTrackPreference?,
-            subtitle: SubtitlePreference?,
-            secondarySubtitle: SubtitlePreference?,
-            followServerTrackSelections: Boolean,
-        ): EpisodeCarry = EpisodeCarry(
-            versionSignature = versions.getOrNull(versionIndex)?.signature,
-            quality = quality,
-            audio = audio.takeUnless { followServerTrackSelections },
-            subtitle = subtitle.takeUnless { followServerTrackSelections },
-            secondarySubtitle = secondarySubtitle.takeUnless { followServerTrackSelections },
-        )
-    }
-}
-
 /** How far into an item Previous restarts it instead of going to the item before. */
 const val RESTART_BEFORE_PREVIOUS_SECONDS = 3.0
 
@@ -95,12 +57,13 @@ fun shouldRestartBeforePreviousItem(positionSeconds: Double): Boolean = position
  * on Plex, and for Jellyfin and Emby episodes, the series' episodes from
  * [com.edde746.plezy.backend.MediaBackend.fetchClientSideEpisodeQueue] become a local queue anchored at the episode, or
  * starting at it where the server's own client starts its queue there ([JellyfinClient.seriesQueueStartsAtEpisode]).
- * Series lists are cached for the last [SERIES_CACHE_CAPACITY] series.
+ * Series lists are cached for the last [SERIES_CACHE_CAPACITY] series, until the next player opens.
  */
 class EpisodeQueue(
     private val playbackState: PlaybackStateStore,
     private val servers: OnlineServers,
 ) {
+    /** Series' episodes by the series' global key. */
     private val seriesEpisodes = LinkedHashMap<String, List<MediaItem>>()
     private var primedKey: String? = null
 
@@ -165,9 +128,11 @@ class EpisodeQueue(
 
     /**
      * The player opened [item]: the queue's cursor moves to it when the queue holds it; otherwise the queue is cleared
-     * (continue watching, an episode opened directly), so next and previous don't walk a queue the item isn't in.
+     * (continue watching, an episode opened directly), so next and previous don't walk a queue the item isn't in. The
+     * series are read anew: one may have an episode more by now.
      */
     fun onPlayerOpened(item: MediaItem) {
+        seriesEpisodes.clear()
         if (playbackState.isItemInActiveQueue(item)) playbackState.setCurrentItem(item) else playbackState.clearShuffle()
     }
 
@@ -237,7 +202,8 @@ class EpisodeQueue(
         val activeKey = playbackState.shuffleContextKey
         if (playbackState.isQueueActive && activeKey != null && activeKey != seriesId) return QueueHold.FAILED
         val client = servers.client(serverId) ?: return QueueHold.FAILED
-        val episodes = cachedSeries(seriesId) ?: run {
+        val seriesKey = buildGlobalKey(serverId, seriesId)
+        val episodes = cachedSeries(seriesKey) ?: run {
             val fetched = try {
                 client.fetchClientSideEpisodeQueue(seriesId)
             } catch (e: CancellationException) {
@@ -247,7 +213,7 @@ class EpisodeQueue(
                 return QueueHold.FAILED
             }
             if (fetched.isNullOrEmpty()) return QueueHold.FAILED
-            cacheSeries(seriesId, fetched)
+            cacheSeries(seriesKey, fetched)
             fetched
         }
         val anchor = episodes.indexOfFirst { it.id == item.id }
@@ -258,11 +224,11 @@ class EpisodeQueue(
         return QueueHold.ACTIVE
     }
 
-    private fun cachedSeries(seriesId: String): List<MediaItem>? = seriesEpisodes.remove(seriesId)?.also { seriesEpisodes[seriesId] = it }
+    private fun cachedSeries(seriesKey: String): List<MediaItem>? = seriesEpisodes.remove(seriesKey)?.also { seriesEpisodes[seriesKey] = it }
 
-    private fun cacheSeries(seriesId: String, episodes: List<MediaItem>) {
-        seriesEpisodes.remove(seriesId)
-        seriesEpisodes[seriesId] = episodes
+    private fun cacheSeries(seriesKey: String, episodes: List<MediaItem>) {
+        seriesEpisodes.remove(seriesKey)
+        seriesEpisodes[seriesKey] = episodes
         while (seriesEpisodes.size > SERIES_CACHE_CAPACITY) seriesEpisodes.remove(seriesEpisodes.keys.first())
     }
 

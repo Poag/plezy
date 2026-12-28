@@ -6,9 +6,14 @@ import com.edde746.plezy.data.LocalData
 import com.edde746.plezy.data.inMemoryDatabase
 import com.edde746.plezy.downloads.ObservedDriver
 import com.edde746.plezy.input.PlayerCommand
+import com.edde746.plezy.model.BackendKind
+import com.edde746.plezy.model.FormFactor
+import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.playback.session.PlayRequest
 import com.edde746.plezy.presentation.navigation.Route
+import com.edde746.plezy.presentation.player.SleepSetting
 import com.edde746.plezy.profiles.LocalProfile
 import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.settings.AppSettings
@@ -81,6 +86,35 @@ class AppSessionPlayTest {
         app.close()
     }
 
+    /** The sleep timer goes on over a new playback, replaced or opened after leaving; turned off, it stays off. */
+    @Test
+    fun theSleepTimerStartsAgainWithTheNextPlayback() = runTest {
+        val (app, _) = app()
+        app.play(FIRST)
+        runCurrent()
+        assertNotNull(app.player.value).store.dispatch(PlayerCommand.SetSleepTimer(30))
+        app.play(SECOND)
+        runCurrent()
+        val second = assertNotNull(app.player.value).store
+        assertEquals(SleepSetting(30), second.sleepSetting)
+        assertNotNull(second.state.value.sleepTimer, "it counts down")
+
+        second.dispatch(PlayerCommand.SleepAtEndOfVideo)
+        app.navigator.pop(Route.Player)
+        runCurrent()
+        assertNull(app.player.value)
+        app.play(FIRST)
+        runCurrent()
+        val third = assertNotNull(app.player.value).store
+        assertEquals(SleepSetting(minutes = null), third.sleepSetting)
+
+        third.dispatch(PlayerCommand.CancelSleepTimer)
+        app.play(SECOND)
+        runCurrent()
+        assertNull(assertNotNull(app.player.value).store.sleepSetting)
+        app.close()
+    }
+
     @Test
     fun aPlayOfWhatAlreadyPlaysOnlyShowsThePlayer() = runTest {
         val (app, platform) = app()
@@ -118,6 +152,29 @@ class AppSessionPlayTest {
         musicGone.complete(Unit)
         runCurrent()
         assertEquals(1, platform.playbacks.size)
+        app.close()
+    }
+
+    /** Each playback gets the stored brightness as it starts, and a change while it plays; one that ended gets no more. */
+    @Test
+    fun hdrSubtitleBrightnessReachesThePlaybackAsItStartsAndAsItChanges() = runTest {
+        val graph = testGraph()
+        val platform = FakeAppPlatform(hdrSubtitleBrightness = true)
+        val app = AppSession(graph, platform)
+        app.play(FIRST)
+        runCurrent()
+        val first = platform.playbacks.single()
+        assertEquals(listOf(100), first.subtitleBrightness)
+        graph.data.deviceSettings.set(AppSettings.hdrSubtitleBrightness, 50)
+        runCurrent()
+        assertEquals(listOf(100, 50), first.subtitleBrightness)
+
+        app.play(SECOND)
+        runCurrent()
+        graph.data.deviceSettings.set(AppSettings.hdrSubtitleBrightness, 20)
+        runCurrent()
+        assertEquals(listOf(100, 50), first.subtitleBrightness)
+        assertEquals(listOf(50, 20), platform.playbacks[1].subtitleBrightness)
         app.close()
     }
 
@@ -172,6 +229,64 @@ class AppSessionPlayTest {
         assertEquals(listOf(Route.Home), app.navigator.backStack.value)
         assertEquals(1, platform.log.count { it == "1: engine released" })
         assertEquals(0, platform.exits)
+        app.close()
+    }
+
+    private suspend fun TestScope.tvPlayingInASwitchedMode(restored: CompletableDeferred<Unit>): Triple<AppSession, FakeAppPlatform, ActivePlayback> {
+        val platform = FakeAppPlatform(formFactor = FormFactor.TV, exitRestore = restored)
+        val graph = testGraph()
+        graph.data.deviceSettings.set(AppSettings.matchContentFrameRate, true)
+        val app = AppSession(graph, platform)
+        app.play(FIRST)
+        runCurrent()
+        platform.playbacks.single().scripted.report { it.copy(loaded = true, video = VideoInfo(1920, 1080, "hevc", 23.976, DynamicRange.SDR)) }
+        runCurrent()
+        return Triple(app, platform, assertNotNull(app.player.value))
+    }
+
+    @Test
+    fun onATvThePlayerStaysUpPausedWithoutItsVideoUntilTheSwitchedModeIsRestored() = runTest {
+        val restored = CompletableDeferred<Unit>()
+        val (app, platform, active) = tvPlayingInASwitchedMode(restored)
+        active.store.dispatch(PlayerCommand.Close)
+        runCurrent()
+        assertEquals(listOf(Route.Home, Route.Player), app.navigator.backStack.value, "the player stays up")
+        assertTrue(platform.playbacks.single().scripted.state.paused)
+        assertTrue(active.exiting.value)
+        assertEquals(1, platform.log.count { it == "1: display restored before the exit" })
+
+        active.store.dispatch(PlayerCommand.Close)
+        restored.complete(Unit)
+        runCurrent()
+        assertEquals(listOf(Route.Home), app.navigator.backStack.value)
+        assertEquals(1, platform.log.count { it == "1: display restored before the exit" }, "a second close waits with the first")
+        assertEquals(0, platform.log.count { it == "1: display restored" }, "the release restores nothing more")
+        assertEquals(1, platform.log.count { it == "1: engine released" })
+        app.close()
+    }
+
+    @Test
+    fun nothingPlaysAgainWhileThePlayerWaitsForTheDisplayOnItsWayOut() = runTest {
+        val (app, platform, active) = tvPlayingInASwitchedMode(CompletableDeferred())
+        active.store.dispatch(PlayerCommand.Close)
+        runCurrent()
+        active.store.dispatch(PlayerCommand.Play)
+        runCurrent()
+        assertTrue(platform.playbacks.single().scripted.state.paused, "Play")
+        active.store.dispatch(PlayerCommand.TogglePause)
+        runCurrent()
+        assertTrue(platform.playbacks.single().scripted.state.paused, "Play and Pause")
+        app.close()
+    }
+
+    @Test
+    fun aDisplayThatNeverSettlesLetsThePlayerGoAfterFourSeconds() = runTest {
+        val (app, _, active) = tvPlayingInASwitchedMode(CompletableDeferred())
+        active.store.dispatch(PlayerCommand.Close)
+        advanceTimeBy(3_999)
+        assertEquals(listOf(Route.Home, Route.Player), app.navigator.backStack.value)
+        advanceTimeBy(2)
+        assertEquals(listOf(Route.Home), app.navigator.backStack.value)
         app.close()
     }
 
@@ -279,6 +394,69 @@ class AppSessionPlayTest {
     }
 
     @Test
+    fun cancellingAPlayWhileTheRoomStillHoldsTheOneItReplacesLeavesNoEmptyPlayer() = runTest {
+        val (app, platform) = app()
+        val held = Job()
+        app.play(FIRST)
+        runCurrent()
+        app.playbacks.roomRelease = { _, _ -> held }
+        app.play(SECOND)
+        runCurrent()
+        assertNull(app.player.value)
+
+        assertTrue(app.cancelOpening())
+        held.complete()
+        runCurrent()
+        assertEquals(listOf<Route>(Route.Home), app.navigator.backStack.value)
+        assertEquals(1, platform.playbacks.size)
+        assertTrue(platform.playbacks.single().scripted.released)
+        app.playbacks.roomRelease = null
+        app.close()
+    }
+
+    @Test
+    fun aPlayAfterTheClosedPlayerWaitsForItsRoomToLetGoOfIt() = runTest {
+        val (app, platform) = app()
+        val held = Job()
+        app.play(FIRST)
+        runCurrent()
+        app.playbacks.roomRelease = { _, _ -> held }
+        assertNotNull(app.player.value).store.dispatch(PlayerCommand.Close)
+        app.play(SECOND)
+        runCurrent()
+        assertEquals(1, platform.playbacks.size, "two engines never play at once")
+
+        held.complete()
+        runCurrent()
+        assertTrue(platform.playbacks.first().scripted.released)
+        assertEquals(SECOND.url, platform.playbacks.last().scripted.loads.single().url)
+        app.playbacks.roomRelease = null
+        app.close()
+    }
+
+    /** A cast that gives up on its player after another play of the same was asked for. */
+    @Test
+    fun cancellingOnePlayLeavesALaterOneOfTheSameVideoOpening() = runTest {
+        val graph = testGraph()
+        val platform = FakeAppPlatform()
+        val app = AppSession(graph, platform)
+        val teardown = CompletableDeferred<Unit>()
+        graph.playbackCoordinator.registerMusicSession { teardown.await() }
+        val given = PlayRequest.Url(FIRST.url)
+        app.playbacks.play(given)
+        runCurrent()
+        assertTrue(app.cancelOpening())
+        app.playbacks.play(PlayRequest.Url(FIRST.url))
+        runCurrent()
+
+        app.playbacks.cancelOpening(given)
+        teardown.complete(Unit)
+        runCurrent()
+        assertEquals(1, platform.playbacks.size)
+        app.close()
+    }
+
+    @Test
     fun theEndedPlaybacksAreAwaitedWhileTheirWatchTogetherRoomStillHoldsThePlayer() = runTest {
         val (app, platform) = app()
         val held = Job()
@@ -299,6 +477,30 @@ class AppSessionPlayTest {
         runCurrent()
         assertTrue(platform.playbacks.single().scripted.released)
         assertTrue(ended)
+        app.playbacks.roomRelease = null
+        app.close()
+    }
+
+    @Test
+    fun aQuitWhileAPlayWaitsForTheRoomToLetGoOpensNothing() = runTest {
+        val (app, platform) = app()
+        val held = Job()
+        app.playbacks.roomRelease = { _, _ -> held }
+        app.play(FIRST)
+        runCurrent()
+        app.play(SECOND)
+        runCurrent()
+        val quit = backgroundScope.launch { app.playbacks.shutdownVideo() }
+        runCurrent()
+        assertFalse(quit.isCompleted, "the first player still has its room")
+
+        held.complete()
+        runCurrent()
+        assertTrue(quit.isCompleted)
+        assertTrue(platform.playbacks.single().scripted.released, "the waiting play opened no player")
+        app.play(SECOND)
+        runCurrent()
+        assertEquals(1, platform.playbacks.size, "nor does a later one")
         app.playbacks.roomRelease = null
         app.close()
     }
@@ -416,6 +618,20 @@ class AppSessionPlayTest {
     }
 
     @Test
+    fun aCardPlaysOnFromWhereItWasStoppedSinceItsListWasRead() = runTest {
+        val (app, _) = app()
+        val item = MediaItem("42", BackendKind.PLEX, MediaKind.MOVIE, title = "Film", serverId = "server-1", viewOffsetMs = 60_000)
+        app.servers.watchStates.notifyProgress(item, viewOffset = 1_200_000, isNowWatched = false, serverAcknowledged = true)
+        runCurrent()
+
+        app.mediaActions.play(item)
+        runCurrent()
+
+        assertEquals(1_200_000L, (assertNotNull(app.player.value).request as PlayRequest.Item).item?.viewOffsetMs)
+        app.close()
+    }
+
+    @Test
     fun closingEndsThePlaybackOnceAndForAll() = runTest {
         val (app, platform) = app()
         app.play(FIRST)
@@ -495,6 +711,27 @@ class AppSessionPlayTest {
     }
 
     @Test
+    fun aSwitchOnTheSignInStartsEveryScreenButTheSignInsAnew() = runTest {
+        val data = testData()
+        data.profiles.upsert(LocalProfile(id = "profile-a", displayName = "A", createdAt = 0))
+        data.profiles.upsert(LocalProfile(id = "profile-b", displayName = "B", createdAt = 0))
+        ProfileIdentity(data).setActiveProfileId("profile-a")
+        val app = AppSession(testGraph(data), FakeAppPlatform())
+        app.profiles.hydrated.first { it }
+        val released = mutableListOf<Route>()
+        app.navigator.retain(Route.Libraries, "probe", { Any() }) { released += Route.Libraries }
+        app.onboarding.signedOut()
+        app.navigator.retain(Route.SignIn, "probe", { Any() }) { released += Route.SignIn }
+
+        app.profiles.switchProfile(app.profiles.profiles.value.single { it.id == "profile-b" }) { _, _ -> null }
+        app.awaitScreensFor("profile-b")
+
+        assertEquals(listOf<Route>(Route.Libraries), released, "the last profile's libraries go, the sign-in's flow stays")
+        assertEquals(listOf<Route>(Route.SignIn), app.navigator.backStack.value)
+        app.close()
+    }
+
+    @Test
     fun aScreenOpenedOnceTheScreensAreTheNewProfilesStays() = runTest {
         val data = testData()
         val graph = testGraph(data)
@@ -544,7 +781,10 @@ class AppSessionPlayTest {
         val SECOND = PlayRequest.Url("http://h/second.mkv")
         val ITEM = PlayRequest.Item(ServerId("server-1"), "42")
 
-        /** The queries one device setting's write may rerun while a video plays: one per group of settings observed. */
-        const val MAX_SETTINGS_READS = 24
+        /**
+         * The queries one device setting's write may rerun while a video plays: one per group of settings observed. Two
+         * more than upstream's 24: the cloud backup's exported settings and the Watch Together switch each add a group.
+         */
+        const val MAX_SETTINGS_READS = 26
     }
 }

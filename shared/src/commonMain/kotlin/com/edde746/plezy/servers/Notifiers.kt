@@ -29,6 +29,10 @@ interface HierarchicalEvent {
 
     fun affectsAnyOf(ids: Set<String>): Boolean = itemId in ids || parentChain.any { it in ids }
 
+    /** Whether [item] is this event's item or inside it (an episode of its season or show), so goes when it is deleted. */
+    fun isOrHolds(item: MediaItem): Boolean =
+        item.serverId == serverId.value && (item.id == itemId || item.parentId == itemId || item.grandparentId == itemId)
+
     /** [globalKeys] holds this event's own key or one of `"{serverId}:{ancestorId}"`. */
     fun affectsAnyGlobalKey(globalKeys: Set<String>): Boolean =
         globalKey in globalKeys || parentChain.any { buildGlobalKey(serverId, it) in globalKeys }
@@ -166,6 +170,21 @@ data class RemovalEvent(
     val refused: Boolean = false,
 ) : HierarchicalEvent
 
+/**
+ * Follows the removals the user makes, as they go: [drop] takes a removal's items out as it starts, true when some were
+ * listed; one of those that the server refused has [restore] fetch them back.
+ */
+internal suspend fun Flow<RemovalEvent>.followRemovals(drop: (RemovalEvent) -> Boolean, restore: suspend () -> Unit) {
+    val removing = mutableSetOf<RemovalEvent>()
+    collect { event ->
+        if (!event.refused) {
+            if (drop(event)) removing += event
+        } else if (removing.remove(event.copy(refused = false))) {
+            restore()
+        }
+    }
+}
+
 /** The app's removals under way. */
 class RemovalNotifier {
     private val _events = eventFlow<RemovalEvent>()
@@ -216,6 +235,7 @@ class LibraryRefreshNotifier {
     val events: SharedFlow<LibraryRefreshType> = _events.asSharedFlow()
 
     val collectionsChanged: Flow<LibraryRefreshType> get() = events.filter { it == LibraryRefreshType.COLLECTIONS }
+    val playlistsChanged: Flow<LibraryRefreshType> get() = events.filter { it == LibraryRefreshType.PLAYLISTS }
 
     fun notifyCollectionsChanged() {
         _events.tryEmit(LibraryRefreshType.COLLECTIONS)

@@ -31,6 +31,9 @@ struct ArtistScreen: View {
                         ) {
                             MusicActions(onPlay: store.play, onShuffle: store.shuffle, onInstantMix: state.instantMix ? store.instantMix : nil)
                         }
+                        // The whole header, portrait included: Up from the first album, under the portrait, reaches the
+                        // actions.
+                        .shelfFocusSection()
                         .padding(.bottom, 8 * unit)
                     }
                     if state.load == .content {
@@ -48,7 +51,7 @@ struct ArtistScreen: View {
                                 onOpen: { store.open(cardId: $0.id) },
                                 onMenu: { card in
                                     guard let item = store.card(cardId: card.id) else { return }
-                                    app.session.mediaActions.menu.open(item: item, place: store.menuPlace, extras: [], playTrailer: nil, onRow: [])
+                                    app.session.mediaActions.menu.open(item: item, place: store.menuPlace)
                                 }
                             )
                         }

@@ -129,7 +129,7 @@ class PlayerAdapterTest {
         watch.roomRate = 1.5
         start { store.watchPlayer.setRate(1.56) }
         assertEquals(listOf(1.56), engine.speeds)
-        assertEquals(PlayerText.speed(1.5), state.speedLabel, "the nudge doesn't show")
+        assertEquals(1.5, state.customSpeed.speed, "the nudge doesn't show")
     }
 
     @Test
@@ -169,6 +169,55 @@ class PlayerAdapterTest {
         assertEquals(listOf(0.0, 0.0), watch.seeks, "mid-file, Play plays on")
     }
 
+    /** The same rates from the room and from the viewer: only the room's around the speed it already had are corrections. */
+    @Test
+    fun theRoomsCorrectionsAreAnnouncedAndNoOtherSpeed() = playerTest {
+        playing()
+        val watch = FakeWatch(canControl = true, canChangeEpisode = false)
+        store.attachWatch(watch)
+        watch.routesControls = true
+
+        watch.roomRate = 1.25
+        start { store.watchPlayer.setRate(1.25) }
+        assertEquals(emptyList(), speedCorrections, "the room's own speed")
+        start { store.watchPlayer.setRate(1.3) }
+        start { store.watchPlayer.setRate(1.25) }
+        assertEquals(listOf(1, 2), speedCorrections, "a correction and its end")
+
+        dispatch(PlayerCommand.SetSpeed(1.3))
+        assertEquals(listOf(1.25, 1.3, 1.25, 1.3), engine.speeds)
+        assertEquals(listOf(1, 2), speedCorrections, "the viewer's step to the same rate")
+    }
+
+    /**
+     * The room plays the viewer's speed back to the player before it has taken it, its own still the old one: taken, its
+     * corrections go around the viewer's speed; refused, the way back is a change of speed.
+     */
+    @Test
+    fun theViewersSpeedPlayedBackBeforeTheRoomTakesItIsNoCorrection() = playerTest {
+        playing()
+        val watch = FakeWatch(canControl = true, canChangeEpisode = false)
+        store.attachWatch(watch)
+        watch.routesControls = true
+        watch.roomRate = 1.0
+
+        dispatch(PlayerCommand.SetSpeed(1.25))
+        start { store.watchPlayer.setRate(1.25) }
+        assertEquals(1.25, state.customSpeed.speed, "the viewer's speed shows meanwhile")
+        watch.roomRate = 1.25
+        start { store.watchPlayer.setRate(1.3) }
+        start { store.watchPlayer.setRate(1.25) }
+        assertEquals(listOf(1.25, 1.25, 1.3, 1.25), engine.speeds)
+        assertEquals(listOf(2, 3), speedCorrections, "taken: a correction and its end")
+
+        dispatch(PlayerCommand.SetSpeed(2.0))
+        start { store.watchPlayer.setRate(2.0) }
+        start { store.watchPlayer.setRate(1.25) }
+        assertEquals(listOf(2, 3), speedCorrections, "refused: the player goes back to the room's speed")
+        start { store.watchPlayer.setRate(1.2) }
+        assertEquals(listOf(2, 3, 7), speedCorrections, "a correction around it again")
+    }
+
     @Test
     fun inARoomTheRoomsRateAndItsNudgesShowNoSpeedToast() = playerTest {
         playing()
@@ -182,6 +231,6 @@ class PlayerAdapterTest {
         start { store.watchPlayer.setRate(1.5) }
         assertEquals(listOf(1.5, 1.44, 1.5), engine.speeds)
         assertNull(state.osd, "the room's speed is not the viewer's change")
-        assertEquals(PlayerText.speed(1.5), state.speedLabel)
+        assertEquals(1.5, state.customSpeed.speed)
     }
 }

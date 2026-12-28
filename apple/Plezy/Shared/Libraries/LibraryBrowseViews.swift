@@ -18,6 +18,8 @@ struct BrowseTab: View {
     @State private var indexFocused = false
     /// Asks the grid to take focus back on a visible item (Left or Back from the index on Apple TV).
     @State private var gridFocusRequest = 0
+    /// Menu on the index while a reload had no grid to take focus: the next grid takes it, as without the index.
+    @State private var leftIndex = false
     /// The index's letters as last shown: a reload empties the items (and the store's letters with them), and the index
     /// stays through it so focus on it does too.
     @State private var heldLetters: [String] = []
@@ -28,7 +30,6 @@ struct BrowseTab: View {
         let current = observer.state
         let letters = current.alphaLetters.isEmpty && current.load == .loading ? heldLetters : current.alphaLetters
         let index = current.grouping != .folders && !letters.isEmpty
-        let mark = pinned ?? current.currentLetter
         HStack(spacing: 0) {
             Group {
                 if current.load == .error {
@@ -54,8 +55,9 @@ struct BrowseTab: View {
                         sameCards: { ($0 as? BrowseUiState).map { current.hasSameCards(other: $0) } ?? false },
                         forEachCard: { visit in current.forEachCard { index, card in visit(index.intValue, card) } },
                         shape: current.shape,
-                        caption: !(app.appearance.state.tv && app.appearance.state.tvFullCardLayout) || current.captionsAlways,
-                        jump: jump, jumps: browse, claimsFocus: !indexFocused, focusRequest: gridFocusRequest,
+                        // The collection's cards on Apple TV can't be an artist's circle (`PosterCell`).
+                        reusesCells: current.grouping != .artists,
+                        jump: jump, jumps: browse, claimsFocus: !indexFocused || leftIndex, focusRequest: gridFocusRequest,
                         trailingRoom: index ? AlphabetIndex.room(side: sides.trailing) : 0,
                         onLayout: { browse.setLayout(columns: Int32($0), visibleRows: Int32($1)) },
                         onVisible: { browse.visibleRange(first: Int32($0), count: Int32($1)) },
@@ -85,10 +87,12 @@ struct BrowseTab: View {
             // In the grid's trailing margin, as the system's section index: the grid counts its columns on the margin
             // the index sits in. Beside the grid, not over it, so a drag down it never reaches the grid's scrolling.
             if index {
-                AlphabetIndex(
-                    letters: letters, current: mark, rows: { browse.alphaRows(count: Int32($0)) },
-                    focused: $indexFocused, onLetter: pick
-                ) { gridFocusRequest += 1 }
+                BrowseAlphabetIndex(
+                    browse: browse, letters: letters, pinned: pinned ?? current.filterLetter, focused: $indexFocused, onLetter: pick
+                ) {
+                    gridFocusRequest += 1
+                    leftIndex = current.load == .loading
+                }
                     .padding(.trailing, AlphabetIndex.gap(side: sides.trailing))
                     #if os(macOS)
                     // Clear of the window's rounded corner too.
@@ -100,6 +104,7 @@ struct BrowseTab: View {
         // The index's margin is the safe area past the grid's trailing edge.
         .ignoresSafeArea(.container, edges: index ? .trailing : [])
         #endif
+        .onChange(of: indexFocused) { leftIndex = false }
         .onChange(of: current.alphaLetters, initial: true) { _, letters in
             if !letters.isEmpty || current.load != .loading { heldLetters = letters }
         }
@@ -111,10 +116,37 @@ struct BrowseTab: View {
 
     /// A letter of the index: Plex scrolls to its first item, loading its page; Jellyfin and Emby filter (the store).
     private func pick(_ letter: String) {
+        leftIndex = false
         guard let index = browse.selectLetter(letter: letter).map({ Int(truncating: $0) }) else { return }
         browse.ensureIndexLoaded(index: Int32(index))
         jump = GridJump(index: index, serial: (jump?.serial ?? 0) + 1)
         pinned = letter
+    }
+}
+
+/// Browse's alphabet index, marking `pinned` (the letter last jumped to, or the one filtering the list), else Plex's scroll
+/// letter (`LibraryBrowseStore.scrollLetter`), observed here: the letter changing as the grid scrolls redraws the index
+/// alone.
+private struct BrowseAlphabetIndex: View {
+    let browse: LibraryBrowseStore
+    let letters: [String]
+    let pinned: String?
+    @Binding var focused: Bool
+    let onLetter: (String) -> Void
+    let onLeave: () -> Void
+
+    @State private var letter: StoreObserver<String?>?
+
+    var body: some View {
+        let observer = letter ?? StoreObserver(browse.scrollLetter)
+        AlphabetIndex(
+            letters: letters, current: pinned ?? observer.state, rows: { browse.alphaRows(count: Int32($0)) },
+            focused: $focused, onLetter: onLetter, onLeave: onLeave
+        )
+        .task {
+            letter = observer
+            await observer.observe()
+        }
     }
 }
 
@@ -142,7 +174,7 @@ struct PagedTab<Item: AnyObject>: View {
                     sameCards: { ($0 as? PagedGridUiState).map { current.hasSameCards(other: $0) } ?? false },
                     forEachCard: { visit in current.forEachCard { index, card in visit(index.intValue, card) } },
                     shape: current.shape,
-                    caption: !(app.appearance.state.tv && app.appearance.state.tvFullCardLayout) || current.shape == .square,
+                    onRefresh: store.refreshTab,
                     onMissing: { tab.ensureIndexLoaded(index: Int32($0)) },
                     onOpen: { store.open(cardId: $0.id) },
                     onMenu: { store.menu(cardId: $0.id) }
@@ -204,7 +236,8 @@ struct PageErrorBar: View {
 ///
 /// iPhone and iPad: a collection view whose cells host the cards (`CardCollection`), reused as the grid scrolls; it
 /// goes back to its top as the Libraries tab is picked again (`scrollToTopRequests`), and tells the header row while it
-/// is scrolled up under it (`scrolledUnderTop`). Elsewhere a lazy grid in a scroll view.
+/// is scrolled up under it (`scrolledUnderTop`). Apple TV with `reusesCells`: its grid of cards is that collection too,
+/// whose focus is UIKit's (`CardCollectionModel.focused`). Elsewhere a lazy grid in a scroll view.
 struct LibraryPagedGrid: View {
     let app: AppModel
     let total: Int
@@ -213,7 +246,8 @@ struct LibraryPagedGrid: View {
     let sameCards: (AnyObject) -> Bool
     let forEachCard: (@escaping (Int, MediaCardUi) -> Void) -> Void
     let shape: CardShape_
-    var caption = true
+    /// Apple TV: the grid of cards is a `CardCollection`.
+    var reusesCells = false
     var jump: GridJump?
     var jumps: LibraryBrowseStore?
     var claimsFocus = true
@@ -223,6 +257,8 @@ struct LibraryPagedGrid: View {
     var onVisible: (Int, Int) -> Void = { _, _ in }
     var onScrolling: (Bool) -> Void = { _ in }
     var onMove: () -> Void = {}
+    /// iPhone and iPad: pulling the grid down (`CardCollection.onRefresh`).
+    var onRefresh: (() -> Void)?
     let onMissing: (Int) -> Void
     let onOpen: (MediaCardUi) -> Void
     let onMenu: (MediaCardUi) -> Void
@@ -230,13 +266,15 @@ struct LibraryPagedGrid: View {
     @Environment(\.dimens) private var dimens
     @Environment(\.screenSides) private var sides
     @Environment(\.libraryTabActive) private var active
-    #if os(iOS)
-    @Environment(\.scrollToTopRequests) private var scrollToTopRequests
-    @Environment(\.scrolledUnderTop) private var scrolledUnderTop
+    #if !os(macOS)
     @State private var collection = CardCollectionModel()
     /// A grid card's height at the grid's width: its artwork and caption, measured on a blank card, which keeps the
     /// same room.
     @State private var cardHeight: CGFloat = 0
+    #endif
+    #if os(iOS)
+    @Environment(\.scrollToTopRequests) private var scrollToTopRequests
+    @Environment(\.scrolledUnderTop) private var scrolledUnderTop
     #else
     @Environment(\.displayScale) private var displayScale
     @Environment(\.tabBarHoldsFocus) private var tabBarHoldsFocus
@@ -252,33 +290,57 @@ struct LibraryPagedGrid: View {
     #if os(tvOS)
     /// The card a press opened a screen from, by its index and its item's id: back on top, focus goes back there.
     @State private var openedFrom: (index: Int, id: String)?
+    /// `cellFocus` while a card of the collection has focus (`reusesCells`).
+    private static let collectionFocus = "collection"
+    /// The collection is scrolled down from its top.
+    @State private var collectionScrolled = false
     #endif
 
-    #if os(iOS)
-    var body: some View {
+    #if !os(macOS)
+    /// The grid or the list as a `CardCollection`.
+    private func collectionGrid(list: Bool) -> some View {
         let appearance = app.appearance.state
-        let list = appearance.viewMode == .list
-        GeometryReader { proxy in
+        #if os(tvOS)
+        // The grid's own container has it.
+        let identifier: String? = nil
+        let underTop: ((Bool) -> Void)? = { collectionScrolled = $0 }
+        let onOpen: (MediaCardUi) -> Void = { card in
+            if let index = collection.index(of: card.id) { open(card, at: index) }
+        }
+        // Asked again until a menu or a question over the grid has gone.
+        let moveFocus: ((String) -> Void)? = { next in
+            Task { await FocusRestore.restore(focus, to: next, hold: 1, replacing: true) }
+        }
+        #else
+        let identifier: String? = "libraries.grid"
+        let underTop = scrolledUnderTop?.report
+        let moveFocus: ((String) -> Void)? = nil
+        #endif
+        return GeometryReader { proxy in
             let layout = dimens.grid(width: proxy.size.width + trailingRoom - sides.horizontal, shape: shape, appearance: appearance)
-            let height = caption ? cardHeight : layout.cell / CGFloat(shape.aspect)
             let rows = max(1, Int(proxy.size.height / max(layout.cell / CGFloat(shape.aspect) + layout.spacing, 1)))
+            let outside = proxy.safeAreaInsets
             ZStack(alignment: .topLeading) {
-                if !list && caption {
+                if !list {
                     BlankCard(shape: shape, width: layout.cell)
                         .gridCards(layout)
                         .fixedSize()
                         .hidden()
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
                 }
-                if list || height > 0 {
+                if list || cardHeight > 0 {
                     CardCollection(
                         model: collection, total: total, card: card, cardsToken: cardsToken, sameCards: sameCards,
-                        forEachCard: forEachCard, shape: shape, caption: caption, list: list,
-                        density: appearance.libraryDensity, cells: layout, cardHeight: height,
-                        margins: EdgeInsets(top: dimens.focusRoom + 4, leading: sides.leading, bottom: dimens.focusRoom + 4, trailing: sides.trailing - trailingRoom),
-                        safeArea: proxy.safeAreaInsets, active: active, tv: appearance.tv, visualEffects: appearance.visualEffects,
-                        onVisible: onVisible, onScrolling: onScrolling, onMove: onMove, onScrolledUnderTop: scrolledUnderTop?.report,
-                        onMissing: onMissing, onOpen: onOpen, onMenu: onMenu, identifier: "libraries.grid"
+                        forEachCard: forEachCard, shape: shape, list: list,
+                        density: appearance.libraryDensity, cells: layout, cardHeight: cardHeight,
+                        margins: EdgeInsets(
+                            top: dimens.focusRoom + 4, leading: sides.leading,
+                            bottom: dimens.focusRoom + 4, trailing: sides.trailing - trailingRoom
+                        ),
+                        safeArea: outside, active: active, tv: appearance.tv, visualEffects: appearance.visualEffects,
+                        onVisible: onVisible, onScrolling: onScrolling, onMove: onMove, onScrolledUnderTop: underTop,
+                        onMissing: onMissing, onOpen: onOpen, onMenu: onMenu, identifier: identifier,
+                        onRefresh: onRefresh, onFocus: moveFocus
                     )
                     // Up and down under the bars, as a scroll view reaches, its items starting below them.
                     .ignoresSafeArea(.container, edges: .vertical)
@@ -289,20 +351,26 @@ struct LibraryPagedGrid: View {
         .onChange(of: jump) { _, jump in
             if let jump { collection.scroll(to: jump.index, animated: true) }
         }
-        .onChange(of: scrollToTopRequests) {
-            if active { collection.scrollToTop() }
-        }
         .task(id: jumps.map { ObjectIdentifier($0) }) {
             guard let jumps else { return }
             for await index in jumps.jumps { collection.scroll(to: Int(truncating: index), animated: false) }
         }
         .onDisappear { collection.stop() }
     }
-    #else
+    #endif
+
+    #if os(iOS)
     var body: some View {
+        collectionGrid(list: app.appearance.state.viewMode == .list)
+            .onChange(of: scrollToTopRequests) {
+                if active { collection.scrollToTop() }
+            }
+    }
+    #else
+    /// The grid or the list as a lazy grid in a scroll view.
+    private func lazyGrid(list: Bool) -> some View {
         let appearance = app.appearance.state
-        let list = appearance.viewMode == .list
-        GeometryReader { proxy in
+        return GeometryReader { proxy in
             let layout = dimens.grid(width: proxy.size.width + trailingRoom - sides.horizontal, shape: shape, appearance: appearance)
             ScrollViewReader { scroller in
                 ScrollView(.vertical) {
@@ -324,7 +392,7 @@ struct LibraryPagedGrid: View {
                     guard let jump else { return }
                     jumpGeneration += 1
                     let generation = jumpGeneration
-                    withAnimation(.easeInOut(duration: 0.3)) { scroller.scrollTo(key(jump.index), anchor: .top) }
+                    withAnimation(.easeInOut(duration: 0.3)) { scroller.scrollTo(key(jump.index, card(jump.index)), anchor: .top) }
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(300))
                         if generation == jumpGeneration { settled = jump }
@@ -333,36 +401,73 @@ struct LibraryPagedGrid: View {
                 // An animated scroll across a lazy grid can stop short of rows it hadn't laid out, and the target's page
                 // may have loaded meanwhile (its cell's id with it): the newest jump ends exactly on its row.
                 .onChange(of: settled) { _, jump in
-                    if let jump { scroller.scrollTo(key(jump.index), anchor: .top) }
+                    if let jump { scroller.scrollTo(key(jump.index, card(jump.index)), anchor: .top) }
                 }
                 .task(id: jumps.map { ObjectIdentifier($0) }) {
                     guard let jumps else { return }
-                    for await index in jumps.jumps { scroller.scrollTo(key(Int(truncating: index)), anchor: .top) }
+                    for await index in jumps.jumps {
+                        let index = Int(truncating: index)
+                        scroller.scrollTo(key(index, card(index)), anchor: .top)
+                    }
                 }
             }
-            .onAppear {
-                let rows = max(1, Int(proxy.size.height / max(layout.cell / CGFloat(shape.aspect) + layout.spacing, 1)))
-                onLayout(list ? 1 : layout.columns, rows)
+            .onChange(of: [list ? 1 : layout.columns, max(1, Int(proxy.size.height / max(layout.cell / CGFloat(shape.aspect) + layout.spacing, 1)))], initial: true) { _, layout in onLayout(layout[0], layout[1]) }
+        }
+    }
+
+    #if os(tvOS)
+    /// The grid of cards is a `CardCollection`.
+    private var collects: Bool { reusesCells && app.appearance.state.viewMode != .list }
+
+    /// What has focus among the cards: the collection's cells hold UIKit's, which SwiftUI moves into the collection.
+    private var focus: Binding<String?> {
+        collects
+            ? Binding(get: { collection.focused }, set: { if let id = $0, collection.focus(id) { cellFocus = Self.collectionFocus } })
+            : Binding($cellFocus)
+    }
+    #endif
+
+    var body: some View {
+        let list = app.appearance.state.viewMode == .list
+        Group {
+            #if os(tvOS)
+            if collects {
+                collectionGrid(list: false)
+                    .focused($cellFocus, equals: Self.collectionFocus)
+                    .background {
+                        ScrollStandIn(scrolled: collectionScrolled) { collection.backToTop() }
+                    }
+            } else {
+                lazyGrid(list: list)
             }
+            #else
+            lazyGrid(list: list)
+            #endif
         }
         // Down from the header row lands on the grid.
         .shelfFocusSection()
         #if os(tvOS)
+        .returnsFocus($cellFocus)
         // Focus enters on the first item once it loads, unless a controller's shoulder button put it on the view menu.
         .task(id: "\(card(0) != nil)|\(claimsFocus)|\(active)|\(tabBarHoldsFocus)") {
             guard !list, claimsFocus, active, !tabBarHoldsFocus, let first = card(0) else { return }
-            await FocusRestore.restore($cellFocus, to: first.id, hold: 1)
+            await FocusRestore.restore(focus, to: first.id, hold: 1)
         }
+        .sidebarPickFocus(focus, first: card(0)?.id, active: claimsFocus && active && !tabBarHoldsFocus)
         // Back from the screen a card opened, focus goes back onto that card while it is still in its place, wherever the
         // focus engine put it first (it can lose the card and land on the grid's first), unless the user moves it.
         .task(id: app.backStack.last is RouteLibraries) {
             guard app.backStack.last is RouteLibraries, let back = openedFrom else { return }
             openedFrom = nil
             guard card(back.index)?.id == back.id else { return }
-            await FocusRestore.restore($cellFocus, to: back.id, hold: 1, replacing: true)
+            await FocusRestore.restore(focus, to: back.id, hold: 1, replacing: true)
         }
         .onChange(of: focusRequest) {
-            if let first = shown.indices.min(), let item = card(first) { cellFocus = item.id }
+            if collects {
+                if collection.focusShown() { cellFocus = Self.collectionFocus }
+            } else if let first = shown.indices.min(), let item = card(first) {
+                cellFocus = item.id
+            }
         }
         .onChange(of: cellFocus) { old, new in
             if old != nil, new != nil { onMove() }
@@ -372,8 +477,8 @@ struct LibraryPagedGrid: View {
         .accessibilityIdentifier("libraries.grid")
     }
 
-    /// The cell at `index`'s identity: its card's id, or its slot while it isn't loaded.
-    private func key(_ index: Int) -> String { card(index)?.id ?? "slot.\(index)" }
+    /// The cell at `index`'s identity: its card's (`item`) id, or its slot while it isn't loaded.
+    private func key(_ index: Int, _ item: MediaCardUi?) -> String { item?.id ?? "slot.\(index)" }
 
     @ViewBuilder
     private func cells(layout: GridCells, list: Bool) -> some View {
@@ -386,9 +491,12 @@ struct LibraryPagedGrid: View {
                             card: item, shape: shape, density: app.appearance.state.libraryDensity,
                             onOpen: { onOpen(item) }, onMenu: { onMenu(item) }
                         )
+                        #if os(tvOS)
+                        .focused($cellFocus, equals: item.id)
+                        #endif
                     } else {
                         PosterCard(
-                            card: item, shape: shape, width: layout.cell, caption: caption,
+                            card: item, shape: shape, width: layout.cell,
                             focus: CardFocus(binding: $cellFocus, key: item.id), onOpen: { open(item, at: index) }, onMenu: { onMenu(item) }
                         )
                     }
@@ -397,7 +505,7 @@ struct LibraryPagedGrid: View {
                         .onAppear { onMissing(index) }
                 }
             }
-            .id(key(index))
+            .id(key(index, item))
             // A live refetch put another item in the focused cell, whose view goes with its id: focus follows the item
             // to where it went, if shown, once the system has let go of the cell.
             .onChange(of: item?.id) { old, _ in
@@ -434,9 +542,14 @@ struct LibraryPagedGrid: View {
     /// there, those not asked for as the last cell showed.
     private func prefetch(first: Int, last: Int, layout: GridCells, list: Bool) {
         guard !list else { return }
-        let loaded = (first..<min(total, last + 1 + layout.columns * 2)).filter { card($0) != nil }
-        let artworks = loaded.filter { !shown.prefetched.contains($0) }.compactMap { card($0)?.artwork }
-        shown.prefetched = Set(loaded)
+        var loaded = Set<Int>()
+        var artworks: [Artwork] = []
+        for index in first..<min(total, last + 1 + layout.columns * 2) {
+            guard let card = card(index) else { continue }
+            loaded.insert(index)
+            if !shown.prefetched.contains(index), let artwork = card.artwork { artworks.append(artwork) }
+        }
+        shown.prefetched = loaded
         guard !artworks.isEmpty else { return }
         let appearance = app.appearance.state
         ArtworkPrefetch.start(
@@ -462,9 +575,38 @@ struct GridJump: Equatable {
 }
 
 #if os(tvOS)
+/// An empty scroll view scrolled as a collection view over it is. The tab view watches SwiftUI's scroll views alone:
+/// while the page's is scrolled it hides its collapsed label, Up with nothing to go to (from the alphabet index) doesn't
+/// open the sidebar, and the remote's Menu first scrolls it back to its top (`onBackToTop`).
+private struct ScrollStandIn: View {
+    let scrolled: Bool
+    let onBackToTop: () -> Void
+
+    /// How far down it scrolls.
+    private static let offset: CGFloat = 400
+
+    @State private var position = ScrollPosition(edge: .top)
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView(.vertical) {
+                Color.clear.frame(height: proxy.size.height * 3)
+            }
+            .scrollIndicators(.hidden)
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y >= Self.offset } action: { was, down in
+                if was, !down, scrolled { onBackToTop() }
+            }
+        }
+        .onChange(of: scrolled) { withAnimation { position.scrollTo(y: scrolled ? Self.offset : 0) } }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Where Down goes from the item at `index` of a grid of `columns` across `total` items when the last row is too short to
 /// have an item under it: the last item. Nil when there is one under it, or no row below.
-private func shortRowTarget(from index: Int, columns: Int, total: Int) -> Int? {
+func shortRowTarget(from index: Int, columns: Int, total: Int) -> Int? {
     guard columns > 1, index + columns >= total, index / columns < (total - 1) / columns else { return nil }
     return total - 1
 }
@@ -631,6 +773,12 @@ struct AlphabetIndex: View {
         .onMoveCommand { direction in
             switch direction {
             case .up, .down:
+                // The index sits past the page's frame, where the focus engine moves no focus between its letters: a
+                // press moves it a letter.
+                if let letter = focus, let index = letters.firstIndex(of: letter) {
+                    let next = index + (direction == .down ? 1 : -1)
+                    if letters.indices.contains(next) { focus = letters[next] }
+                }
                 settle?.cancel()
                 settle = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(150))
@@ -796,6 +944,7 @@ private struct FolderTreeList: View {
     let onRetry: () -> Void
 
     @Environment(\.screenSides) private var sides
+    @FocusState private var rowFocus: String?
 
     var body: some View {
         if let tree = state.folders {
@@ -815,6 +964,7 @@ private struct FolderTreeList: View {
                                 .mediaMenuTrigger(row.folder ? nil : { store.menu(cardId: row.id) }, item: row)
                                 .accessibilityValue(row.folder || row.expandable ? (row.expanded ? T.shared.common.expanded : T.shared.common.collapsed) : "")
                                 .accessibilityIdentifier("libraries.folder.\(row.title)")
+                                .focused($rowFocus, equals: row.id)
                                 .padding(.leading, CGFloat(row.depth) * 24)
                         }
                     }
@@ -823,6 +973,10 @@ private struct FolderTreeList: View {
                     .scrollsBackToTop()
                 }
                 .refreshable { store.refreshTab() }
+                #if os(tvOS)
+                // Picked in the sidebar: focus onto the first folder.
+                .sidebarPickFocus($rowFocus, first: tree.rows.first?.id, active: true)
+                #endif
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("libraries.folders")
             }
@@ -864,7 +1018,7 @@ private struct FolderRowLabel: View {
                 .foregroundStyle(.secondary)
             }
             if row.folder {
-                Image(systemName: "folder.fill").foregroundStyle(Palette.primary)
+                Image(systemName: "folder.fill").accentForeground()
                 Text(row.title).font(.body.weight(.medium)).lineLimit(1)
             } else {
                 RemoteImage(artwork: row.thumb) { failed in
@@ -881,7 +1035,7 @@ private struct FolderRowLabel: View {
                 }
             }
             Spacer(minLength: 0)
-            if row.watched { Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.primary) }
+            if row.watched { Image(systemName: "checkmark.circle.fill").accentForeground() }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, row.folder ? 10 : 6)
@@ -939,6 +1093,9 @@ struct GenresTab: View {
             }
         }
         .shelfFocusSection()
+        #if os(tvOS)
+        .returnsFocus($tileFocus)
+        #endif
         .task {
             state = observer
             await observer.observe()

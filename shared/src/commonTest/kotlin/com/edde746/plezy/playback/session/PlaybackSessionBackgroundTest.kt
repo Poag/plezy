@@ -60,6 +60,23 @@ class PlaybackSessionBackgroundTest {
     }
 
     @Test
+    fun `a server back online opens no video in the background`() = runTest {
+        with(rig()) {
+            play(movie())
+            open(600.0)
+            at(200.0)
+            engine.report { it.copy(buffering = true, paused = true) }
+            idle()
+            session.suspendInBackground()
+            serverStatus.emit(mapOf(backend.serverId to false))
+            idle()
+            serverStatus.emit(mapOf(backend.serverId to true))
+            idle()
+            assertEquals(1, engine.loads.size)
+        }
+    }
+
+    @Test
     fun `a stopped report that doesnt land is sent again every ten seconds five times`() = runTest {
         with(rig()) {
             play(movie())
@@ -69,11 +86,11 @@ class PlaybackSessionBackgroundTest {
             backend.refuseReports = { kind -> refused().takeIf { kind == ReportKind.STOPPED } }
             session.suspendInBackground()
             idle()
-            assertEquals(1, backend.attempts.count { it == ReportKind.STOPPED })
+            assertEquals(1, backend.attempts.count { it.kind == ReportKind.STOPPED })
             elapse(PlaybackProgressTracker.STOP_REPORT_RETRY_DELAY * 2)
-            assertEquals(3, backend.attempts.count { it == ReportKind.STOPPED })
+            assertEquals(3, backend.attempts.count { it.kind == ReportKind.STOPPED })
             elapse(PlaybackProgressTracker.STOP_REPORT_RETRY_DELAY * 10)
-            assertEquals(1 + PlaybackProgressTracker.STOP_REPORT_MAX_RETRIES, backend.attempts.count { it == ReportKind.STOPPED })
+            assertEquals(1 + PlaybackProgressTracker.STOP_REPORT_MAX_RETRIES, backend.attempts.count { it.kind == ReportKind.STOPPED })
         }
     }
 
@@ -89,10 +106,10 @@ class PlaybackSessionBackgroundTest {
             idle()
             backend.refuseReports = { null }
             elapse(PlaybackProgressTracker.STOP_REPORT_RETRY_DELAY)
-            assertEquals(2, backend.attempts.count { it == ReportKind.STOPPED })
+            assertEquals(2, backend.attempts.count { it.kind == ReportKind.STOPPED })
             assertEquals("stopped", backend.states.last())
             elapse(PlaybackProgressTracker.STOP_REPORT_RETRY_DELAY * 5)
-            assertEquals(2, backend.attempts.count { it == ReportKind.STOPPED }, "delivered: no more")
+            assertEquals(2, backend.attempts.count { it.kind == ReportKind.STOPPED }, "delivered: no more")
         }
     }
 
@@ -129,6 +146,25 @@ class PlaybackSessionBackgroundTest {
             assertTrue(engine.state.paused)
             assertNull(session.info.value.failure)
             assertNull(session.info.value.notice, "no error shows")
+        }
+    }
+
+    @Test
+    fun `back from the background a subtitle burned into the video still is`() = runTest {
+        with(subtitleRig(transcoding = true, burned = true)) {
+            play(movie())
+            open(600.0)
+            idle()
+            assertEquals(11, shownSourceSubtitle())
+            session.suspendInBackground()
+            idle()
+
+            backgroundScope.async { session.restoreAfterBackground() }
+            runCurrent()
+            open(600.0)
+            idle()
+            assertEquals(2, engine.loads.size)
+            assertEquals(11, shownSourceSubtitle())
         }
     }
 

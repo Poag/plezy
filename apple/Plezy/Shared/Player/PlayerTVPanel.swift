@@ -5,18 +5,17 @@ import PlezyKit
 /// The Apple TV's panels, where the system player (AVKit) puts their equivalents. A menu (Subtitles, Audio, Options)
 /// opens as AVKit's transport-bar menus do: a glass card above its button, its trailing edge on the button's
 /// (`PlayerOverlay` places it), the menu's name at its top, then its rows (a check on the current one), and in the track
-/// menus More subtitles, Search subtitles and the delay after a divider, the audio menu's settings after its delay (as
+/// menus Search subtitles and the delay after a divider, the audio menu's settings after its delay (as
 /// the options list theirs: a page opens in place, Menu goes back to the audio). A track takes effect and closes the
 /// menu, as a pick from a menu does; a held Select on a subtitle row shows that track as the second subtitle, or removes
-/// it, and the menu stays open, the second's row carrying the "2" badge (`PlayerMenuContent.Entry.hold`). More subtitles
-/// opens its languages in place, a language its subtitles (a pick adds the subtitle, selects it and closes the menu;
-/// Menu goes back a page); the subtitle search, a delay opens in place. The Options menu (Settings) lists the player's
+/// it, and the menu stays open, the second's row carrying the "2" badge (`PlayerMenuContent.Entry.hold`). The
+/// subtitle search and a delay open in place. The Options menu (Settings) lists the player's
 /// options, the diagnostic and development ones last under Advanced: an option with a page opens its choices beside the
 /// options, to their left, as a tvOS context menu's submenu opens, the options staying with its row marked (a pick
 /// closes the menu, Menu goes back to the options: the version and quality in two groups, the sleep timer under its
 /// banner); the file info opens in place; a switch flips where it is (the playback info's among them); watch together's
 /// row opens the room panel in place (`WatchTVSessionPanel`; Menu closes the menu from there). The audio settings'
-/// pages, More subtitles and a language's subtitles open beside their list the same way.
+/// pages open beside their list the same way.
 ///
 /// The chapters and the queue open as AVKit's info panel: their tabs over a glass card across the bottom (their
 /// thumbnails in a row, the current one first in view), the transport bar out of the way (`TVControls` hides). Down from
@@ -217,8 +216,7 @@ private struct MenuCard: View {
             }
         case .sleepTimer:
             let entries = PlayerMenuContent(.sleepTimer, state: state, store: store).entries
-            let stopAt = entries.filter { !($0.command is PlayerCommandSetSleepTimer) }
-            let durations = entries.filter { $0.command is PlayerCommandSetSleepTimer }
+            let (stopAt, durations) = PlayerMenuContent.sleepGroups(entries)
             rows {
                 if let banner = state.sleepTimer {
                     Text(banner.text)
@@ -257,15 +255,8 @@ private struct MenuCard: View {
             let content = PlayerMenuContent(menu, state: state, store: store)
             rows {
                 choiceRows(content.entries, offset: 0)
-                if content.more != nil || content.search || content.delay != nil {
+                if content.search || content.delay != nil {
                     Divider().padding(.vertical, 8)
-                }
-                if let more = content.more {
-                    PanelRow(label: InterfaceLocale.shared.menuTitle(text: T.shared.player.menu.moreSubtitles), detail: nil, value: more, symbol: "plus.bubble", selected: false, opened: opened == .moreSubtitles) {
-                        store.dispatch(command: PlayerCommandOpenMenu(menu: .moreSubtitles))
-                    }
-                    .focused(focus, equals: .moreSubtitles, unless: backdrop)
-                    .accessibilityIdentifier("player.menu.more")
                 }
                 if content.search {
                     PanelRow(label: InterfaceLocale.shared.menuTitle(text: T.shared.videoControls.searchSubtitles), detail: nil, symbol: "magnifyingglass", chevron: false, selected: false) {
@@ -400,15 +391,13 @@ private struct MenuCard: View {
             PanelRow(
                 label: entry.label,
                 detail: entry.detail,
-                value: entry.value ?? (entry.command is PlayerCommandOpenMenu ? "" : nil),
+                value: entry.command is PlayerCommandOpenMenu ? "" : nil,
                 selected: entry.selected,
                 second: entry.second,
                 hold: entry.hold,
                 opened: opened != nil && (entry.command as? PlayerCommandOpenMenu)?.menu == opened,
                 action: entry.perform
             )
-            .disabled(!entry.enabled)
-            .opacity(backdrop && !entry.enabled ? PanelRowStyle.dimmed : 1)
             .focused(focus, equals: .menuItem(offset + index), unless: backdrop)
             .accessibilityIdentifier("player.menu.\(backdrop ? "parent." : "")item.\(offset + index)")
         }
@@ -476,7 +465,7 @@ private struct PanelItems: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 40) {
                     ForEach(Array(items.enumerated()), id: \.offset) { index, item in
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: PosterCard.titleGap(12, artworkHeight: Self.thumbnail.height)) {
                             Button { pick(index) } label: {
                                 RemoteImage(url: item.imageUrl, blurred: item.spoiler) { failed in
                                     // The playing item's mark stands alone: no placeholder symbol under its bars.
@@ -493,12 +482,14 @@ private struct PanelItems: View {
                             .accessibilityValue([item.current ? T.shared.player.nowPlaying : nil, item.detail].compactMap { $0 }.joined(separator: ", "))
                             .accessibilityAddTraits(item.current ? .isSelected : [])
                             .accessibilityIdentifier("player.menu.item.\(index)")
-                            Text(item.title)
-                                .fontWeight(item.current ? .bold : .regular)
-                                .font(.caption)
-                                .lineLimit(1)
-                            if let detail = item.detail {
-                                Text(detail).font(.caption2).foregroundStyle(Palette.onVideoSecondary).lineLimit(1)
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(item.title)
+                                    .fontWeight(item.current ? .bold : .regular)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                if let detail = item.detail {
+                                    Text(detail).font(.caption2).foregroundStyle(Palette.onVideoSecondary).lineLimit(1)
+                                }
                             }
                         }
                         .frame(width: Self.thumbnail.width, alignment: .leading)
@@ -649,7 +640,8 @@ final class HeldPress {
 }
 
 /// A panel row's look, and its `hold`: Select down for half a second, as long as the system's long press takes, runs
-/// the action and marks the press held. A row that can't be picked dims.
+/// the action and marks the press held. A row that can't be picked dims, one that keeps focus meanwhile (`playerOff`)
+/// too.
 struct PanelRowStyle: ButtonStyle {
     var hold: (press: HeldPress, action: () -> Void)?
     /// The row's page is open beside its card (`PanelRow.opened`).
@@ -668,6 +660,7 @@ struct PanelRowStyle: ButtonStyle {
         let opened: Bool
         @Environment(\.isFocused) private var focused
         @Environment(\.isEnabled) private var enabled
+        @Environment(\.playerControlOff) private var off
         /// On the list a page opened from: every row is off there without being dimmed (`MenuCard`).
         @Environment(\.panelBackdrop) private var backdrop
 
@@ -675,7 +668,7 @@ struct PanelRowStyle: ButtonStyle {
             configuration.label
                 .foregroundStyle(focused ? Color.black : Palette.onVideo)
                 .background(Capsule().fill(focused ? Palette.onVideo : opened ? Palette.onVideo.opacity(0.15) : .clear))
-                .opacity(enabled || backdrop ? 1 : PanelRowStyle.dimmed)
+                .opacity(enabled && !off || backdrop ? 1 : PanelRowStyle.dimmed)
                 .effectsAnimation(.easeOut(duration: 0.15), value: focused)
                 .tvPressed(configuration.isPressed)
                 .task(id: configuration.isPressed) {
@@ -819,7 +812,8 @@ private struct SubtitleSearchRows: View {
                             ) {
                                 store.dispatch(command: result.command)
                             }
-                            .disabled(search.downloading != nil)
+                            // Off, not disabled: the picked row has focus, which goes back to it should the download fail.
+                            .playerOff(search.downloading != nil)
                             .focused(focus, equals: .menuItem(index))
                             .accessibilityIdentifier("player.menu.item.\(index)")
                         }
@@ -843,6 +837,8 @@ private struct SearchTitleField: View {
             .onSubmit {
                 store.dispatch(command: PlayerCommandSearchSubtitles(language: search.languageCode, title: title ?? search.title, now: true))
             }
+            // Another video under the open page: its own title.
+            .onChange(of: search.item) { title = nil }
             .accessibilityIdentifier("player.search.title")
     }
 }

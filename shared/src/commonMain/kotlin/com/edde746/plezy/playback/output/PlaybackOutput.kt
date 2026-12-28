@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * The platform's side of a playback's output (display-mode and HDR switching, passthrough): the display
@@ -41,9 +43,10 @@ import kotlin.coroutines.resume
  */
 interface PlaybackOutputHost {
     /**
-     * The display the player is on, before the playback changed anything. Read once per playback, at its start. It
-     * suspends rather than blocking the main thread while the display can't be read yet (Windows: the previous
-     * playback's restore of the mode and HDR still running).
+     * The display the player is on, before the playback changed anything. Read at the playback's start, and again
+     * after a [PlaybackOutput.suspend] restored it, before the plan that switches it back: the host follows the
+     * display's mode from each read. It suspends rather than blocking the main thread while the display can't be read
+     * yet (Windows: the previous playback's restore of the mode and HDR still running).
      */
     suspend fun display(): DisplayInfo
 
@@ -57,6 +60,12 @@ interface PlaybackOutputHost {
      * it. Cancelled when a newer plan replaces it: the hold it took goes with it.
      */
     suspend fun apply(plan: OutputPlan): Boolean
+
+    /**
+     * The seconds the display still needs once the last [apply] returned, where the host leaves that wait to
+     * [PlaybackOutput]: Apple's, whose Swift [apply] doesn't hear this side's cancellation, so it can't end its own.
+     */
+    val settleSeconds: Int get() = 0
 
     /**
      * The platform switches the display's mode before the engine opens a file ([PlaybackOutput.preOpen]): Android,
@@ -78,6 +87,12 @@ interface PlaybackOutputHost {
      * during a playback also restores on its way out.
      */
     fun restore()
+}
+
+interface ExitRestoringOutputHost : PlaybackOutputHost {
+    val restoresBeforeExit: Boolean
+
+    suspend fun restoreBeforeExit()
 }
 
 /** [PlayerEngine.setHdrOutput], returning once the engine answered whether it took [enabled]. */
@@ -114,7 +129,12 @@ class PlaybackOutput internal constructor(
     parentScope: CoroutineScope,
 ) {
     private val scope = parentScope.childScope()
+
+    /** The plan the display settled on; none while it switches, so a switch cut short is made again. */
     private var applied: OutputPlan? = null
+
+    /** The plan handed to the host last, until the display goes back to how it was. */
+    private var handed: OutputPlan? = null
     private var released = false
     private val mutableNegotiating = MutableStateFlow(false)
 
@@ -135,6 +155,9 @@ class PlaybackOutput internal constructor(
 
     /** The display couldn't be read: no plan goes out, and the HDR switch is refused. */
     private var planless = false
+
+    /** The display went back to how it was in the background ([suspend]): the next plan reads it again first. */
+    private var suspended = false
 
     /** Whether the engine took the HDR output of the plan out now ([PlaybackOutputHost.apply]). */
     private var lastTaken = true
@@ -161,7 +184,8 @@ class PlaybackOutput internal constructor(
             combine(items(), preOpened, fullscreen.distinctUntilChanged(), inputs) { item, pre, inFullscreen, input ->
                 val ahead = pre?.takeIf { item == null || item.sequence < it.sequence }
                 Planned(item.takeIf { ahead == null }, ahead, input.hdrSwitch, OutputPolicy.plan(ahead?.video ?: item?.video, display, input.settings, formFactor, inFullscreen))
-            }.collectLatest { planned ->
+                // A settings change that leaves the plan as it is never cancels a running switch.
+            }.distinctUntilChanged().collectLatest { planned ->
                 val taken = apply(planned.item, planned.plan)
                 planned.preOpen?.settled?.complete(Unit)
                 planned.hdrSwitch?.taken?.complete(taken)
@@ -176,7 +200,20 @@ class PlaybackOutput internal constructor(
         scope.cancel()
         mutableNegotiating.value = false
         hdrSwitch.value?.taken?.complete(false)
-        if (applied != null) host.restore()
+        if (handed != null) host.restore()
+    }
+
+    val restoresBeforeExit: Boolean
+        get() = !released && handed?.mode != null && (host as? ExitRestoringOutputHost)?.restoresBeforeExit == true
+
+    suspend fun releaseBeforeExit() {
+        val exitHost = host as? ExitRestoringOutputHost
+        if (exitHost == null || !restoresBeforeExit) return release()
+        released = true
+        scope.cancel()
+        mutableNegotiating.value = false
+        hdrSwitch.value?.taken?.complete(false)
+        exitHost.restoreBeforeExit()
     }
 
     /**
@@ -255,12 +292,14 @@ class PlaybackOutput internal constructor(
 
     /**
      * The video was unloaded in the background (a TV's suspend): the display goes back to how it was, and the next
-     * item's first frame plans it again.
+     * item's first frame reads it again ([PlaybackOutputHost.display]: the host follows its mode again) and plans it.
      */
     fun suspend() {
-        if (released || applied == null) return
+        if (released || handed == null) return
         applied = null
+        handed = null
         negotiated = null
+        suspended = true
         host.restore()
     }
 
@@ -279,9 +318,13 @@ class PlaybackOutput internal constructor(
     /** Applies [plan] unless it is the one out already; whether the engine took its HDR output (an unchanged plan's was). */
     private suspend fun apply(item: Item?, plan: OutputPlan): Boolean {
         if (plan == applied) return lastTaken
+        if (suspended) {
+            suspended = false
+            host.display()
+        }
         val firstOfItem = item != null && item.loadId != negotiated
-        applied = plan
-        if (firstOfItem) negotiated = item.loadId
+        applied = null
+        handed = plan
         Log.i(TAG) { "plan: $plan" }
         // The display's mode and dynamic range switch: the crash report's trail says what the player asked for.
         CrashCapture.breadcrumb(Breadcrumb("player", "Display output: $plan"))
@@ -289,6 +332,12 @@ class PlaybackOutput internal constructor(
         try {
             lastTaken = host.apply(plan)
             if (!lastTaken) Log.w(TAG) { "the engine refused HDR output ${plan.hdrOutput}" }
+            delay(host.settleSeconds.seconds)
+            // Unless the display went back meanwhile ([suspend]).
+            if (handed == plan) {
+                applied = plan
+                if (firstOfItem) negotiated = item.loadId
+            }
             return lastTaken
         } finally {
             mutableNegotiating.value = false

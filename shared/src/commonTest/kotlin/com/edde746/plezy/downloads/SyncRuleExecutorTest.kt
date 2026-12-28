@@ -42,6 +42,7 @@ class SyncRuleExecutorTest {
         connectivity = { links },
         cellularBlocked = { it.isCellularOnly && wifiOnly },
         ordering = { SpecialsOrdering.SPECIALS_LAST },
+        removesWatched = { false },
         clock = { clock.now },
     )
 
@@ -512,7 +513,7 @@ class SyncRuleExecutorTest {
         val client = shelfClient({ listOf(item("movie-1", MediaKind.MOVIE), item("track-1", MediaKind.TRACK)) }, { _, excluded -> seen += excluded })
         val hidingExecutor = SyncRuleExecutor(
             rules = data.syncRules, watchQueue = data.offlineWatch, connectivity = { links }, cellularBlocked = { false },
-            ordering = { SpecialsOrdering.SPECIALS_LAST }, clock = { clock.now }, hiddenLibraryIds = { setOf("lib-9") },
+            ordering = { SpecialsOrdering.SPECIALS_LAST }, removesWatched = { false }, clock = { clock.now }, hiddenLibraryIds = { setOf("lib-9") },
         )
         continueWatchingRule()
         val queued = mutableListOf<String>()
@@ -560,7 +561,7 @@ class SyncRuleExecutorTest {
         }
         val excludingExecutor = SyncRuleExecutor(
             rules = data.syncRules, watchQueue = data.offlineWatch, connectivity = { links }, cellularBlocked = { false },
-            ordering = { SpecialsOrdering.SPECIALS_LAST }, clock = { clock.now }, hiddenLibraryIds = { setOf("9") },
+            ordering = { SpecialsOrdering.SPECIALS_LAST }, removesWatched = { false }, clock = { clock.now }, hiddenLibraryIds = { setOf("9") },
         )
         continueWatchingRule()
         val queued = mutableListOf<String>()

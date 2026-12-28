@@ -28,7 +28,8 @@ import com.edde746.plezy.ui.icons.PlezyIcons
 val DownloadedMediaStatus.icon: ImageVector
     get() = when (this) {
         DownloadedMediaStatus.QUEUED -> PlezyIcons.Schedule
-        DownloadedMediaStatus.DOWNLOADING, DownloadedMediaStatus.PARTIAL -> PlezyIcons.Download
+        DownloadedMediaStatus.DOWNLOADING -> PlezyIcons.Download
+        DownloadedMediaStatus.PARTIAL -> PlezyIcons.HalfCircle
         DownloadedMediaStatus.PAUSED -> PlezyIcons.Pause
         DownloadedMediaStatus.FAILED -> PlezyIcons.ErrorOutline
         DownloadedMediaStatus.COMPLETED -> PlezyIcons.DownloadDone
@@ -46,7 +47,6 @@ fun DownloadMark(
     progress: Float?,
     modifier: Modifier = Modifier,
     size: Dp = 24.dp,
-    iconSize: Dp = if (progress != null) size * 0.55f else size * 0.8f,
     contentDescription: String? = null,
 ) {
     val content = LocalContentColor.current
@@ -56,7 +56,7 @@ fun DownloadMark(
             .then(if (progress != null) Modifier.downloadRing(progress, content, (size.value / 12f).coerceAtLeast(2f).dp) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription = contentDescription, Modifier.size(iconSize), tint = content)
+        Icon(icon, contentDescription = contentDescription, Modifier.size(size * if (progress != null) 0.55f else 0.8f), tint = content)
     }
 }
 

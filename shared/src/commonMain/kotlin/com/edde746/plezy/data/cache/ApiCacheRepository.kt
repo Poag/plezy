@@ -3,7 +3,9 @@ package com.edde746.plezy.data.cache
 import com.edde746.plezy.backend.ApiCacheRow
 import com.edde746.plezy.backend.ApiCacheStore
 import com.edde746.plezy.data.Db
+import com.edde746.plezy.data.MAX_ROW_BYTES
 import com.edde746.plezy.data.db.Api_cache
+import com.edde746.plezy.data.utf8Size
 import com.edde746.plezy.log.Log
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -61,28 +63,13 @@ class ApiCacheRepository internal constructor(private val db: Db) : ApiCacheStor
         db.write { q.apiCacheQueries.pin(key(cacheServerId, endpoint)) }
     }
 
-    override suspend fun isPinned(cacheServerId: String, endpoint: String): Boolean =
-        db.read { apiCacheQueries.selectByKey(key(cacheServerId, endpoint)).executeAsOneOrNull() }?.pinned ?: false
-
-    /** Every pinned row in key order, or only [cacheServerId]'s. */
-    override suspend fun pinnedRows(cacheServerId: String?): List<ApiCacheRow> = db.read {
-        if (cacheServerId == null) {
-            apiCacheQueries.selectPinned().executeAsList()
-        } else {
-            apiCacheQueries.selectPinnedByPrefix("$cacheServerId:").executeAsList()
-        }
-    }.map { it.toModel() }
+    /** Every pinned row in key order. */
+    override suspend fun pinnedRows(): List<ApiCacheRow> = db.read { apiCacheQueries.selectPinned().executeAsList() }.map { it.toModel() }
 
     /** Every row whose key starts with [keyPrefix] and ends with [keySuffix], in key order; no wildcards. */
     override suspend fun rowsMatching(keyPrefix: String, keySuffix: String): List<ApiCacheRow> =
-        db.read { apiCacheQueries.selectByPrefix(keyPrefix).executeAsList() }
-            .filter { it.cache_key.endsWith(keySuffix) }
+        db.read { apiCacheQueries.selectByPrefixAndSuffix(keyPrefix, keySuffix).executeAsList() }
             .map { it.toModel() }
-
-    /** Removes every row, pinned ones too (a full sign-out). */
-    override suspend fun clearAll() {
-        db.write { q.apiCacheQueries.deleteAll() }
-    }
 
     /** Removes every unpinned row, keeping downloaded items' metadata. */
     override suspend fun clearVolatile() {
@@ -101,26 +88,7 @@ class ApiCacheRepository internal constructor(private val db: Db) : ApiCacheStor
 
         /** How long an unpinned row is kept after its last write. */
         val UNPINNED_MAX_AGE = 30.days
-
-        /**
-         * The largest response kept, in UTF-8 bytes (1.5 MiB). Android reads a row through a 2 MB cursor window and
-         * can't read a larger one; the margin is for the key and the other columns.
-         */
-        const val MAX_ROW_BYTES = 1_572_864L
     }
-}
-
-/** The string's length in UTF-8: a surrogate pair's halves take 2 bytes each. */
-private fun String.utf8Size(): Long {
-    var bytes = 0L
-    for (c in this) {
-        bytes += when {
-            c.code < 0x80 -> 1
-            c.code < 0x800 || c.isSurrogate() -> 2
-            else -> 3
-        }
-    }
-    return bytes
 }
 
 private fun Api_cache.decoded(): JsonObject = Json.parseToJsonElement(data_).jsonObject

@@ -9,9 +9,8 @@ from workflow_yaml import iter_uses_references, iter_workflow_files, scalar
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOWS = ROOT / ".github" / "workflows"
 CI_WORKFLOW = Path(".github/workflows/ci.yml")
-FULL_SHA = re.compile(r"[0-9a-f]{40}")
+PINNED_ACTION = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}")
 
 
 def _active_text(text: str) -> str:
@@ -94,15 +93,14 @@ def check_workflow(path: Path, text: str) -> list[str]:
 
     pull_request = _has_trigger(active, "pull_request")
     lines = active.splitlines()
-    for line_number, reference in iter_uses_references(active):
+    for line_number, reference in iter_uses_references(text):
         if reference.startswith("./"):
             continue
-        action, separator, ref = reference.rpartition("@")
-        if not separator or not action or FULL_SHA.fullmatch(ref) is None:
+        if PINNED_ACTION.fullmatch(reference) is None:
             errors.append(
                 f"{path}:{line_number}: external action must use a full commit SHA: {reference}"
             )
-        if pull_request and action == "actions/checkout":
+        if pull_request and reference.partition("@")[0] == "actions/checkout":
             step = _step_block(lines, line_number - 1)
             if re.search(
                 r"""(?mi)^\s+(?:persist-credentials|'persist-credentials'|"persist-credentials")\s*:\s*['"]?false['"]?\s*(?:#.*)?$""",
@@ -119,21 +117,25 @@ def check_workflow(path: Path, text: str) -> list[str]:
         errors.append(f"{path}: raw GitHub downloads must use an immutable commit")
 
     if pull_request:
-        if re.search(r"\bsecrets\s*(?:\.|\[)", active):
+        # In an expression (secrets.X, secrets['X'], toJSON(secrets)) or handed to a called workflow (secrets: inherit).
+        if re.search(r"\$\{\{(?:(?!\}\}).)*\bsecrets\b|\bsecrets\s*(?:\.|\[|:)", active, re.S):
             errors.append(f"{path}: pull-request workflow must not reference repository secrets")
-        if re.search(r"(?m)^\s+[a-zA-Z0-9_-]+:\s*write\s*(?:#.*)?$", active) or re.search(
-            r"(?m)^\s*permissions:\s*\{[^}\n]*:\s*write(?:\s*[,}])", active
-        ):
+        if re.search(
+            r"""(?m)^\s*(?:permissions:\s*['"]?write-all|[a-zA-Z0-9_-]+:\s*['"]?write)['"]?\s*(?:#.*)?$""", active
+        ) or re.search(r"""(?m)^\s*permissions:\s*\{[^}\n]*:\s*['"]?write['"]?\s*[,}]""", active):
             errors.append(f"{path}: pull-request workflow must not request write permissions")
 
     errors.extend(_check_fail_open(path, active))
     return errors
 
 
-def main() -> int:
+def main(root: Path = ROOT) -> int:
     errors: list[str] = []
-    for path in iter_workflow_files(WORKFLOWS):
-        errors.extend(check_workflow(path.relative_to(ROOT), path.read_text(encoding="utf-8")))
+    github = root / ".github"
+    # Local composite actions run with the same trust as the workflows that use them.
+    actions = sorted((*github.glob("actions/*/action.yml"), *github.glob("actions/*/action.yaml")))
+    for path in (*iter_workflow_files(github / "workflows"), *actions):
+        errors.extend(check_workflow(path.relative_to(root), path.read_text(encoding="utf-8")))
 
     if errors:
         for error in errors:

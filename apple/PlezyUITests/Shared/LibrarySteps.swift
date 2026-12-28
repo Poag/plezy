@@ -17,18 +17,12 @@ struct LibrarySteps {
 
     private func fail(_ message: String) { test.fail(message) }
 
-    /// The server `PLEZY_DEV_SERVER` names (`--dev-server`'s `<kind>=<user>:<password>@<url>`).
-    func libraryServer() throws -> String {
-        try XCTUnwrap(
-            ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"].flatMap { $0.isEmpty ? nil : $0 },
-            "PLEZY_DEV_SERVER names the server"
-        )
-    }
-
-    /// Picks the library `title`: the library menu (iPhone, iPad, Apple TV) or the Mac's sidebar.
+    /// Picks the library `title`: the library menu (iPhone, iPad) or the sidebar (the Mac, Apple TV).
     func pickLibrary(_ title: String) {
         #if os(macOS)
         require("nav.library.\(title)", timeout: 20, "\(title) in the sidebar").click()
+        #elseif os(tvOS)
+        test.pickInSidebar("nav.library.\(title)")
         #else
         openFilterMenu("libraries.library")
         shot("library picker")
@@ -48,6 +42,11 @@ struct LibrarySteps {
 
     /// The controls a phone's row has as entries of its Sort & Filter menu (`libraries.options`).
     static let inOptionsMenu: Set = ["libraries.sort", "libraries.grouping", "libraries.filters"]
+
+    func openFilters() {
+        pressInHeader("libraries.filters", "the Filters capsule")
+        XCTAssertTrue(prefixed("libraries.filter.").exists(within: 10), "the filter editor")
+    }
 
     static let tabLabels = [
         "recommended": "Recommended", "browse": "Browse", "collections": "Collections", "playlists": "Playlists", "genres": "Genres",
@@ -140,7 +139,11 @@ struct LibrarySteps {
         #endif
         let format = label == nil ? "identifier BEGINSWITH %@" : "identifier BEGINSWITH %@ AND (label BEGINSWITH %@ OR title BEGINSWITH %@)"
         let arguments: [Any] = label.map { ["\(id).option.", $0, $0] } ?? ["\(id).option."]
-        return app.descendants(matching: .any).matching(NSPredicate(format: format, argumentArray: arguments)).firstMatch
+        let named = app.descendants(matching: .any).matching(NSPredicate(format: format, argumentArray: arguments)).firstMatch
+        #if os(tvOS)
+        if let label { return named.orMenuRow(label, of: app) }
+        #endif
+        return named
     }
 
     /// Picks the open filter menu `id`'s option `label`.
@@ -249,7 +252,7 @@ struct LibrarySteps {
     }
 
     /// A press on `target`: a tap or a click on its own frame; on Apple TV focus moved onto it (a control of the header
-    /// row: up to the row, never into the tab bar, then along it), then Select.
+    /// row: up to the row, never into the sidebar, then along it), then Select.
     func press(_ target: XCUIElement) {
         #if os(macOS)
         target.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).click()
@@ -314,9 +317,7 @@ struct LibrarySteps {
     }
 
     #if os(tvOS)
-    var tabBarFocused: Bool {
-        app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true AND identifier BEGINSWITH 'nav.'")).firstMatch.exists
-    }
+    var sidebarFocused: Bool { test.sidebarFocused }
 
     /// Whether `element` holds focus, or the cell or button it sits in does: a form row's focus is its cell's (Manage
     /// libraries' switches, the filter editor's rows: the cell carries the row's label), as a context menu entry's is
@@ -345,28 +346,28 @@ struct LibrarySteps {
     }
 
     /// Focus onto `target`, a control of the screen's header row or of an open panel: inside a panel along its rows;
-    /// else up to the header row (back down once the tab bar takes focus, whose tabs switch as they take it), then
+    /// else up to the header row (back right once the sidebar takes focus), then
     /// toward it, by where the focused control lies, and failing that along the whole row and the panel's rows.
     func tvFocusHeader(_ target: XCUIElement) {
         for _ in 0..<8 {
-            if hasFocus(target) || tabBarFocused || headerFocused { break }
+            if hasFocus(target) || sidebarFocused || headerFocused { break }
             XCUIRemote.shared.press(.up)
             // Paces the presses so the focus engine doesn't coalesce them.
             usleep(400_000)
         }
-        if tabBarFocused {
-            XCUIRemote.shared.press(.down)
-            // Lets focus leave the tab bar before the next press.
+        if sidebarFocused {
+            XCUIRemote.shared.press(.right)
+            // Lets focus leave the sidebar before the next press.
             usleep(600_000)
         }
-        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        let focused = test.focusedElement
         for _ in 0..<12 {
             if hasFocus(target) { return }
             guard let at = try? focused.snapshot().frame, target.exists else { break }
             let goal = target.frame
             let button: XCUIRemote.Button
             if goal.maxX <= at.minX { button = .left } else if goal.minX >= at.maxX { button = .right } else if goal.minY >= at.maxY { button = .down } else if goal.maxY <= at.minY { button = .up } else { break }
-            XCUIRemote.shared.press(tabBarFocused ? .down : button)
+            XCUIRemote.shared.press(sidebarFocused ? .right : button)
             // Paces the presses so the focus engine doesn't coalesce them.
             usleep(350_000)
         }
@@ -374,7 +375,7 @@ struct LibrarySteps {
             + Array(repeating: .down, count: 10) + Array(repeating: .up, count: 10)
         for button in along {
             if hasFocus(target) { break }
-            XCUIRemote.shared.press(tabBarFocused ? .down : button)
+            XCUIRemote.shared.press(sidebarFocused ? .right : button)
             // Paces the presses so the focus engine doesn't coalesce them.
             usleep(350_000)
         }
@@ -383,7 +384,7 @@ struct LibrarySteps {
 
     /// The focused element, without identity of its own, lies inside `element`: the system's button in a menu.
     func inside(_ element: XCUIElement) -> Bool {
-        let focused = app.descendants(matching: .any).matching(NSPredicate(format: "hasFocus == true")).firstMatch
+        let focused = test.focusedElement
         guard let focused = try? focused.snapshot(), focused.identifier.isEmpty, element.exists else { return false }
         return element.frame.contains(CGPoint(x: focused.frame.midX, y: focused.frame.midY))
     }
@@ -391,20 +392,20 @@ struct LibrarySteps {
     /// A control of Libraries' header row holds focus.
     var headerFocused: Bool {
         let buttons = ["libraries.filters", "libraries.shuffle", "libraries.manage", "libraries.refresh"]
-        let menus = ["libraries.library", "libraries.view", "libraries.grouping", "libraries.sort"]
+        let menus = ["libraries.view", "libraries.grouping", "libraries.sort"]
         return app.descendants(matching: .any)
             .matching(NSPredicate(format: "hasFocus == true AND (identifier IN %@)", buttons))
             .firstMatch.exists || menus.contains { inside(test.element($0)) }
     }
 
     /// Presses toward `done`: first `sweeps` (each a button pressed up to so many times), then up, right, down, left;
-    /// never along the tab bar.
+    /// never along the sidebar.
     func tvFocus(_ first: [(XCUIRemote.Button, Int)] = [], until done: () -> Bool) {
         let sweeps: [(XCUIRemote.Button, Int)] = first + [(.up, 6), (.right, 10), (.down, 10), (.left, 10), (.up, 6)]
         for (button, times) in sweeps {
             for _ in 0..<times {
                 if done() { return }
-                XCUIRemote.shared.press(tabBarFocused ? .down : button)
+                XCUIRemote.shared.press(sidebarFocused ? .right : button)
                 // Paces the presses so the focus engine doesn't coalesce them.
                 usleep(350_000)
             }
@@ -413,3 +414,14 @@ struct LibrarySteps {
     }
     #endif
 }
+
+#if os(tvOS)
+extension XCUIElement {
+    /// This entry of the open menu; from tvOS 27, which gives an entry in a submenu or under a heading no identifier,
+    /// the menu's row that says `label` where no entry has the identifier.
+    func orMenuRow(_ label: String, of app: XCUIApplication) -> XCUIElement {
+        guard #available(tvOS 27, *), !exists else { return self }
+        return app.cells.containing(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+}
+#endif

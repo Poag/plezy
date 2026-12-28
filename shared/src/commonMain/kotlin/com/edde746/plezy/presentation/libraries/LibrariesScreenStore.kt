@@ -25,6 +25,7 @@ import com.edde746.plezy.servers.LibrariesStore
 import com.edde746.plezy.servers.LibraryRefreshType
 import com.edde746.plezy.servers.RemovalEvent
 import com.edde746.plezy.servers.WatchStateEvent
+import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.LibraryPrefs
 import com.edde746.plezy.strings.T
@@ -127,10 +128,15 @@ class LibrariesScreenStore(
     private val libraries: LibrariesStore,
     private val hidden: HiddenLibrariesStore,
     private val prefs: LibraryPrefs,
+    /** The profile whose screen this is: its choices are saved as that profile's (null: the active one's). */
+    private val profileId: String? = null,
+    /** The profile active now: the shared order takes no change of [profileId]'s once another is. */
+    private val activeProfileId: () -> String? = { profileId },
     private val settings: DeviceSettingsRepository,
     private val clientFor: (MediaLibrary) -> MediaBackend?,
     private val libraryEvents: Flow<LibraryChangeEvent>,
     private val watchStates: Flow<WatchStateEvent>,
+    private val watchState: WatchStateStore?,
     private val deletions: Flow<DeletionEvent>,
     private val removals: Flow<RemovalEvent>,
     private val refreshes: Flow<LibraryRefreshType>,
@@ -165,7 +171,7 @@ class LibrariesScreenStore(
     init {
         scope.launch {
             combine(libraries.state, hidden.state, settings.observe(AppSettings.groupLibrariesByServer)) { list, hiddenState, group ->
-                Snapshot(list.libraries, list.loadState, list.errorMessage, hiddenState.hiddenLibraryKeys, hiddenState.isInitialized, group)
+                Snapshot(list.libraries, list.listedServerIds, list.loadState, list.errorMessage, hiddenState.hiddenLibraryKeys, hiddenState.isInitialized, group)
             }.collect(::onLibraries)
         }
         scope.launch {
@@ -182,6 +188,7 @@ class LibrariesScreenStore(
 
     private data class Snapshot(
         val libraries: List<MediaLibrary>,
+        val listedServers: Set<ServerId>,
         val load: LibrariesLoadState,
         val error: String?,
         val hidden: Set<String>,
@@ -190,14 +197,19 @@ class LibrariesScreenStore(
     )
 
     private fun onLibraries(snapshot: Snapshot) {
+        // Its server answered without the selected library: it is gone. One that didn't answer says nothing of it.
+        mutableState.value.selected?.let { old ->
+            if (ServerId.tryParse(old.serverId) in snapshot.listedServers && snapshot.libraries.none { it.globalKey == old.globalKey }) deselect()
+        }
         val state = mutableState.value
         val visible = snapshot.libraries.filter { it.globalKey !in snapshot.hidden }
         val selected = state.selected?.globalKey?.let { key -> snapshot.libraries.firstOrNull { it.globalKey == key } } ?: state.selected
         val load = when {
             selected != null -> LibrariesLoad.CONTENT
             snapshot.load == LibrariesLoadState.ERROR -> LibrariesLoad.ERROR
-            snapshot.load != LibrariesLoadState.LOADED || !snapshot.hiddenReady -> LibrariesLoad.LOADING
+            snapshot.load != LibrariesLoadState.LOADED -> LibrariesLoad.LOADING
             snapshot.libraries.isEmpty() -> LibrariesLoad.NO_LIBRARIES
+            !snapshot.hiddenReady -> LibrariesLoad.LOADING
             visible.isEmpty() -> LibrariesLoad.ALL_HIDDEN
             else -> LibrariesLoad.LOADING
         }
@@ -211,6 +223,13 @@ class LibrariesScreenStore(
             groupByServer = snapshot.groupByServer,
         )
         if (selected == null && visible.isNotEmpty() && snapshot.hiddenReady) initialize()
+    }
+
+    private fun deselect() {
+        closeTabs()
+        mutableState.update {
+            it.copy(selected = null, tabs = emptyList(), tab = LibraryTab.BROWSE, canShuffle = false, filtersActive = false)
+        }
     }
 
     /** Selects the saved library if it is still visible, else the first visible; a selection made meanwhile wins. */
@@ -257,7 +276,7 @@ class LibrariesScreenStore(
         )
         activate(carried)
         scope.launch {
-            prefs.setSelectedLibraryKey(globalKey)
+            prefs.setSelectedLibraryKey(globalKey, profileId)
             if (mutableState.value.selected?.globalKey != globalKey) return@launch
             val saved = LibraryTab.of(prefs.tab(globalKey))
             val current = mutableState.value
@@ -278,7 +297,7 @@ class LibrariesScreenStore(
             mutableState.value = state.copy(tab = tab)
             activate(tab)
         }
-        scope.launch { prefs.setTab(library.globalKey, tab.key) }
+        scope.launch { prefs.setTab(library.globalKey, tab.key, profileId) }
     }
 
     private fun activate(tab: LibraryTab) {
@@ -293,10 +312,11 @@ class LibrariesScreenStore(
         if (tab !in mutableState.value.tabs) return null
         val context = LibraryTabContext(
             library = library,
-            client = clientFor(library),
+            client = { clientFor(library) },
             libraries = libraries,
             libraryEvents = libraryEvents,
             watchStates = watchStates,
+            watchState = watchState,
             deletions = deletions,
             removals = removals,
             refreshes = refreshes,
@@ -306,7 +326,7 @@ class LibrariesScreenStore(
         )
         val store = when (tab) {
             LibraryTab.RECOMMENDED -> LibraryRecommendedStore(context, scope)
-            LibraryTab.BROWSE -> LibraryBrowseStore(context, scope, prefs, canGroupByFolders(library)).also { browse ->
+            LibraryTab.BROWSE -> LibraryBrowseStore(context, scope, prefs, canGroupByFolders(library), profileId).also { browse ->
                 browseFilters = scope.launch {
                     browse.state.collect { browseState ->
                         val active = browseState.filtersActive
@@ -341,25 +361,29 @@ class LibrariesScreenStore(
         tabStores.clear()
     }
 
-    /** The screen came into view: the visible tab reloads if a push marked it stale, or replays a dropped push. */
+    /** The screen came into view: the visible tab takes in what a push changed meanwhile. */
     private fun onShown() {
-        val store = tabStores[mutableState.value.tab] ?: return
-        store.refreshIfStale()
-        store.onSurfaceVisible()
+        tabStores[mutableState.value.tab]?.onSurfaceVisible()
     }
 
-    /** Pull to refresh: the current tab loads again (folder grouping: the tree from its root). */
+    /** Pull to refresh: the library list and the current tab load again (folder grouping: the tree from its root). */
     fun refreshTab() {
+        scope.launch { libraries.refresh() }
         tabStores[mutableState.value.tab]?.reload()
     }
 
-    /** The toolbar's refresh: the library list without a selection, else every tab made so far. */
+    /** The toolbar's refresh: the library list and every tab made so far. */
     fun refresh() {
-        if (mutableState.value.selected == null) {
-            scope.launch { libraries.refresh() }
-            return
-        }
-        tabStores.values.forEach { it.reload() }
+        scope.launch { libraries.refresh() }
+        reloadTabs()
+    }
+
+    /** Every tab made so far loads again. */
+    fun reloadTabs() = tabStores.values.forEach { it.reload() }
+
+    /** The stored sorts, filters and groupings may have changed under the screen ([LibraryBrowseStore.readChoicesAgain]). */
+    fun readOptionsAgain() {
+        (tabStores[LibraryTab.BROWSE] as? LibraryBrowseStore)?.readChoicesAgain()
     }
 
     /** Opens the Browse tab filtered to the genre [filterValue] alone, in the library's default grouping. */
@@ -370,21 +394,27 @@ class LibrariesScreenStore(
             genre?.let { FilterValueNames.remember(server, library.globalKey, MediaFilterField.GENRE, filterValue, it.title) }
         }
         scope.launch {
-            prefs.setFilters(listOf(LibraryFilter(MediaFilterField.GENRE, listOf(filterValue))), library.globalKey)
-            prefs.setGrouping(library.globalKey, defaultBrowseGrouping(library, canGroupByFolders(library)).key)
+            prefs.setFilters(listOf(LibraryFilter(MediaFilterField.GENRE, listOf(filterValue))), library.globalKey, profileId)
+            prefs.setGrouping(library.globalKey, defaultBrowseGrouping(library, canGroupByFolders(library)).key, profileId)
             if (mutableState.value.selected?.globalKey != library.globalKey) return@launch
             tabStores[LibraryTab.BROWSE]?.reload()
             selectTab(LibraryTab.BROWSE)
         }
     }
 
-    /** Hides or shows a library (Manage libraries); hiding the selected one selects the first visible. */
+    /**
+     * Hides or shows a library (Manage libraries); hiding the selected one selects the first visible, or, the last
+     * visible one hidden, leaves nothing selected: every library is hidden.
+     */
     fun setHidden(globalKey: String, hide: Boolean) {
         scope.launch {
-            if (hide) hidden.hideLibrary(globalKey) else hidden.unhideLibrary(globalKey)
-            if (!hide || mutableState.value.selected?.globalKey != globalKey) return@launch
-            val first = mutableState.value.libraries.firstOrNull { it.globalKey !in hidden.hiddenLibraryKeys } ?: return@launch
-            selectLibrary(first.globalKey)
+            val hiddenKeys = hidden.setLibraryHidden(globalKey, hide, profileId)
+            val state = mutableState.value
+            if (!hide || state.selected?.globalKey != globalKey) return@launch
+            val first = state.libraries.firstOrNull { it.globalKey !in hiddenKeys }
+            if (first != null) return@launch selectLibrary(first.globalKey)
+            deselect()
+            mutableState.update { it.copy(load = LibrariesLoad.ALL_HIDDEN) }
         }
     }
 
@@ -397,7 +427,12 @@ class LibrariesScreenStore(
         val from = order.indexOfFirst { it.globalKey == globalKey }
         if (from < 0 || toIndex !in order.indices || toIndex == from) return
         val moved = order.toMutableList().apply { add(toIndex, removeAt(from)) }
-        scope.launch { libraries.updateLibraryOrder(reconcileLibraryOrder(moved, libraries.libraries)) }
+        scope.launch { libraries.updateLibraryOrder(reconcileLibraryOrder(moved, libraries.libraries), profileId, ::checkCurrent) }
+    }
+
+    /** Stops a change of the shared order once another profile than the screen's is active. */
+    private fun checkCurrent() {
+        if (activeProfileId() != profileId) throw CancellationException("another profile is active")
     }
 
     /** The admin actions Manage libraries' ⋮ offers for [library]: none unless the user administers its server. */

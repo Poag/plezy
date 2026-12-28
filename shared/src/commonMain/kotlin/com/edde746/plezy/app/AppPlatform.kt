@@ -105,9 +105,10 @@ interface AppPlatform {
      * Opens the `http`/`https` [url] outside the app: the browser, or the app that handles it. False when nothing on
      * this device opens it (an Apple TV has no browser, an Android TV may have none). [AppSession.openUrl] only passes
      * web links, and each platform's opener refuses (false) any other
-     * ([com.edde746.plezy.net.WebUrl.isWeb]) on its own too.
+     * ([com.edde746.plezy.net.WebUrl.isWeb]) on its own too. Called on the main thread, which it never holds: it waits
+     * for the system's opener where that can take its time (the desktop).
      */
-    fun openUrl(url: String): Boolean
+    suspend fun openUrl(url: String): Boolean
 
     /**
      * Opens the `http`/`https` [url] as [mode] asks: [BrowserMode.EXTERNAL] is [openUrl]; an in-app mode shows it over
@@ -115,7 +116,7 @@ interface AppPlatform {
      * iPad). False where it has none (the desktop, the Mac, Apple TV) or nothing opened: the caller tries
      * [BrowserMode.EXTERNAL] then.
      */
-    fun openUrl(url: String, mode: BrowserMode): Boolean = mode == BrowserMode.EXTERNAL && openUrl(url)
+    suspend fun openUrl(url: String, mode: BrowserMode): Boolean = mode == BrowserMode.EXTERNAL && openUrl(url)
 
     /** Closes the view an in-app [openUrl] showed, if it still shows; nothing otherwise. */
     fun closeInAppBrowser() {}
@@ -166,9 +167,9 @@ interface AppPlatform {
     val subtitleFonts: SubtitleFonts? get() = null
 
     /**
-     * Discord's Rich Presence on this computer: the desktop and the Mac speak to the Discord app over its local IPC, and
-     * Settings offers the switch ([DeviceFeatures.discordPresence]); null elsewhere, in a build given a blank Discord
-     * application ([com.edde746.plezy.presentation.player.DiscordConfig]) and in a development session given none.
+     * Discord's Rich Presence on this computer: the desktop and the Mac speak to the Discord app over its local IPC;
+     * null elsewhere, in a build given a blank Discord application
+     * ([com.edde746.plezy.presentation.player.DiscordConfig]) and in a development session given none.
      */
     val discordPresence: DiscordPresenceHost? get() = null
 
@@ -193,6 +194,14 @@ interface AppPlatform {
      * platform builds none (tests, tools): this device then neither finds receivers nor is found.
      */
     val castDiscovery: CastDiscovery? get() = null
+
+    /**
+     * The system suspends the app soon after it leaves the foreground and may then take back its sockets (iPhone, iPad,
+     * Apple TV), so a socket listening then stays dead once the app resumes: the cast receiver listens and announces
+     * itself only while the app is in the foreground ([AppGraph.foregroundVisit]), on a new socket each time it returns.
+     * False everywhere else.
+     */
+    val reclaimsSocketsInBackground: Boolean get() = false
 
     /** Android 13+'s notification permission, asked by downloads; nothing to ask elsewhere. */
     val notificationPermission: NotificationPermission get() = NoNotificationPermission
@@ -277,6 +286,19 @@ interface PlatformPlayback {
      * with the process however it ends.
      */
     fun keepDisplayAwake(awake: Boolean)
+
+    /**
+     * Draws the subtitles over HDR video at [percent] of their brightness (0–100), at once: the device's setting as the
+     * playback starts and again as it changes. Nothing where [DeviceFeatures.hdrSubtitleBrightness] is false.
+     */
+    fun setHdrSubtitleBrightness(percent: Int) {}
+
+    /**
+     * The next speed [engine] gets is a watch-together room's correction, a few percent off the room's speed for this
+     * player to catch up, or the way back from one, and no change of the speed itself: an engine that seeks at a speed
+     * change leaves the seek out, which would cost more time than the correction wins.
+     */
+    fun onSpeedCorrection() {}
 
     /** The playback ended, before its store and engine are: picture in picture stops, the audio session ends. Called once. */
     fun release() {}

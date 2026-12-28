@@ -3,6 +3,7 @@ package com.edde746.plezy.ui.livetv
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
@@ -10,9 +11,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -43,7 +46,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.navigationevent.NavigationEventDispatcher
-import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.data.livetv.FavoriteChannel
@@ -65,7 +67,9 @@ import com.edde746.plezy.presentation.livetv.guide.GuideStore
 import com.edde746.plezy.presentation.livetv.guide.GuideZone
 import com.edde746.plezy.servers.LiveTvServerEntry
 import com.edde746.plezy.backend.TranscodeQualityPreset
+import com.edde746.plezy.strings.T
 import com.edde746.plezy.ui.adaptive.AdaptiveLayout
+import com.edde746.plezy.ui.backOwner
 import com.edde746.plezy.ui.components.OverlayHostBox
 import com.edde746.plezy.ui.components.PlezyButton
 import com.edde746.plezy.ui.components.PlezySheet
@@ -80,6 +84,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import dev.edde746.focus.RestoreFocus
+import dev.edde746.focus.rememberFocusMemory
 
 /**
  * The guide draws the channels and the airings its store loads from the servers, and the D-pad moves its focus as the
@@ -124,11 +130,12 @@ class GuideTabTest {
         focus: FocusRequester = FocusRequester(),
         events: MutableList<GuideEvent> = mutableListOf(),
         width: State<Dp>? = null,
+        above: @Composable () -> Unit = {},
     ): GuideStore {
         lateinit var guide: GuideStore
         val dispatcher = NavigationEventDispatcher()
         setContent {
-            val owner = remember { object : NavigationEventDispatcherOwner { override val navigationEventDispatcher = dispatcher } }
+            val owner = remember { backOwner(dispatcher) }
             val scope = rememberCoroutineScope()
             guide = remember {
                 GuideStore(FakeServers(airings, schedule), scope, MutableStateFlow(true), isTv = formFactor == FormFactor.TV, use24HourClock = true, now = { now }, utcOffset = { 0 }).also {
@@ -140,7 +147,10 @@ class GuideTabTest {
                 PlezyTheme {
                     AdaptiveLayout(formFactor, if (width != null) Modifier.width(width.value) else Modifier) {
                         OverlayHostBox(Modifier.fillMaxSize()) {
-                            GuideTab(guide, logo = { null }, thumb = { null }, focusRequester = focus)
+                            Column {
+                                above()
+                                GuideTab(guide, logo = { null }, thumb = { null }, focusRequester = focus)
+                            }
                         }
                     }
                 }
@@ -408,6 +418,62 @@ class GuideTabTest {
     }
 
     @Test
+    fun onTvAFailedLoadsRetryHasItsFocusBackAfterTheTabsRow() = runComposeUiTest {
+        val schedule = CompletableDeferred<Unit>()
+        val tab = FocusRequester()
+        val guide = showGuide(programs, FormFactor.TV, schedule = schedule, above = { PlezyButton("Tab", {}, Modifier.focusRequester(tab)) })
+        schedule.completeExceptionally(IllegalStateException("offline"))
+        waitUntil { guide.state.value.errorText != null }
+        waitForIdle()
+        onNodeWithText(T.common.retry).assertIsFocused()
+
+        runOnIdle { tab.requestFocus() }
+        waitForIdle()
+        onNodeWithText("Tab").assertIsFocused()
+        // As Down from the tabs' row asks for it.
+        runOnIdle { guide.focusContent() }
+        waitForIdle()
+        onNodeWithText(T.common.retry).assertIsFocused()
+    }
+
+    /** The guide leaves while the player covers it, its saved state kept, as the navigation does. */
+    @Test
+    fun onTvTheGuideHasItsFocusBackOnTheSameChannelAsThePlayerCloses() = runComposeUiTest {
+        var player by mutableStateOf(false)
+        val focus = FocusRequester()
+        lateinit var guide: GuideStore
+        setContent {
+            TvFrame(onView = { !player }) {
+                val scope = rememberCoroutineScope()
+                guide = remember {
+                    GuideStore(FakeServers(programs, null), scope, MutableStateFlow(true), isTv = true, use24HourClock = true, now = { now }, utcOffset = { 0 })
+                        .also { it.setChannels(channels, emptyList(), emptySet()) }
+                }
+                val saved = rememberSaveableStateHolder()
+                if (!player) saved.SaveableStateProvider("guide") { 
+                    val memory = rememberFocusMemory()
+                    GuideTab(guide, logo = { null }, thumb = { null }, focusRequester = focus, memory = memory)
+                    RestoreFocus(memory, ready = true, fallback = null)
+                }
+            }
+        }
+        waitUntil { !guide.state.value.isLoading }
+        runOnIdle { guide.focusContent() }
+        waitForIdle()
+        onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        waitForIdle()
+        assertTrue(guide.state.value.hasFocus)
+
+        player = true
+        waitForIdle()
+        assertFalse(guide.state.value.hasFocus)
+        player = false
+        waitForIdle()
+        assertTrue(guide.state.value.hasFocus, "the guide came back without focus")
+        assertEquals(1, guide.state.value.focus.channelIndex)
+    }
+
+    @Test
     fun aRowComposesOnlyTheBlocksNearTheViewportAndKeepsTheDpadTargetComposed() = runComposeUiTest {
         val focus = FocusRequester()
         val channel = channels.first()
@@ -529,7 +595,7 @@ class GuideTabTest {
                 override val whatsOn: LiveTvWhatsOn? = null
                 override suspend fun isAvailable() = true
                 override suspend fun fetchChannels(lineup: String?): List<LiveTvChannel> = emptyList()
-                override suspend fun fetchSchedule(from: Instant?, to: Instant?): List<LiveTvProgram> {
+                override suspend fun fetchSchedule(from: Instant?, to: Instant?, channelKey: String?): List<LiveTvProgram> {
                     schedule?.await()
                     return programs
                 }
@@ -537,8 +603,8 @@ class GuideTabTest {
                 override suspend fun buildFavoriteChannelSource(lineup: String?) = "server://$SERVER/default"
                 override val favoriteStoreKey = "test"
                 override val favoritePersistenceMode = FavoriteChannelPersistenceMode.entries.first()
-                override suspend fun fetchFavoriteChannels(migrate: Boolean, checkCurrent: (() -> Unit)?): List<FavoriteChannel> = emptyList()
-                override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>, checkCurrent: (() -> Unit)?) = Unit
+                override suspend fun fetchFavoriteChannels(): List<FavoriteChannel> = emptyList()
+                override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>) = Unit
             }
             return Proxy.newProxyInstance(MediaBackend::class.java.classLoader, arrayOf(MediaBackend::class.java)) { _, method, _ ->
                 when {

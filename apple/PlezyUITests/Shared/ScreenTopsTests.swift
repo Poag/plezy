@@ -11,23 +11,11 @@ import XCTest
 /// whole on iOS, and Movies' and Music's Shuffle is in the row or the ⋯ menu; where the vertical bar shows, nothing of
 /// the content (Home's and Discover's shelves, Live TV's guide) runs on under its column.
 final class ScreenTopsTests: PlezyUITestCase {
-    #if os(macOS)
-    // The Mac's runs reach the test servers through tunnels on its loopback.
-    private nonisolated static let host = "127.0.0.1"
-    #else
-    private nonisolated static let host = "192.168.0.15"
-    #endif
+    private static let emby = "emby=maestro:maestro@\(testEmby)"
 
-    private static var jellyfin: String {
-        let value = ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"] ?? ""
-        return value.isEmpty ? "jellyfin=maestro:maestro@http://\(host):28096" : value
-    }
+    private let seerrUrl = "\(testSeerr)/run/\(UUID().uuidString)"
 
-    private static let emby = "emby=maestro:maestro@http://\(host):28097"
-
-    private let seerrUrl = "\(ProcessInfo.processInfo.environment["PLEZY_SEERR_URL"] ?? "http://\(ScreenTopsTests.host):28099")/run/\(UUID().uuidString)"
-
-    private func open(_ destination: String, screen: String, server: String = ScreenTopsTests.jellyfin, extra: [String] = []) {
+    private func open(_ destination: String, screen: String, server: String = ScreenTopsTests.testServer, extra: [String] = []) {
         launchDev(settings: ["theme_mode=dark"], arguments: ["--dev-server", server, "--dev-open", destination] + extra)
         require(screen, timeout: 90, "the \(destination) screen")
         // The artwork comes over the network.
@@ -44,6 +32,7 @@ final class ScreenTopsTests: PlezyUITestCase {
         shot("home scrolled")
         requireNothingUnderBar("Home's shelves scrolled")
         #if os(iOS)
+        requireCardUnderTheTop("Home")
         let brightness = topBrightness()
         XCTAssertLessThan(brightness, 0.1, "Home's shelves fade into the black under the top of the window (brightness \(brightness))")
         #endif
@@ -151,14 +140,13 @@ final class ScreenTopsTests: PlezyUITestCase {
     func testExplore() {
         open("explore", screen: "explore.screen", extra: ["--dev-seerr", "maestro@plezy.test:maestro@\(seerrUrl)"])
         require("hub.explore:seerr:trending", timeout: 30, "Discover's Trending shelf")
-        // The shelves' artwork comes over the network.
-        sleep(3)
-        shot("explore")
+        shot("explore", settled: true)
         requireNothingUnderBar("Discover's shelves")
         scrollDown()
         scrollDown()
         shot("explore scrolled")
         #if !os(tvOS)
+        requireCardUnderTheTop("Discover")
         let brightness = topBrightness()
         XCTAssertLessThan(brightness, 0.1, "Discover's shelves fade into the black under the top of the window (brightness \(brightness))")
         #endif
@@ -167,9 +155,7 @@ final class ScreenTopsTests: PlezyUITestCase {
     func testLiveTv() {
         open("live_tv", screen: "livetv.screen")
         require("livetv.guide.channel.0", timeout: 60, "the guide's channels")
-        // The channels' logos come over the network.
-        sleep(3)
-        shot("live tv")
+        shot("live tv", settled: true)
         requireNoOverlap(["livetv.tab.guide", "livetv.tab.whatsOn", "livetv.tab.recordings", "livetv.action.search", "livetv.action.refresh"])
         #if !os(tvOS)
         // The header row: the tabs' switch, the time navigation and the actions; another tab leaves the switch and the
@@ -186,9 +172,7 @@ final class ScreenTopsTests: PlezyUITestCase {
         XCTAssertTrue(element("livetv.guide.day").exists, "the guide's day picker in the header row")
         hit(require("livetv.tab.recordings", "Scheduled's segment"))
         XCTAssertTrue(element("livetv.guide.day").waitForNonExistence(timeout: 10), "the time navigation goes with the guide")
-        // The tab's content swaps in.
-        sleep(2)
-        shot("live tv scheduled")
+        shot("live tv scheduled", settled: true)
         let after = (switcher.frame, trailing())
         XCTAssertEqual(after.0.minX, before.0.minX, accuracy: 1, "the switch stays put across the tabs")
         XCTAssertEqual(after.0.minY, before.0.minY, accuracy: 1, "the switch stays put across the tabs")
@@ -244,8 +228,7 @@ final class ScreenTopsTests: PlezyUITestCase {
             }
             hit(require("settings.row.appearance", "Settings' Appearance row"))
             require("settings.page.appearance", "the Appearance page")
-            sleep(1)
-            shot("settings appearance \(posture)")
+            shot("settings appearance \(posture)", settled: true)
             XCTAssertFalse(app.searchFields.firstMatch.exists, "Settings' Appearance page (\(posture)) shows no search field")
         }
         turn(to: .portrait)
@@ -262,9 +245,7 @@ final class ScreenTopsTests: PlezyUITestCase {
         let steps = LibrarySteps(test: self)
         steps.pickLibrary(title)
         steps.showLibraryTab("browse")
-        // The cards' artwork comes over the network.
-        sleep(3)
-        shot("libraries \(title)")
+        shot("libraries \(title)", settled: true)
         requireHeaderUnclipped()
         scrollDown()
         shot("libraries \(title) scrolled")
@@ -274,7 +255,12 @@ final class ScreenTopsTests: PlezyUITestCase {
     /// A control's frame is its smallest element of that identifier, and no bar: iPad's toolbar carries its items' too.
     private func requireHeaderUnclipped() {
         let row = ["libraries.library", "libraries.view", "libraries.options", "libraries.sort", "libraries.filters", "libraries.grouping"]
+        #if os(tvOS)
+        // Apple TV's sidebar picks the library: the row starts with the view menu.
+        require("libraries.view", timeout: 30, "Library's view menu")
+        #else
         require("libraries.library", timeout: 30, "Library's library menu")
+        #endif
         let frames = (row + ["libraries.shuffle", "libraries.more"]).compactMap { id -> (String, CGRect)? in
             let matches = app.descendants(matching: .any).matching(identifier: id).allElementsBoundByIndex.map(\.frame)
                 .filter { !$0.isEmpty && $0.height < 100 }
@@ -438,9 +424,22 @@ final class ScreenTopsTests: PlezyUITestCase {
     }
 
     /// The mean brightness (0 black to 1 white) of a strip across the window's top, mid-width.
-    private func topBrightness() -> Double {
-        let frame = app.windows.firstMatch.frame
-        return brightness(of: CGRect(x: frame.width * 0.35, y: 2, width: frame.width * 0.3, height: 4))
+    private func topBrightness() -> Double { brightness(of: topStrip) }
+
+    private var topStrip: CGRect {
+        let width = app.windows.firstMatch.frame.width
+        return CGRect(x: width * 0.35, y: 2, width: width * 0.3, height: 4)
+    }
+
+    /// `page` scrolled on, by a few steps at most, until a card lies under the window's top strip: with none there, black
+    /// says nothing of a fade.
+    private func requireCardUnderTheTop(_ page: String) {
+        let origin = app.windows.firstMatch.frame.origin
+        let strip = topStrip.offsetBy(dx: origin.x, dy: origin.y)
+        let cards = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'card.'"))
+        let under = { cards.allElementsBoundByIndex.contains { $0.exists && $0.frame.intersects(strip) } }
+        for _ in 0..<8 where !under() { drag(from: 0.6, to: 0.5) }
+        XCTAssertTrue(under(), "\(page): no card lies under the top of the window after scrolling")
     }
 
     /// The mean brightness (0 black to 1 white) of `strip`, in points from the window's top leading corner.

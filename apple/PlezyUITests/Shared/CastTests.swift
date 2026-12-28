@@ -18,7 +18,7 @@ final class CastSenderTests: CastTestCase {
         shot("cast button")
         activate("detail.castTo", from: "detail.play", moving: .right, "the cast button")
         require("cast.picker.thisDevice", timeout: 10, "the cast button opens the device picker")
-        XCTAssertEqual(element("cast.picker.thisDevice").value as? String, "selected", "This device carries the check")
+        XCTAssertTrue(element("cast.picker.thisDevice").isSelected, "This device carries the check")
         shot("picker searching")
         let demo = demoRow()
         if !demo.exists(within: 30) { fail("the picker lists no Demo TV within 30 s") }
@@ -28,6 +28,7 @@ final class CastSenderTests: CastTestCase {
         requireCode(code)
         require("cast.pairing.cancel", "the pairing's Cancel")
         shot("pairing")
+        activate("cast.pairing.confirm", from: "cast.pairing.cancel", moving: .right, "Continue: Demo TV shows the code")
         // Demo TV allows it after 5 s: the picker closes by itself and the bar shows. (Apple TV's panel doesn't name
         // the pairing view to accessibility: the rows and the code tell what shows.)
         if !waitUntil(20, { !self.pickerShows() }) { fail("the picker stays up after Demo TV allowed this device") }
@@ -106,7 +107,10 @@ final class CastSenderTests: CastTestCase {
         reveal("cast.controls.disconnect", "Disconnect")
         activate("cast.controls.disconnect", "Disconnect")
         #if os(tvOS)
-        if !waitUntil(10, { !self.element("nav.casting").exists }) { fail("the Casting tab stays after Disconnect") }
+        // Its page goes, and its row from the sidebar as it opens; the closed one keeps rows of no size.
+        if !waitUntil(10, { !self.element("cast.tab").exists }) { fail("the Casting tab's page stays after Disconnect") }
+        openSidebar()
+        if !waitUntil(5, { !self.sidebarRows().contains("nav.casting") }) { fail("the Casting tab stays after Disconnect") }
         #else
         if !waitUntil(10, { !self.element("cast.bar").exists }) { fail("the cast bar stays after Disconnect") }
         #endif
@@ -212,18 +216,9 @@ final class CastSenderTests: CastTestCase {
     }
 
     #if os(tvOS)
-    /// Back to the tab bar (Menu until a tab has focus: one more would leave the app), then along it to the Casting tab,
-    /// whose page holds the controls.
+    /// The Casting tab from the sidebar, whose page holds the controls.
     private func openCastingTab() {
-        for _ in 0..<4 where !(focused.exists && focused.identifier.hasPrefix("nav.")) {
-            press(.menu)
-            _ = waitUntil(1.5) { self.focused.exists && self.focused.identifier.hasPrefix("nav.") }
-        }
-        for _ in 0..<10 where !focusIs("nav.casting") {
-            press(.right)
-        }
-        if !focusIs("nav.casting") { fail("the tab bar has no Casting tab") }
-        press(.down)
+        pickInSidebar("nav.casting")
         require("cast.tab", timeout: 10, "the Casting tab's page")
     }
     #endif
@@ -245,7 +240,7 @@ final class CastReceiverTests: CastTestCase {
     }
 
     func testPromptOverThePlayerAndCastingFrom() {
-        launchDev(settings: ["cast.demo=sender"], arguments: ["--dev-server", Self.server, "--dev-play", Self.play])
+        launchDev(settings: ["cast.demo=sender"], arguments: ["--dev-server", Self.testServer, "--dev-play", Self.play])
         require("player.video", timeout: 90, "the player")
         requirePrompt()
         shot("receiver prompt over the player")
@@ -313,16 +308,6 @@ class CastTestCase: PlezyUITestCase {
     /// Which way the remote moves focus towards a control (`activate`); unused off Apple TV.
     enum Move { case right, left, down }
 
-    static var server: String {
-        let value = ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"] ?? ""
-        guard value.isEmpty else { return value }
-        #if os(macOS)
-        return "jellyfin=maestro:maestro@http://127.0.0.1:28096"
-        #else
-        return "jellyfin=maestro:maestro@http://192.168.0.15:28096"
-        #endif
-    }
-
     /// Maestro Episode 2, whose watch state goes back as it was when the class ends (`launchDev`).
     static var play: String {
         let value = ProcessInfo.processInfo.environment["PLEZY_DEV_PLAY"] ?? ""
@@ -332,16 +317,15 @@ class CastTestCase: PlezyUITestCase {
     /// Starts on Search with `settings`, types Maestro Movie and opens its detail.
     func openMovie(settings: [String]) {
         let title = "Maestro Movie"
-        launchDev(settings: settings, arguments: ["--dev-open", "search", "--dev-server", Self.server])
+        launchDev(settings: settings, arguments: ["--dev-open", "search", "--dev-server", Self.testServer])
         require("search.screen", timeout: 90, "the Search screen")
         type(title)
-        let result = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier BEGINSWITH 'search.result.' AND label == %@", title)).firstMatch
+        let result = searchResult(titled: title)
         if !result.exists(within: 30) { fail("typing \(title) lists no \(title)") }
         _ = waitUntil(5) { result.isHittable }
         #if os(tvOS)
-        for _ in 0..<8 where focused.label != title { press(.down) }
-        if focused.label != title { fail("Down reaches no \(title)") }
+        for _ in 0..<8 where !focusIs(result.identifier) { press(.down) }
+        if !focusIs(result.identifier) { fail("Down reaches no \(title)") }
         press(.select)
         #elseif os(macOS)
         result.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).click()
@@ -443,22 +427,18 @@ class CastTestCase: PlezyUITestCase {
         Thread.sleep(forTimeInterval: 0.6)
     }
 
-    var focused: XCUIElement {
-        app.descendants(matching: .any).element(matching: NSPredicate(format: "hasFocus == true"))
-    }
-
     func focusIs(_ id: String) -> Bool {
-        guard focused.exists else { return false }
-        if focused.identifier == id { return true }
+        guard focusedElement.exists else { return false }
+        if focusedElement.identifier == id { return true }
         let element = app.descendants(matching: .any).matching(identifier: id).firstMatch
-        guard focused.identifier.isEmpty, element.exists else { return false }
+        guard focusedElement.identifier.isEmpty, element.exists else { return false }
         // A focused list row reports its cell, a little larger than the row's button, or the button inside it.
-        return element.frame.insetBy(dx: -4, dy: -4).contains(focused.frame) || focused.frame.insetBy(dx: -24, dy: -24).contains(element.frame)
+        return element.frame.insetBy(dx: -4, dy: -4).contains(focusedElement.frame) || focusedElement.frame.insetBy(dx: -24, dy: -24).contains(element.frame)
     }
 
     func requireFocus(_ id: String, timeout: TimeInterval = 20, _ what: String) {
         if waitUntil(timeout, every: 0.5, { self.focusIs(id) }) { return }
-        fail("\(what): focus is on \(focused.exists ? focused.identifier : "nothing"), not \(id)")
+        fail("\(what): focus is on \(focusedId), not \(id)")
     }
     #endif
 }

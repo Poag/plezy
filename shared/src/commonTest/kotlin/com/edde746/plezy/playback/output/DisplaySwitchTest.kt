@@ -62,6 +62,25 @@ class DisplaySwitchTest {
     }
 
     @Test
+    fun `a switch cut short after it landed settles again before its mode counts`() = runTest {
+        val display = MutableStateFlow<DisplayMode?>(hz60)
+        val switches = ModeSwitches(display)
+        val cut = async { switches.await(hz23976, 23.976, extraDelayMs = 1_000) }
+        runCurrent()
+        display.value = hz23976
+        advanceTimeBy(500)
+        cut.cancel()
+        assertFalse(switches.settledOn(hz23976))
+
+        val again = async { switches.await(hz23976, 23.976, extraDelayMs = 1_000) }
+        advanceTimeBy(2_900)
+        assertFalse(again.isCompleted)
+        advanceTimeBy(200)
+        assertTrue(again.await())
+        assertTrue(switches.settledOn(hz23976))
+    }
+
+    @Test
     fun aDisplayThatIgnoresTheRequestCompletesUnswitchedFromTheWatchdog() = runTest {
         val display = MutableStateFlow<DisplayMode?>(hz60)
         val done = switch(display, hz23976, 23.976)
@@ -215,5 +234,58 @@ class DisplaySwitchTest {
         assertEquals(listOf("hdr", "mode"), calls)
         assertTrue(restore.hdrChanged)
         assertFalse(restore.modeChanged)
+    }
+
+    @Test
+    fun anExitWaitsForTheDisplayToLeaveTheContentModeAndHoldItsNewOne() = runTest {
+        val display = MutableStateFlow<DisplayMode?>(hz23976)
+        val left = async { ModeSwitch.awaitLeft(display, hz23976.id) }
+        advanceTimeBy(500)
+        assertFalse(left.isCompleted)
+        display.value = hz60
+        advanceTimeBy(ModeSwitch.EXIT_SETTLE_MS - 1)
+        assertFalse(left.isCompleted)
+        advanceTimeBy(2)
+        assertTrue(left.isCompleted)
+        assertTrue(left.await())
+    }
+
+    @Test
+    fun anotherModeChangeRestartsTheExitsSettle() = runTest {
+        val display = MutableStateFlow<DisplayMode?>(hz23976)
+        val left = async { ModeSwitch.awaitLeft(display, hz23976.id) }
+        runCurrent()
+        display.value = hz2997
+        advanceTimeBy(200)
+        display.value = hz60
+        advanceTimeBy(ModeSwitch.EXIT_SETTLE_MS - 1)
+        assertFalse(left.isCompleted)
+        advanceTimeBy(2)
+        assertTrue(left.await())
+    }
+
+    @Test
+    fun aReturnToTheContentModeKeepsTheExitWaiting() = runTest {
+        val display = MutableStateFlow<DisplayMode?>(hz23976)
+        val left = async { ModeSwitch.awaitLeft(display, hz23976.id) }
+        runCurrent()
+        display.value = hz60
+        advanceTimeBy(100)
+        display.value = hz23976
+        advanceTimeBy(ModeSwitch.EXIT_SETTLE_MS)
+        assertFalse(left.isCompleted)
+        advanceTimeBy(ModeSwitch.EXIT_WATCHDOG_MS)
+        assertFalse(left.await())
+    }
+
+    @Test
+    fun aDisplayThatNeverLeavesTheContentModeIsGivenUpOnAtTheWatchdog() = runTest {
+        val display = MutableStateFlow<DisplayMode?>(hz23976)
+        val left = async { ModeSwitch.awaitLeft(display, hz23976.id) }
+        advanceTimeBy(ModeSwitch.EXIT_WATCHDOG_MS - 1)
+        assertFalse(left.isCompleted)
+        advanceTimeBy(2)
+        assertTrue(left.isCompleted)
+        assertFalse(left.await())
     }
 }

@@ -8,7 +8,7 @@
       "database": "Öppnar databasen…",
       "migration": "Uppdaterar databasen…"
     },
-    "localNetworkUsage": "Plezy ansluter till dina medieservrar i ditt lokala nätverk."
+    "localNetworkUsage": "Plezy ansluter till dina medieservrar och cast-enheter i ditt lokala nätverk."
   },
   "appIcon": {
     "title": "Appikon",
@@ -55,7 +55,7 @@
     "useBrowser": "Använd webbläsare",
     "quickConnect": "Quick Connect",
     "useQuickConnect": "Använd Quick Connect",
-    "quickConnectInstructions": "Öppna Quick Connect i Jellyfin och ange den här koden.",
+    "quickConnectInstructions": "Öppna Snabbanslutning (Quick Connect) i Jellyfin och ange den här koden.",
     "quickConnectWaiting": "Väntar på godkännande…",
     "quickConnectCancel": "Avbryt",
     "quickConnectExpired": "Quick Connect har gått ut. Försök igen.",
@@ -236,8 +236,6 @@
     "showEpisodeNumberOnCardsDescription": "Visa säsongs- och avsnittsnummer på avsnittskort",
     "showSeasonPostersOnTabs": "Visa säsongsaffischer på flikar",
     "showSeasonPostersOnTabsDescription": "Visa affischen för varje säsong ovanför dess flik",
-    "tvFullCardLayout": "Heltäckande TV-kort",
-    "tvFullCardLayoutDescription": "Använd TV-kort med enbart bild och skådespelarnamn ovanpå",
     "visualEffects": "Visuella effekter",
     "visualEffectsAuto": "Automatiskt",
     "visualEffectsAutoDescription": "Minska effekterna automatiskt på enheter med begränsad prestanda",
@@ -284,7 +282,7 @@
     "resumeMusicOnLaunchDescription": "Öppna den senaste låten pausad där den slutade när appen startar",
     "showChapterMarkersOnTimeline": "Visa kapitelmarkörer på tidslinjen",
     "showChapterMarkersOnTimelineDescription": "Dela upp tidslinjen vid kapitelgränser",
-    "specialsOrdering": "Specialavsnitt i episodordning",
+    "specialsOrdering": "Specialavsnitt i avsnittsordning",
     "specialsOrderingServer": "Serverordning",
     "specialsOrderingAirDate": "Efter sändning",
     "specialsOrderingLast": "Efter säsonger",
@@ -297,7 +295,7 @@
     "videoPlayerNavigationDescription": "Använd piltangenter för att navigera videospelarens kontroller",
     "watchTogetherRelay": "Reläserver för Titta tillsammans",
     "watchTogetherRelayPublic": "Offentlig reläserver",
-    "watchTogetherRelayHint": "https://mitt-rela.exempel.se",
+    "watchTogetherRelayHint": "https://mitt-rela.example.com",
     "watchTogetherRelayInvalid": "Ange en giltig HTTP- eller HTTPS-bas-URL för reläservern.",
     "crashReporting": "Kraschrapportering",
     "crashReportingDescription": "Skickar krascher och fel till Plezy med appversion, enhetsmodell och operativsystem. Filsökvägar, adresser och tokens tas bort.",
@@ -710,7 +708,6 @@
     "showMenu": "Visa meny",
     "goToSeries": "Gå till serie",
     "shufflePlay": "Blanda uppspelning",
-    "shuffleNotAvailableOffline": "Blandad uppspelning är inte tillgänglig offline",
     "fileInfo": "Filinformation",
     "deleteEpisodeFromServer": "Ta bort avsnitt från servern",
     "deleteSeasonFromServer": "Ta bort säsong från servern",
@@ -729,7 +726,7 @@
     "confirmDeleteTarget": "Ta bort ${title} permanent från servern?",
     "deleteMultipleWarning": "Detta omfattar alla avsnitt och deras filer.",
     "deleteEpisodeCountWarning": {
-      "one": "Detta tar bort ${n} avsnitt i den, och dess fil.",
+      "one": "Detta tar bort det enda avsnittet i den, och dess fil.",
       "other": "Detta tar bort alla ${n} avsnitt i den, och deras filer."
     },
     "deleteMultiPartWarning": {
@@ -905,10 +902,10 @@
     "noEpisodesFoundGeneral": "Inga avsnitt hittades",
     "episodesLoadFailed": "Det gick inte att läsa in avsnitt",
     "noResultsFound": "Inga resultat hittades",
-    "sleepTimerSet": "Sovtimer inställd för ${label}",
+    "sleepTimerSet": "Insomningstimer inställd för ${label}",
     "noItemsAvailable": "Inga objekt tillgängliga",
     "failedToCreatePlayQueueNoItems": "Det gick inte att skapa en uppspelningskö – inga objekt",
-    "failedPlayback": "Det gick inte att ${action}: ${error}",
+    "failedPlayback": "Det gick inte att starta uppspelningen: ${error}",
     "serverLimitTitle": "Uppspelningen misslyckades",
     "serverLimitBody": "Serverfel (HTTP 500). En bandbredds-/transkodningsgräns avvisade troligen sessionen. Be ägaren justera den.",
     "serverLimitTranscode": "Prova transkodning",
@@ -943,6 +940,8 @@
     "positionBottom": "Nederst",
     "useMargins": "Använd marginaler",
     "useMarginsDescription": "Tillåt textundertexter utanför videobilden",
+    "hdrBrightness": "Undertextens ljusstyrka i HDR",
+    "hdrBrightnessDescription": "Dämpa undertexter som ser för ljusa ut över HDR-video",
     "bold": "Fet",
     "italic": "Kursiv",
     "renderResolution": "Renderingsupplösning",
@@ -976,7 +975,7 @@
     "presetLoaded": "Förval laddat",
     "presetDeleted": "Förval borttaget",
     "confirmDeletePreset": "Är du säker på att du vill ta bort detta förval?",
-    "configPlaceholder": "gpu-api=vulkan\nhwdec=auto\n# comment",
+    "configPlaceholder": "sub-scale=1.1\naudio-normalize-downmix=yes\n# comment",
     "lineHint": "option=value",
     "addLine": "Lägg till rad",
     "removeLine": "Ta bort rad",
@@ -1150,7 +1149,6 @@
     }
   },
   "discover": {
-    "title": "Upptäck",
     "noContentAvailable": "Inget innehåll tillgängligt",
     "addMediaToLibraries": "Lägg till medieinnehåll i dina bibliotek",
     "continueWatching": "Fortsätt titta",
@@ -1170,7 +1168,6 @@
     "cast": "Rollbesättning",
     "extras": "Trailrar och extramaterial",
     "studio": "Studio",
-    "rating": "Betyg",
     "director": "Regissör",
     "directors": "Regissörer",
     "movie": "Film",
@@ -1302,14 +1299,13 @@
       "dateAdded": "Tillagd",
       "releaseDate": "Releasedatum",
       "rating": "Betyg",
-      "communityRating": "Användarbetyg",
+      "communityRating": "Communitybetyg",
       "criticRating": "Kritikerbetyg",
       "userRating": "Användarbetyg",
       "datePlayed": "Speldatum",
       "playCount": "Antal spelningar",
       "productionYear": "Produktionsår",
       "runtime": "Speltid",
-      "officialRating": "Officiell klassificering",
       "premiereDate": "Premiärdatum",
       "airTime": "Sändningstid",
       "studio": "Studio",
@@ -1329,9 +1325,11 @@
       "no": "Nej",
       "not": "Inte ${value}",
       "valueCount": {
+        "one": "${n} vald",
         "other": "${n} valda"
       },
       "valueCountExcluded": {
+        "one": "${n} exkluderad",
         "other": "${n} exkluderade"
       },
       "searchValues": "Sök värden",
@@ -1390,6 +1388,7 @@
   },
   "startup": {
     "failedTitle": "Plezy kunde inte starta",
+    "windowFailed": "Plezy kunde inte öppna sitt fönster. Det kräver en Wayland-session på Linux eller ett grafikkort med Direct3D 12 på Windows.",
     "failedBody": "Något gick fel under starten. Detaljerna nedan visar vad som misslyckades.",
     "phaseLabel": "Steg",
     "copyDetails": "Kopiera detaljer",
@@ -1401,7 +1400,10 @@
     "resetData": "Rensa appdata",
     "resetConfirmTitle": "Rensa appdata?",
     "resetExplanation": "En rensning tar bort dina inloggade servrar och profiler, dina inställningar och dina nedladdningar med deras filer. Filer i en nedladdningsmapp som du själv har valt behålls. Du loggar in igen efteråt.",
-    "resetFailed": "Appdata kunde inte rensas."
+    "resetFailed": "Appdata kunde inte rensas.",
+    "skipImport": "Starta utan gamla data",
+    "skipImportConfirmTitle": "Starta utan gamla data?",
+    "skipImportExplanation": "Plezy kunde inte föra över servrarna, profilerna, inställningarna och nedladdningarna från den tidigare versionen. Du kan börja om och logga in igen; Plezy försöker inte föra över dem senare. De gamla filerna ligger kvar på den här enheten."
   },
   "navigation": {
     "libraries": "Bibliotek",
@@ -1447,6 +1449,8 @@
     "addedToWatchlist": "Tillagd i bevakningslistan",
     "removedFromWatchlist": "Borttagen från bevakningslistan",
     "watchlistUpdateFailed": "Det gick inte att uppdatera bevakningslistan",
+    "alreadyOnList": "Finns redan i din lista",
+    "entryInUse": "Inte borttagen: posten har visningsstatus eller betyg som skulle tas bort med den.",
     "watchlistNoMatch": "Det gick inte att matcha det här objektet mot en bevakningslista",
     "watchlistLookupFailed": "Det gick inte att kontrollera dina bevakningslistor. Kontrollera anslutningen och försök igen.",
     "notInLibrary": "Finns inte i ditt bibliotek",
@@ -1483,6 +1487,7 @@
       "seasonsAvailable": "${available}/${total} säsonger",
       "nextEpisodeIn": "Avsnitt ${episode} om ${duration}",
       "nextAiringIn": "Nästa om ${duration}",
+      "nextAiringOn": "Nästa den ${date}",
       "episodesShort": {
         "one": "${n} avsn.",
         "other": "${n} avsn."
@@ -1619,6 +1624,7 @@
       "recommendedBy": "Rekommenderad av ${who}",
       "favoritedBy": "Favoritmarkerad av ${who}",
       "unairedEpisodes": {
+        "one": "${n} inte sänt ännu",
         "other": "${n} inte sända ännu"
       },
       "recommendedByPercent": "Rekommenderad av ${percent} av tittarna",
@@ -1638,7 +1644,6 @@
     "serverUnavailable": "Live-TV-servern är inte tillgänglig.",
     "serverNotConnected": "Live-TV-servern är inte ansluten.",
     "noPrograms": "Ingen programinformation är tillgänglig",
-    "liveStreamFailed": "Liveströmmen kunde inte startas",
     "unknownProgram": "Okänt program",
     "unknownHub": "Okänt",
     "channelNumber": "Kanal ${number}",
@@ -1646,8 +1651,6 @@
     "live": "LIVE",
     "premiereBadge": "NY",
     "endedBadge": "AVSLUTAD",
-    "durationHours": "${n}h",
-    "durationMinutes": "${n}m",
     "reloadGuide": "Ladda om programguide",
     "searchGuide": "Sök i programguiden",
     "searchHint": "Sök kanaler och program",
@@ -1704,6 +1707,7 @@
     "processRecordingRules": "Utvärdera regler igen",
     "recordingInProgress": "Spelar in nu",
     "recordingsCount": {
+      "one": "${n} schemalagd",
       "other": "${n} schemalagda"
     },
     "editRule": "Redigera regel",
@@ -1831,6 +1835,7 @@
   },
   "watchTogether": {
     "title": "Titta tillsammans",
+    "roomWithCode": "Rum ${code}",
     "description": "Titta på innehåll synkroniserat med vänner och familj",
     "createRoom": "Skapa rum",
     "creatingRoom": "Skapar rum…",
@@ -2059,6 +2064,7 @@
     "keepSynced": "Håll synkroniserad",
     "downloadOnce": "Ladda ner en gång",
     "keepNUnwatched": {
+      "one": "Behåll ${n} osett",
       "other": "Behåll ${n} osedda"
     },
     "editSyncRule": "Redigera synkregel",
@@ -2152,7 +2158,12 @@
     "unknownSeason": "Okänd säsong",
     "unknownAlbum": "Okänt album",
     "completedOfTotal": "${completed}/${total} slutförda",
+    "episodesOfTotal": {
+      "one": "${completed}/${n} avsnitt",
+      "other": "${completed}/${n} avsnitt"
+    },
     "errorFileNotFound": "Filen hittades inte (404)",
+    "errorFileGone": "Filen finns inte längre på den här enheten. Försök igen för att ladda ned den igen.",
     "errorDownloadNotAllowed": "Servern tillåter inte nedladdning (403)",
     "errorDownloadFailed": "Nedladdningen misslyckades",
     "errorDownloadFailedWithReason": "Nedladdningen misslyckades: ${reason}",
@@ -2411,6 +2422,7 @@
     "requestFailed": "Begäran kunde inte genomföras: ${error}",
     "requestsLoadFailed": "Det gick inte att läsa in alternativ för begäran",
     "nothingToRequest": "Allt är redan tillgängligt eller begärt.",
+    "seriesUnknown": "Seerr kan inte avgöra vilken serie det är. Begär den på din Seerr-webbplats.",
     "statusAvailable": "Tillgänglig",
     "statusPartiallyAvailable": "Delvis tillgänglig",
     "statusRequested": "Begärd",
@@ -2474,9 +2486,11 @@
       "subtitleAllSyncing": "Synkroniserar alla bibliotek",
       "subtitleNoneSyncing": "Ingenting synkroniseras",
       "subtitleBlocked": {
+        "one": "${n} blockerat",
         "other": "${n} blockerade"
       },
       "subtitleAllowed": {
+        "one": "${n} tillåtet",
         "other": "${n} tillåtna"
       },
       "mode": "Filterläge",
@@ -2525,6 +2539,7 @@
     "quickConnectPollRejected": "Servern avvisade avsökningen för Quick Connect",
     "serverTimedOut": "Servern svarade inte i tid",
     "untrustedCertificate": "${url} har ett certifikat som den här enheten inte litar på. Åtgärda certifikatet eller skriv http:// i början av adressen för att ansluta utan kryptering.",
+    "onlyUnencrypted": "Den här servern svarar bara utan kryptering, på ${url}. Försök igen för att använda den adressen.",
     "responseNotJson": "Serversvaret var inte ett giltigt JSON-svar",
     "responseMissingIdentity": "Svaret saknar ett ID eller servernamn – är det här en ${product}-server?",
     "probeFailed": "Kunde inte nå servern: ${error}",
@@ -2572,8 +2587,7 @@
     "live": {
       "badge": "LIVE",
       "atEdge": "Live",
-      "behind": "Live · ${time} efter",
-      "goToLive": "Gå till live"
+      "behind": "Live · ${time} efter"
     },
     "nextEpisode": "Nästa avsnitt",
     "previousEpisode": "Föregående avsnitt",
@@ -2601,14 +2615,11 @@
     "volume": {
       "title": "Volym",
       "level": "${percent} %",
-      "muted": "Ljud av",
-      "mute": "Stäng av ljud",
-      "unmute": "Slå på ljud"
+      "muted": "Ljud av"
     },
     "menu": {
       "audio": "Ljud",
       "subtitles": "Undertexter",
-      "moreSubtitles": "Fler undertexter",
       "reset": "Återställ",
       "subtitleDelayEarlier": "Undertextfördröjning: tidigare",
       "subtitleDelayLater": "Undertextfördröjning: senare",
@@ -2626,7 +2637,6 @@
       "second": "Andra undertext",
       "showAsSecond": "Visa som andra undertext",
       "removeSecond": "Ta bort andra undertext",
-      "otherLanguage": "Övriga",
       "mono": "Mono",
       "stereo": "Stereo",
       "channels": {
@@ -2726,7 +2736,7 @@
       }
     },
     "options": {
-      "title": "Fler reglage",
+      "title": "Alternativ",
       "videoFit": "Bildformat",
       "fit": {
         "contain": "Anpassa",
@@ -2831,18 +2841,12 @@
     "episodeTitle": "${episode} · ${title}"
   },
   "nav": {
-    "back": "Tillbaka",
-    "retry": "Försök igen",
-    "close": "Stäng",
     "dismiss": "Stäng",
     "qrFailed": "Den här länken kan inte visas som en QR-kod.",
     "player": {
       "close": "Stäng spelaren",
-      "fullscreen": "Helskärm",
-      "exitFullscreen": "Avsluta helskärm",
       "rewind": "Spola tillbaka",
-      "fastForward": "Spola framåt",
-      "pictureInPicture": "Bild-i-bild"
+      "fastForward": "Spola framåt"
     },
     "menu": {
       "playback": "Uppspelning",

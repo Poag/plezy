@@ -63,18 +63,10 @@ internal class JellyfinWatchState(private val core: JellyfinCore) {
 
     /**
      * The user data of [item] as a playback left at [position] leaves it, written directly: no session, so no play is
-     * counted and nothing is announced. Emby resets `Played` when it is left out, so it is always sent.
+     * counted and nothing is announced.
      */
     suspend fun writePlayState(item: MediaItem, position: Duration, played: Boolean, lastPlayedAt: Instant) {
-        core.post(
-            core.paths.userItemData(item.id),
-            userQuery,
-            buildJsonObject {
-                put("PlaybackPositionTicks", JsonPrimitive(if (played) 0L else JellyfinTime.msToTicks(position.inWholeMilliseconds)))
-                put("Played", JsonPrimitive(played))
-                put("LastPlayedDate", JsonPrimitive(lastPlayedAt.toString()))
-            },
-        ).throwIfError()
+        postUserData(item, JellyfinTime.msToTicks(position.inWholeMilliseconds), played, lastPlayedAt)
     }
 
     /**
@@ -82,16 +74,37 @@ internal class JellyfinWatchState(private val core: JellyfinCore) {
      * played normally zeroes it, but a replayed stale progress report or another client can leave a position behind
      * and pin the row forever, so the postcondition is checked on the returned user data and repaired when broken.
      * Folders report 0 while the server resets their children, so they never need the repair.
+     *
+     * With [playedAt] the server counts one play more, last played then; without it, it only makes sure there is one. A
+     * repair that fails then is let go: the play is counted, and another try would count it again.
      */
-    suspend fun markWatched(item: MediaItem) {
-        val response = core.post(core.paths.playedItem(item.id), userQuery).throwIfError()
+    suspend fun markWatched(item: MediaItem, playedAt: Instant? = null) {
+        // `yyyyMMddHHmmss` in UTC: Emby takes no other form, Jellyfin this one too.
+        val date = playedAt?.let { listOf("DatePlayed" to it.toString().take(DATE_AND_TIME_LENGTH).filter(Char::isDigit)) }.orEmpty()
+        val response = core.post(core.paths.playedItem(item.id), userQuery + date).throwIfError()
         val positionMs = JellyfinTime.ticksToMs(response.obj?.long("PlaybackPositionTicks"))
         if (positionMs == null || positionMs <= 0) return
         Log.d(TAG) { "Item stayed resumable after mark-played; clearing its resume position" }
+        try {
+            postUserData(item, positionTicks = 0, played = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (playedAt == null) throw e
+            Log.w(TAG, e) { "the resume position of ${item.id} stayed" }
+        }
+    }
+
+    /** Emby marks an item unplayed when `Played` is left out, so it is always sent. */
+    private suspend fun postUserData(item: MediaItem, positionTicks: Long, played: Boolean, lastPlayedAt: Instant? = null) {
         core.post(
             core.paths.userItemData(item.id),
             userQuery,
-            buildJsonObject { put("PlaybackPositionTicks", JsonPrimitive(0)) },
+            buildJsonObject {
+                put("PlaybackPositionTicks", JsonPrimitive(positionTicks))
+                put("Played", JsonPrimitive(played))
+                if (lastPlayedAt != null) put("LastPlayedDate", JsonPrimitive(lastPlayedAt.toString()))
+            },
         ).throwIfError()
     }
 
@@ -131,6 +144,8 @@ internal class JellyfinWatchState(private val core: JellyfinCore) {
     }
 
     private companion object {
+        /** `2026-12-01T10:00:00`. */
+        const val DATE_AND_TIME_LENGTH = 19
         const val TAG = "JellyfinWatchState"
     }
 }

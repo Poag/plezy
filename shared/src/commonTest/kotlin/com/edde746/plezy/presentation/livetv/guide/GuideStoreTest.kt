@@ -1,6 +1,7 @@
 package com.edde746.plezy.presentation.livetv.guide
 
 import com.edde746.plezy.input.InputKey
+import com.edde746.plezy.livetv.LiveTvChannel
 import com.edde746.plezy.livetv.LiveTvProgram
 import com.edde746.plezy.livetv.groupLiveTvChannelsBySource
 import com.edde746.plezy.livetv.scopeKey
@@ -143,18 +144,18 @@ class GuideStoreTest {
 
         h.serverA.complete(2, "Current A")
         runCurrent()
-        assertEquals(2, h.serverB.requests.size)
-        assertEquals(newer.from, h.serverB.requests[1].from)
-        assertEquals(newer.to, h.serverB.requests[1].to)
+        assertEquals(3, h.serverB.requests.size)
+        assertEquals(newer.from, h.serverB.requests[2].from)
+        assertEquals(newer.to, h.serverB.requests[2].to)
 
-        h.serverB.complete(1, "Current B")
+        h.serverB.complete(2, "Current B")
         runCurrent()
         assertEquals(listOf("Current A"), h.titles("A"))
         assertEquals(listOf("Current B"), h.titles("B"))
 
         h.serverA.complete(1, "Obsolete A")
         runCurrent()
-        assertEquals(2, h.serverB.requests.size)
+        assertEquals(3, h.serverB.requests.size)
         assertEquals(listOf("Current A"), h.titles("A"))
         assertEquals(listOf("Current B"), h.titles("B"))
     }
@@ -672,6 +673,22 @@ class GuideStoreTest {
         runCurrent()
         assertEquals(0, h.state.channelMenu)
         assertEquals(emptyList<GuideEvent>(), h.events)
+    }
+
+    @Test
+    fun anOpenChannelMenuStaysOnItsChannelAsOthersComeAndClosesWithIt() = runTest {
+        val h = GuideHarness.oneServer(this)
+        h.completeInitialEmpty()
+        val added = h.channels[0].copy(key = "added", number = "0")
+        fun show(channels: List<LiveTvChannel>) = h.store.setChannels(channels, groupLiveTvChannelsBySource(channels), emptySet())
+        h.store.openChannelMenu(0)
+        show(listOf(added) + h.channels)
+        assertEquals(1, h.state.channelMenu)
+
+        val requests = h.state.focusRequest
+        show(listOf(added))
+        assertNull(h.state.channelMenu)
+        assertEquals(requests + 1, h.state.focusRequest)
     }
 
     @Test

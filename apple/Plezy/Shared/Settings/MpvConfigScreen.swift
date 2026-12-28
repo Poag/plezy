@@ -3,16 +3,12 @@ import PlezyKit
 
 /// mpv.conf: the one document, as a monospace text editor (iOS, macOS) or, on Apple TV, one field per line with
 /// Remove line and Add line; the Linux note; then the presets (Save as Preset..., each preset loading on a press, with
-/// Delete). Edits save on their own, debounced by the store; Back waits for the last one and stays, saying so, when
-/// it failed (on Apple TV, whose Back the system handles, a page left writes what is pending as it goes).
+/// Delete). Edits save on their own, debounced by the store, which writes what is pending as the page is left.
 /// Harness names: `settings.mpv.<text|line.i|line.i.number|line.i.remove|addLine|savePreset|preset.i|preset.i.delete>`.
 struct MpvConfigScreen: View {
-    let app: AppModel
-
     @State private var model: SettingsStoreModel<any MpvConfigStore, MpvConfigUiState>?
 
     init(app: AppModel, route: any Route) {
-        self.app = app
         _model = State(initialValue: .retained(
             app: app, route: route, key: "settings.mpv",
             create: { app.session.settings.mpvConfig() },
@@ -23,17 +19,15 @@ struct MpvConfigScreen: View {
 
     var body: some View {
         if let model {
-            MpvConfigContent(app: app, model: model)
+            MpvConfigContent(model: model)
         }
     }
 }
 
 private struct MpvConfigContent: View {
-    let app: AppModel
     let model: SettingsStoreModel<any MpvConfigStore, MpvConfigUiState>
 
-    @State private var text = ""
-    @State private var toast: String?
+    @State private var toast: SettingsEventMessage?
     @State private var naming = false
     @State private var deleting: String?
     /// The line editor's field with focus, by line.
@@ -42,7 +36,7 @@ private struct MpvConfigContent: View {
     @State private var addedLine: Int?
 
     var body: some View {
-        let state = model.state.state
+        let state = model.state.now
         let store = model.store
         let mpv = T.shared.mpvConfig
         SettingsPageFrame(title: mpv.title, id: SettingsPageId.mpvConfig.probe) {
@@ -54,24 +48,27 @@ private struct MpvConfigContent: View {
                     if state.lineEditor {
                         lineRows(state, store)
                     } else {
-                        TextEditor(text: $text)
-                            .font(.footnote.monospaced())
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            #endif
-                            .frame(minHeight: 240)
-                            .overlay(alignment: .topLeading) {
-                                if text.isEmpty {
-                                    Text(mpv.configPlaceholder)
-                                        .font(.footnote.monospaced())
-                                        .foregroundStyle(.tertiary)
-                                        .padding(.top, 8)
-                                        .padding(.leading, 5)
-                                        .allowsHitTesting(false)
+                        StoreText(value: state.text, send: { store.edit(text: $0) }) { text in
+                            TextEditor(text: text)
+                                .font(.footnote.monospaced())
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .frame(minHeight: 240)
+                                .overlay(alignment: .topLeading) {
+                                    if text.wrappedValue.isEmpty {
+                                        Text(mpv.configPlaceholder)
+                                            .font(.footnote.monospaced())
+                                            .foregroundStyle(.tertiary)
+                                            .padding(.top, 8)
+                                            .padding(.leading, 5)
+                                            .allowsHitTesting(false)
+                                    }
                                 }
-                            }
-                            .accessibilityIdentifier("settings.mpv.text")
+                                .accessibilityIdentifier("settings.mpv.text")
+                                .keepsTypedQuotes()
+                        }
                     }
                     #endif
                 } footer: {
@@ -111,16 +108,6 @@ private struct MpvConfigContent: View {
             }
             .settingsForm()
         }
-        #if !os(tvOS)
-        .navigationBarBackButtonHidden(true)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button(action: leave) { Image(systemName: "chevron.backward") }
-                    .accessibilityLabel(T.shared.nav.back)
-                    .accessibilityIdentifier("settings.mpv.back")
-            }
-        }
-        #endif
         .appSheet(isPresented: $naming) {
             SettingTextSheet(
                 row: SettingTextRow(
@@ -148,20 +135,11 @@ private struct MpvConfigContent: View {
             },
             onCancel: { deleting = nil }
         )
-        .toast(toast, id: "settings.toast") { toast = nil }
-        .onChange(of: state.text, initial: true) { _, stored in
-            if text != stored { text = stored }
-        }
-        .onChange(of: text) { _, typed in
-            if typed != model.state.state.text { store.edit(text: typed) }
-        }
+        .toast(toast?.text, id: "settings.toast", isError: toast?.error == true) { toast = nil }
         .task { await model.state.observe() }
         .task {
-            for await message in store.messages { toast = message.text }
+            for await message in store.messages { toast = message }
         }
-        #if os(tvOS)
-        .onDisappear { Task { _ = await Self.flush(UncheckedBox(store)) } }
-        #endif
     }
 
     /// The TV line editor: a row per line, then Add line, which puts focus in the new line's field (Select opens its
@@ -183,18 +161,6 @@ private struct MpvConfigContent: View {
             }
     }
 
-    /// Back: once what is pending is written; a write that failed keeps the page, saying so.
-    private func leave() {
-        let store = UncheckedBox(model.store)
-        Task {
-            if await Self.flush(store) {
-                app.navigator.back()
-            } else {
-                toast = T.shared.settings.saveFailed
-            }
-        }
-    }
-
     /// Writes what is pending, after the last edit; then stores the document as the preset `name`.
     private func savePreset(_ name: String) {
         let store = UncheckedBox(model.store)
@@ -202,7 +168,7 @@ private struct MpvConfigContent: View {
             if await Self.flush(store) {
                 store.value.savePreset(name: name.trimmingCharacters(in: .whitespaces))
             } else {
-                toast = T.shared.settings.saveFailed
+                toast = SettingsEventMessage(text: T.shared.settings.saveFailed, error: true)
             }
         }
     }
@@ -222,16 +188,6 @@ private struct ConfigLine: View {
     let store: any MpvConfigStore
     let focus: FocusState<Int?>.Binding
 
-    @State private var text: String
-
-    init(index: Int, line: String, store: any MpvConfigStore, focus: FocusState<Int?>.Binding) {
-        self.index = index
-        self.line = line
-        self.store = store
-        self.focus = focus
-        _text = State(initialValue: line)
-    }
-
     var body: some View {
         HStack(spacing: 16) {
             Text("\(index + 1)")
@@ -239,20 +195,16 @@ private struct ConfigLine: View {
                 .mutedForeground()
                 .frame(width: 48, alignment: .trailing)
                 .accessibilityIdentifier("settings.mpv.line.\(index).number")
-            TextField(T.shared.mpvConfig.lineHint, text: $text, prompt: Text(T.shared.mpvConfig.lineHint))
-                .font(.body.monospaced())
-                .autocorrectionDisabled()
-                .focused(focus, equals: index)
-                .accessibilityIdentifier("settings.mpv.line.\(index)")
+            StoreText(value: line, send: { store.editLine(index: Int32(index), text: $0) }) { text in
+                TextField(T.shared.mpvConfig.lineHint, text: text, prompt: Text(T.shared.mpvConfig.lineHint))
+                    .font(.body.monospaced())
+                    .autocorrectionDisabled()
+                    .focused(focus, equals: index)
+                    .accessibilityIdentifier("settings.mpv.line.\(index)")
+            }
             IconButton(systemImage: "xmark", label: T.shared.mpvConfig.removeLine, id: "settings.mpv.line.\(index).remove") {
                 store.removeLine(index: Int32(index))
             }
-        }
-        .onChange(of: line) { _, stored in
-            if text != stored { text = stored }
-        }
-        .onChange(of: text) { _, typed in
-            if typed != line { store.editLine(index: Int32(index), text: typed) }
         }
     }
 }

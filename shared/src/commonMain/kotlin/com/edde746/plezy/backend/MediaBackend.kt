@@ -29,7 +29,6 @@ import com.edde746.plezy.model.WatchedRule
 import kotlinx.coroutines.flow.Flow
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
-import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 /** Items a hub preview asks for. */
@@ -38,7 +37,7 @@ const val DEFAULT_HUB_PREVIEW_LIMIT: Int = 20
 /** People [MediaBackend.searchPeople] returns by default. */
 const val DEFAULT_PEOPLE_SEARCH_LIMIT: Int = 20
 
-/** How old a cached full-detail row may be to start playback without a round trip. */
+/** How old a cached full-detail row may be to start playback, or to give an item's external ids, without a round trip. */
 val PLAYBACK_METADATA_CACHE_FRESHNESS: Duration = 5.minutes
 
 /**
@@ -108,8 +107,8 @@ interface MediaBackend {
     val liveTv: LiveTvSupport
 
     /**
-     * The committed authentication session. Compare by identity: an effective credential or profile change installs a
-     * new object; failed and no-op updates keep it.
+     * The committed authentication session. Compare by identity: an effective credential change installs a new object;
+     * failed and no-op updates keep it.
      */
     val authenticationSessionId: Any
 
@@ -119,16 +118,10 @@ interface MediaBackend {
      */
     val cacheServerId: String get() = serverId.value
 
-    /** Cache-only mode: reads serve cached rows and never touch the network. */
-    var isOfflineMode: Boolean
-
     val cache: BackendCache
 
     /** Releases HTTP resources and long-lived state. Idempotent. */
     fun close()
-
-    /** Lets in-flight requests finish for up to [drainTimeout], then [close]s. */
-    suspend fun closeGracefully(drainTimeout: Duration = 2.seconds) = close()
 
     /** A fresh library-change channel the caller owns, or null when the backend has none. */
     fun createLibraryEventChannel(): LibraryEventChannel? = null
@@ -136,16 +129,13 @@ interface MediaBackend {
     /** An auth-required lightweight probe. Never throws: 401 → AUTH_ERROR, 403 → ACCESS_DENIED, else failures OFFLINE. */
     suspend fun checkHealth(): HealthStatus
 
-    /** The server's own unique id; null when the probe fails. */
-    suspend fun getMachineIdentifier(): String?
-
     /** Headers the player sends with direct-play URLs. */
     val streamHeaders: Map<String, String>
 
     /**
      * [url], one of this server's media URLs with its credentials taken off (`withoutCredentials`), with this client's
      * access token added back, on the endpoint the client uses now where the server has several: a download's request
-     * as it is sent, each attempt.
+     * as it is sent, each attempt. A URL on none of the server's addresses comes back as it is, without the token.
      */
     fun authorizeDownloadUrl(url: String): String
 
@@ -160,7 +150,8 @@ interface MediaBackend {
 
     // Libraries and browse.
 
-    suspend fun fetchLibraries(): List<MediaLibrary>
+    /** The server's libraries. Plex keeps the list it connected with and asks the server again only with [refresh]. */
+    suspend fun fetchLibraries(refresh: Boolean = false): List<MediaLibrary>
 
     /** One page of a library ([LibraryQuery.offset], [LibraryQuery.limit]). [libraryKind] disambiguates a Jellyfin shows library. */
     suspend fun fetchLibraryPagedContent(libraryId: String, query: LibraryQuery, libraryKind: MediaKind? = null): LibraryPage<MediaItem>
@@ -192,9 +183,13 @@ interface MediaBackend {
 
     /**
      * The item; null on an online 404 or an unparseable 200. Other statuses throw. Cached metadata only while offline or
-     * after a transient transport failure.
+     * after a transient transport failure; with [cached] false that failure throws.
      */
-    suspend fun fetchItem(id: String): MediaItem?
+    suspend fun fetchItem(id: String, cached: Boolean = true): MediaItem?
+
+    /** The items of [ids] from one request, in no particular order; one the server doesn't have is left out. Failures throw. */
+    suspend fun fetchItems(ids: List<String>): List<MediaItem>
+
 
     /**
      * The item and its on-deck episode. [onItemReady] may paint early: called only strictly before the whole lookup
@@ -214,6 +209,12 @@ interface MediaBackend {
 
     /** Empty only when the server maps the item to nothing (a 404 included); every other failure throws. */
     suspend fun fetchExternalIds(itemId: String): ExternalIds
+
+    /**
+     * [fetchExternalIds] of each of [itemIds], asked together in as few requests as the server allows, best effort: an
+     * item whose read failed is left out (and read again when next asked).
+     */
+    suspend fun fetchExternalIds(itemIds: Collection<String>): Map<String, ExternalIds>
 
     /**
      * Every library movie or show verified against [ids], never truncated. Null: this backend can't run the query
@@ -268,8 +269,7 @@ interface MediaBackend {
         diagnostics: HubFetchDiagnostics? = null,
     ): List<MediaHub>
 
-    suspend fun fetchMoreHubItems(hubId: String, limit: Int? = null): List<MediaItem>
-
+    /** A page of everything in a hub (View All); the next one starts [LibraryPage.rowCount] rows on. */
     suspend fun fetchMoreHubItemsPage(hubId: String, start: Int? = null, size: Int? = null): LibraryPage<MediaItem>
 
     // Search.
@@ -282,8 +282,11 @@ interface MediaBackend {
 
     // Watch state and ratings. Transport only: watch-state events are the callers'.
 
-    /** Afterwards the item is no longer in Continue Watching. */
-    suspend fun markWatched(item: MediaItem)
+    /**
+     * Afterwards the item is no longer in Continue Watching. With [playedAt] this records a playback that finished then:
+     * one play more, however many the server has (a MediaBrowser mark without it adds none to an item that has one).
+     */
+    suspend fun markWatched(item: MediaItem, playedAt: Instant? = null)
 
     suspend fun markUnwatched(item: MediaItem)
 
@@ -295,9 +298,8 @@ interface MediaBackend {
 
     /**
      * MediaBrowser only: sets the user's state of [item] as a playback left at [position] leaves it, without a playback
-     * session (which would count a play and stamp it now): [played] (the position cleared) or the position, last
-     * played at [lastPlayedAt]. Plex replays progress as a timeline report instead and throws
-     * [UnsupportedOperationException].
+     * session (which would count a play and stamp it now): the position and the [played] flag, last played at
+     * [lastPlayedAt]. Plex replays progress as a timeline report instead and throws [UnsupportedOperationException].
      */
     suspend fun writePlayState(item: MediaItem, position: Duration, played: Boolean, lastPlayedAt: Instant)
 
@@ -313,6 +315,7 @@ interface MediaBackend {
         itemId: String,
         position: Duration,
         duration: Duration? = null,
+        isPaused: Boolean = false,
         playSessionId: String? = null,
         playMethod: String? = null,
         liveStreamId: String? = null,
@@ -383,9 +386,6 @@ interface MediaBackend {
     ): ExternalPlaybackTarget?
 
     // Music.
-
-    /** Newest first. */
-    suspend fun fetchArtistAlbums(artist: MediaItem): List<MediaItem>
 
     suspend fun fetchArtistDiscography(artist: MediaItem): List<ArtistDiscographyGroup>
 
@@ -471,6 +471,15 @@ data class ItemWithOnDeck(val item: MediaItem?, val onDeckEpisode: MediaItem?)
 /** A backend that pages a season's episodes without extras or virtual placeholders (MediaBrowser). */
 interface SeasonEpisodePaging {
     suspend fun fetchSeasonEpisodesPage(seriesId: String, seasonId: String, start: Int? = null, size: Int? = null): LibraryPage<MediaItem>
+}
+
+/**
+ * A backend whose stopped report writes the item's resume point and takes the device's now playing away even for a video
+ * the server never heard started (MediaBrowser): one that never showed ends its transcode alone.
+ */
+interface TranscodeStopping {
+    /** Stops the server's encode of [playSessionId]; best effort. */
+    suspend fun stopTranscode(playSessionId: String)
 }
 
 /**

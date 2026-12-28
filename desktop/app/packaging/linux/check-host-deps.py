@@ -3,9 +3,9 @@
 
   check-host-deps.py <tree> --arch x64|arm64
 
-<tree> is stage-image.py's: the app image with plezy.sh and lib/mpv-deps. The app carries JetBrains Runtime, libmpv
-and the Ubuntu libraries in lib/mpv-deps, and takes everything else from the host: the C library, the graphics,
-Wayland and X11 stack, audio, fonts, VA-API and the libraries libmpv was linked against. A library the packages don't
+<tree> is stage-image.py's: the app image with plezy.sh and lib/mpv-deps. The app carries its Java runtime, libmpv
+and the Ubuntu libraries in lib/mpv-deps, and takes everything else from the host: the C library, the graphics and
+Wayland stack, D-Bus, audio, fonts, VA-API and the libraries libmpv was linked against. A library the packages don't
 declare installs cleanly and then fails the app on a system without it, so this derives what the tree needs from the
 tree itself and fails on every library build-packages.py's DEPENDS lacks:
 
@@ -18,9 +18,15 @@ tree itself and fails on every library build-packages.py's DEPENDS lacks:
 A library resolved inside the tree is the app's own; one that resolves nowhere is an error. For each host library,
 dpkg says which deb package provides it, which (or a name it Provides) must be declared; the rpm and pacman packages
 that provide it are recorded in OTHER_DISTROS, as this host can't ask Fedora or Arch, and must be declared. A declared
-package that provides none of the libraries is an error too: the lists hold what the app needs, nothing else. Runs on
-Ubuntu 24.04 (dpkg-query), the release's build host. PLEZY_HOST_TOOLS names a directory searched for readelf, ldd,
-ldconfig and dpkg-query ahead of PATH (the tests' stand-ins).
+package that provides none of the libraries is an error too: the lists hold what the app needs, nothing else.
+
+The C library is on every system, so no library check names it; its version is what differs. The newest GLIBC_ symbol
+version any of those ELF objects needs (readelf's version needs) must be linux_image.py's GLIBC_MIN, which each
+format's DEPENDS declares (GLIBC_DEPENDS): a tree that needs a newer one would install where it can't load, and one
+that needs an older one would refuse systems it runs on.
+
+Runs on Ubuntu 24.04 (dpkg-query), the release's build host. PLEZY_HOST_TOOLS names a directory searched for readelf,
+ldd, ldconfig and dpkg-query ahead of PATH (the tests' stand-ins).
 """
 
 import argparse
@@ -34,7 +40,7 @@ import sys
 import tempfile
 import zipfile
 
-from linux_image import ARCHITECTURES, MPV_DEPS, elf_machine
+from linux_image import ARCHITECTURES, GLIBC_DEPENDS, GLIBC_MIN, MPV_DEPS, elf_machine
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -43,35 +49,31 @@ BASELINE = ("linux-vdso.so", "ld-linux", "libc.so", "libm.so", "libpthread.so", 
             "libresolv.so", "libnss_")
 
 # Loaded by name at run time (dlopen, or the JDK's FFM SymbolLookup.libraryLookup): libsecret and GLib
-# (LibsecretStore), EGL, wayland-egl, wayland-client and X11 (mpv-engine-desktop's video plane, kmp-kit's window code), and JetBrains
-# Runtime's: fontconfig (its font manager) and, in an X11 session, XRandR (its display modes).
+# (LibsecretStore), EGL, wayland-egl and wayland-client (mpv-engine-desktop's video plane, kmp-kit's portal dialogs'
+# parent), and GLESv2 (compose-dcomp's window, which draws through it).
 DLOPENED = (
     "libsecret-1.so.0",
     "libglib-2.0.so.0",
     "libEGL.so.1",
     "libwayland-egl.so.1",
     "libwayland-client.so.0",
-    "libX11.so.6",
-    "libfontconfig.so.1",
-    "libXrandr.so.2",
+    "libGLESv2.so.2",
 )
 
 # The rpm (Fedora) and pacman (Arch) package that provides each host library.
 OTHER_DISTROS = {
     "libEGL.so.1": {"rpm": "libglvnd-egl", "pacman": "libglvnd"},
     "libGL.so.1": {"rpm": "libglvnd-glx", "pacman": "libglvnd"},
+    "libGLESv2.so.2": {"rpm": "libglvnd-gles", "pacman": "libglvnd"},
     "libX11.so.6": {"rpm": "libX11", "pacman": "libx11"},
-    "libXext.so.6": {"rpm": "libXext", "pacman": "libxext"},
-    "libXi.so.6": {"rpm": "libXi", "pacman": "libxi"},
-    "libXrandr.so.2": {"rpm": "libXrandr", "pacman": "libxrandr"},
-    "libXrender.so.1": {"rpm": "libXrender", "pacman": "libxrender"},
-    "libXtst.so.6": {"rpm": "libXtst", "pacman": "libxtst"},
     "libasound.so.2": {"rpm": "alsa-lib", "pacman": "alsa-lib"},
+    "libdbus-1.so.3": {"rpm": "dbus-libs", "pacman": "dbus"},
     "libdrm.so.2": {"rpm": "libdrm", "pacman": "libdrm"},
     "libfontconfig.so.1": {"rpm": "fontconfig", "pacman": "fontconfig"},
     "libfreetype.so.6": {"rpm": "freetype", "pacman": "freetype2"},
     "libfribidi.so.0": {"rpm": "fribidi", "pacman": "fribidi"},
     "libgbm.so.1": {"rpm": "mesa-libgbm", "pacman": "mesa"},
+    "libgcc_s.so.1": {"rpm": "libgcc", "pacman": "gcc-libs"},
     "libglib-2.0.so.0": {"rpm": "glib2", "pacman": "glib2"},
     "libgnutls.so.30": {"rpm": "gnutls", "pacman": "gnutls"},
     "libharfbuzz.so.0": {"rpm": "harfbuzz", "pacman": "harfbuzz"},
@@ -92,6 +94,13 @@ OTHER_DISTROS = {
 }
 
 HOST_TOOLS = os.environ.get("PLEZY_HOST_TOOLS")
+
+# A version need in readelf -V's output: `0x0010:   Name: GLIBC_2.38  Flags: none  Version: 7`.
+GLIBC_NEED = re.compile(r"Name: GLIBC_(\d+(?:\.\d+)+)\s")
+
+
+def version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
 
 
 def run(*command: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -126,10 +135,12 @@ def objects(tree: Path, machine: int, unpacked: Path) -> list[Path]:
     return found
 
 
-def needs(tree: Path, machine: int, arch: str) -> tuple[dict[str, str], list[str]]:
-    """soname → host path of each library the tree needs from the host, and the problems found on the way."""
+def needs(tree: Path, machine: int, arch: str) -> tuple[dict[str, str], str | None, list[str]]:
+    """soname → host path of each library the tree needs from the host, the newest glibc version it needs (None for
+    none), and the problems found on the way."""
     environment = {**os.environ, "LD_LIBRARY_PATH": f"{tree / MPV_DEPS}:{tree / 'lib' / 'runtime' / 'lib' / 'server'}"}
     host: dict[str, str] = {}
+    glibc: str | None = None
     problems: list[str] = []
     with tempfile.TemporaryDirectory() as unpacked:
         for path in objects(tree, machine, Path(unpacked)):
@@ -138,6 +149,9 @@ def needs(tree: Path, machine: int, arch: str) -> tuple[dict[str, str], list[str
             if header.returncode != 0:
                 problems.append(f"readelf could not read {name}: {header.stderr.strip()}")
                 continue
+            for version in GLIBC_NEED.findall(run("readelf", "-V", str(path)).stdout):
+                if glibc is None or version_key(version) > version_key(glibc):
+                    glibc = version
             direct = re.findall(r"\(NEEDED\)\s+Shared library: \[([^]]+)\]", header.stdout)
             if not direct:
                 continue
@@ -167,7 +181,7 @@ def needs(tree: Path, machine: int, arch: str) -> tuple[dict[str, str], list[str
             host.setdefault(soname, paths[0])
         else:
             problems.append(f"the app loads {soname} at run time, which this host doesn't have")
-    return host, problems
+    return host, glibc, problems
 
 
 def deb_names(path: str) -> tuple[str, set[str]]:
@@ -190,10 +204,17 @@ def main() -> int:
         parser.error(f"{tree} is not a staged app tree (bin/Plezy, {MPV_DEPS})")
 
     depends = declared_depends()
-    host, errors = needs(tree, ARCHITECTURES[args.arch][1], args.arch)
+    host, glibc, errors = needs(tree, ARCHITECTURES[args.arch][1], args.arch)
     if not host and not errors:
         errors.append(f"ldd found no host library for {tree} at all, which proves nothing")
+    if glibc != GLIBC_MIN:
+        errors.append(f"the app's ELF objects need glibc {glibc}, not linux_image.py's GLIBC_MIN {GLIBC_MIN}, which the "
+                      "packages declare: set GLIBC_MIN to what they need")
     used = {distro: set() for distro in depends}
+    for distro, entry in GLIBC_DEPENDS.items():
+        if entry not in depends[distro]:
+            errors.append(f"DEPENDS['{distro}'] lacks the C library, {entry}")
+        used[distro].add(entry)
     owners = {}
     for soname, path in sorted(host.items()):
         owner, names = deb_names(path)
@@ -220,7 +241,8 @@ def main() -> int:
         print(f"::error::{error}", file=sys.stderr)
     if errors:
         return 1
-    print(f"Every one of the {len(host)} libraries the app needs from the host is declared for deb, rpm and pacman:")
+    print(f"The app needs glibc {glibc}, which deb, rpm and pacman declare, and every one of the {len(host)} libraries "
+          "it needs from the host is declared for them:")
     for soname, owner in owners.items():
         print(f"  {soname:<26} {owner:<24} {OTHER_DISTROS[soname]['rpm']:<20} {OTHER_DISTROS[soname]['pacman']}")
     return 0

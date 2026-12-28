@@ -27,7 +27,7 @@ class JellyfinWatchStateTest {
         val server = withPosition(12_000_000_000)
         JellyfinWatchState(server.core()).markWatched(item)
         assertEquals(listOf("POST /UserPlayedItems/item-1?userId=user-1", "POST /UserItems/item-1/UserData?userId=user-1"), server.log())
-        assertEquals("""{"PlaybackPositionTicks":0}""", server.requests.last().body)
+        assertEquals("""{"PlaybackPositionTicks":0,"Played":true}""", server.requests.last().body)
     }
 
     @Test
@@ -38,7 +38,7 @@ class JellyfinWatchStateTest {
             listOf("POST /Users/user-1/PlayedItems/item-1?userId=user-1", "POST /Users/user-1/Items/item-1/UserData?userId=user-1"),
             server.log(),
         )
-        assertEquals("""{"PlaybackPositionTicks":0}""", server.requests.last().body)
+        assertEquals("""{"PlaybackPositionTicks":0,"Played":true}""", server.requests.last().body, "Emby marks an item unplayed when Played is left out")
     }
 
     @Test
@@ -46,6 +46,33 @@ class JellyfinWatchStateTest {
         val server = withPosition(0)
         JellyfinWatchState(server.core()).markWatched(item)
         assertEquals(listOf("POST /UserPlayedItems/item-1?userId=user-1"), server.log())
+    }
+
+    /** Emby answers any other form of the date with a 500. */
+    @Test
+    fun aFinishedPlaybackIsMarkedPlayedAtItsTime() = runTest {
+        for (at in listOf("2026-12-01T09:05:07Z", "2026-12-01T09:05:07.123Z")) {
+            val server = withPosition(0)
+            JellyfinWatchState(server.core()).markWatched(item, Instant.parse(at))
+            JellyfinWatchState(server.core(MediaBrowserDialect.EMBY)).markWatched(item, Instant.parse(at))
+            assertEquals(
+                listOf(
+                    "POST /UserPlayedItems/item-1?userId=user-1&DatePlayed=20261201090507",
+                    "POST /Users/user-1/PlayedItems/item-1?userId=user-1&DatePlayed=20261201090507",
+                ),
+                server.log(),
+            )
+        }
+    }
+
+    @Test
+    fun aCountedPlaybackWhosePositionCannotBeClearedIsNotRefused() = runTest {
+        val server = JellyfinTestServer { req ->
+            if (req.path.endsWith("/UserData")) FakeResponse(500) else FakeResponse(body = """{"ItemId":"item-1","Played":true,"PlaybackPositionTicks":12000000000}""")
+        }
+        JellyfinWatchState(server.core()).markWatched(item, Instant.parse("2026-12-01T09:05:07Z"))
+        assertEquals(2, server.requests.size)
+        assertFailsWith<MediaServerHttpException> { JellyfinWatchState(server.core()).markWatched(item) }
     }
 
     @Test
@@ -189,9 +216,10 @@ class JellyfinWatchStateTest {
         assertEquals(
             listOf(
                 """{"PlaybackPositionTicks":120000000,"Played":false,"LastPlayedDate":"2026-12-01T10:00:00Z"}""",
-                """{"PlaybackPositionTicks":0,"Played":true,"LastPlayedDate":"2026-12-01T10:00:00Z"}""",
+                """{"PlaybackPositionTicks":120000000,"Played":true,"LastPlayedDate":"2026-12-01T10:00:00Z"}""",
             ),
             server.requests.map { it.body },
+            "a watched item played again in part keeps where it was left",
         )
     }
 }

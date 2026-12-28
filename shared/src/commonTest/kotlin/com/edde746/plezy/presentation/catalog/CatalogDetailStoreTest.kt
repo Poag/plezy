@@ -30,6 +30,8 @@ import com.edde746.plezy.catalog.CatalogSource
 import com.edde746.plezy.catalog.CatalogSourceId
 import com.edde746.plezy.catalog.CatalogSourceMaterial
 import com.edde746.plezy.catalog.CatalogTag
+import com.edde746.plezy.catalog.matching.LibraryWatchlistCandidates
+import com.edde746.plezy.data.TestClock
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.ExternalIds
 import com.edde746.plezy.model.MediaItem
@@ -40,6 +42,7 @@ import com.edde746.plezy.model.MediaVersion
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.presentation.explore.CatalogSourcesState
 import com.edde746.plezy.presentation.seerr.SeerrBlock
+import com.edde746.plezy.presentation.seerr.SeerrRequestOffer
 import com.edde746.plezy.seerr.SeerrPermission
 import com.edde746.plezy.servers.FakeWatchClients
 import com.edde746.plezy.servers.LibraryLookupResult
@@ -55,7 +58,6 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
@@ -111,6 +113,29 @@ class CatalogDetailStoreTest {
         assertEquals("Overview", harness.state.overview)
         assertTrue(harness.state.cast.isEmpty())
         assertTrue(harness.state.related.isEmpty())
+    }
+
+    @Test
+    fun aTitleWithoutAnIdToLookUpDoesNotBlameTheServers() = runTest {
+        val anime = ITEM.copy(source = CatalogSourceId.ANILIST, ids = CatalogItemIds(anilist = 5))
+        val harness = DetailHarness(
+            this,
+            FakeCatalogSource(detail = { throw IllegalStateException("detail unavailable") }),
+            item = anime,
+            match = { LibraryLookupResult(emptyList(), emptySet(), emptySet(), emptySet(), unqueriedServerIds = setOf(ServerId("s1"))) },
+        )
+        runCurrent()
+
+        assertEquals(CatalogLibrarySection.SaidByStatus, harness.state.library)
+    }
+
+    @Test
+    fun aFailedDetailKeepsTheCastTheRowBrought() = runTest {
+        val source = FakeCatalogSource(detail = { throw IllegalStateException("detail unavailable") })
+        val harness = DetailHarness(this, source, item = ITEM.copy(cast = listOf(CatalogCastMember("First Actor", "Lead"))))
+        runCurrent()
+
+        assertEquals(listOf("First Actor"), harness.state.cast.map { it.name })
     }
 
     @Test
@@ -375,6 +400,16 @@ class CatalogDetailStoreTest {
         runCurrent()
         assertTrue(harness.state.settled)
         assertEquals(CatalogRequestAction(1, "Catalog Movie"), harness.state.request)
+    }
+
+    @Test
+    fun aUserWhoMayOnlyRequest4kGetsRequestWhereTheInstanceTakesIt() = runTest {
+        val permissions = flowOf(SeerrPermission.REQUEST_4K_MOVIE)
+        val offered = DetailHarness(this, FakeCatalogSource(), seerr = true, permissions = permissions)
+        val withheld = DetailHarness(this, FakeCatalogSource(), seerr = true, permissions = permissions, offered = false)
+        runCurrent()
+        assertEquals(CatalogRequestAction(1, "Catalog Movie"), offered.state.request)
+        assertNull(withheld.state.request)
     }
 
     @Test
@@ -680,7 +715,7 @@ class CatalogDetailStoreTest {
     }
 
     @Test
-    fun pressesDuringAWatchlistChangeEndWhereTheLastOneAsked() = runTest {
+    fun aPressDuringAWatchlistChangeDoesNothing() = runTest {
         val source = FakeCatalogSource()
         val gate = CompletableDeferred<Unit>()
         source.addGate = gate
@@ -691,18 +726,18 @@ class CatalogDetailStoreTest {
         runCurrent()
         harness.store.toggleWatchlist()
         runCurrent()
-        assertEquals(CatalogWatchlistAction(false, T.explore.addToWatchlist), harness.state.watchlist, "the undo shows at once")
-        assertEquals(0, source.removeCalls, "nothing more while the change runs")
+        val on = CatalogWatchlistAction(true, T.explore.removeFromWatchlist)
+        assertEquals(on, harness.state.watchlist, "the running change's state")
         gate.complete(Unit)
         runCurrent()
 
         assertEquals(1, source.addCalls)
-        assertEquals(1, source.removeCalls)
-        assertEquals(CatalogWatchlistAction(false, T.explore.addToWatchlist), harness.state.watchlist)
+        assertEquals(0, source.removeCalls)
+        assertEquals(on, harness.state.watchlist)
     }
 
     @Test
-    fun pressesAfterTheAccountIsReplacedDuringAChangeGoToTheNewAccount() = runTest {
+    fun aPressStaysWithTheAccountItWasMadeOn() = runTest {
         val source = FakeCatalogSource()
         val gate = CompletableDeferred<Unit>()
         source.addGate = gate
@@ -714,13 +749,16 @@ class CatalogDetailStoreTest {
         val replaced = FakeCatalogSource()
         harness.sources.value = CatalogSourcesState(connected = listOf(replaced))
         runCurrent()
-        harness.store.toggleWatchlist()
-        harness.store.toggleWatchlist()
+        val off = CatalogWatchlistAction(false, T.explore.addToWatchlist)
+        assertEquals(off, harness.state.watchlist, "the new account's own")
         gate.complete(Unit)
         runCurrent()
-
         assertEquals(1, source.addCalls)
-        assertEquals(0, source.removeCalls)
+        assertEquals(0, replaced.addCalls)
+        assertEquals(off, harness.state.watchlist)
+
+        harness.store.toggleWatchlist()
+        runCurrent()
         assertEquals(1, replaced.addCalls)
         assertEquals(CatalogWatchlistAction(true, T.explore.removeFromWatchlist), harness.state.watchlist)
     }
@@ -773,6 +811,7 @@ class CatalogDetailStoreTest {
         assertEquals("Open on StreamCo", link.label)
 
         harness.store.openLink(link.url)
+        runCurrent()
 
         assertEquals(listOf("https://example.com/watch"), host.opened)
         assertEquals(T.explore.detail.linkUnavailable, harness.state.message)
@@ -785,6 +824,7 @@ class CatalogDetailStoreTest {
         runCurrent()
 
         harness.store.playTrailer()
+        runCurrent()
 
         assertEquals(listOf("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), host.opened)
         assertEquals(T.explore.detail.trailerUnavailable, harness.state.message)
@@ -810,6 +850,7 @@ class CatalogDetailStoreTest {
         assertTrue(harness.state.hasTrailer)
 
         harness.store.playTrailer()
+        runCurrent()
 
         assertEquals(listOf("youtube://www.youtube.com/watch?v=dQw4w9WgXcQ"), host.opened)
         assertNull(harness.state.message)
@@ -822,6 +863,7 @@ class CatalogDetailStoreTest {
         runCurrent()
 
         harness.store.playTrailer()
+        runCurrent()
 
         assertEquals(T.explore.detail.trailerUnavailable, harness.state.message)
     }
@@ -884,6 +926,7 @@ class CatalogDetailStoreTest {
         runCurrent()
 
         harness.store.playTrailer()
+        runCurrent()
 
         assertEquals("trailer-1", host.played.single().id)
         assertEquals(listOf("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), host.opened)
@@ -1135,6 +1178,7 @@ class CatalogDetailStoreTest {
         communityRatings: (CatalogItem) -> Flow<List<MediaRatingSource>> = { flowOf(emptyList()) },
         libraries: Flow<List<MediaLibrary>> = flowOf(emptyList()),
         requestBlock: suspend (MediaKind, Int) -> SeerrBlock? = { _, _ -> null },
+        offered: Boolean = true,
     ) {
         val matchCalls = mutableListOf<CatalogItem>()
         val lookups = mutableListOf<Pair<MediaKind, Int>>()
@@ -1144,6 +1188,7 @@ class CatalogDetailStoreTest {
         val store = CatalogDetailStore(
             opening = item,
             sources = sources,
+            watchlistCandidates = LibraryWatchlistCandidates { sources.value.connected },
             seerrPermissions = permissions,
             matchLibrary = { lookupItem ->
                 val pass = passes[minOf(matchCalls.size, passes.size - 1)]
@@ -1154,14 +1199,14 @@ class CatalogDetailStoreTest {
             clients = clients,
             libraries = libraries,
             communityRatings = communityRatings,
-            seerrRequestBlock = { kind, tmdbId ->
+            seerrRequestOffer = { kind, tmdbId ->
                 lookups += kind to tmdbId
-                requestBlock(kind, tmdbId)
+                SeerrRequestOffer(offered, requestBlock(kind, tmdbId))
             },
             seerrRequested = requested,
             host = host,
             parentScope = scope.backgroundScope,
-            clock = FixedClock,
+            clock = TestClock(Instant.parse("2026-01-01T00:00:00Z").toEpochMilliseconds()),
         )
         val state: CatalogDetailUiState get() = store.state.value
     }
@@ -1178,7 +1223,7 @@ class CatalogDetailStoreTest {
 
         override suspend fun youTubeAppInstalled(): Boolean = youTubeInstalled
 
-        override fun openUrl(url: String): Boolean {
+        override suspend fun openUrl(url: String): Boolean {
             opened += url
             return openSucceeds
         }
@@ -1262,10 +1307,6 @@ class CatalogDetailStoreTest {
             fetched += id
             return extras
         }
-    }
-
-    private object FixedClock : Clock {
-        override fun now(): Instant = Instant.parse("2026-01-01T00:00:00Z")
     }
 
     private companion object {

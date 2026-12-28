@@ -1,5 +1,6 @@
 package com.edde746.plezy.downloads
 
+import com.edde746.plezy.backend.artworkStorageKey
 import com.edde746.plezy.crypto.cryptoProvider
 import com.edde746.plezy.data.settings.DeviceSettingsRepository
 import com.edde746.plezy.log.Log
@@ -69,12 +70,15 @@ data class SafTarget(val components: List<String>, val fileName: String)
  *
  * A video's subtitles go to `<video without extension>_subs/<stream id>.<ext>`. Paths inside the base directory are
  * stored relative to it ([toRelativePath]); everything else absolute.
+ *
+ * @param serverAddresses every address a Jellyfin or Emby server is known under; empty for another server.
  */
 class DownloadStorageService(
     private val platform: DownloadStoragePlatform,
     private val settings: DeviceSettingsRepository,
     private val fileSystem: FileSystem = SystemFileSystem,
     private val clock: Clock = Clock.System,
+    private val serverAddresses: (ServerId) -> List<String> = { emptyList() },
 ) {
     private var customDownloadPath: String? = null
     private var customPathType: String = PATH_TYPE_FILE
@@ -149,8 +153,9 @@ class DownloadStorageService(
         return directory
     }
 
-    /** The artwork directory, created: `artwork` beside a custom folder when writable, else `<base>/artwork`. */
+    /** The artwork directory, created and then kept until [refreshCustomPath]: `artwork` beside a custom folder when writable, else `<base>/artwork`. */
     fun getArtworkDirectory(): String {
+        artworkDirectoryPath?.let { return it }
         val custom = customFileRootPath
         if (custom != null) {
             val beside = LocalPath.join(LocalPath.dirname(custom), ARTWORK)
@@ -175,18 +180,25 @@ class DownloadStorageService(
         }
     }
 
-    /**
-     * The artwork file of [thumbPath] (an artwork storage key) on [serverId]: `<artwork>/<md5 of "serverId:key">.jpg`.
-     * Null before [initialize].
-     */
-    fun getArtworkPathSync(serverId: ServerId, thumbPath: String): String? {
-        val directory = artworkDirectoryPath ?: return null
-        return LocalPath.join(directory, "${md5Hex("$serverId:$thumbPath")}.jpg")
-    }
-
-    /** [getArtworkPathSync] after resolving the artwork directory. */
+    /** The artwork file of [thumbPath] (an artwork storage key) on [serverId]: `<artwork>/<md5 of "serverId:key">.jpg`. */
     fun getArtworkPathFromThumb(serverId: ServerId, thumbPath: String): String =
         LocalPath.join(getArtworkDirectory(), "${md5Hex("$serverId:$thumbPath")}.jpg")
+
+    /**
+     * Every file the image [pathOrUrl] (a raw artwork path or URL, or its storage key) of [serverId] can be saved as,
+     * the one it is saved as now first. A Jellyfin or Emby image's key holds the address the server was reached at, so
+     * the image can have been saved under another of the server's addresses.
+     */
+    fun artworkFiles(serverId: ServerId, pathOrUrl: String): Sequence<String> = sequence {
+        val key = artworkStorageKey(pathOrUrl)
+        yield(getArtworkPathFromThumb(serverId, key))
+        // As a key spells them (host in lower case, no default port).
+        val addresses = serverAddresses(serverId).map { artworkStorageKey("$it$KEY_PROBE").removeSuffix(KEY_PROBE) }
+        val address = addresses.filter { key.startsWith("$it/") }.maxByOrNull { it.length } ?: return@sequence
+        for (other in addresses.distinct()) {
+            if (other != address) yield(getArtworkPathFromThumb(serverId, other + key.removePrefix(address)))
+        }
+    }
 
     /**
      * The scrub previews saved with [ratingKey]'s download on [serverId], whatever the download location:
@@ -208,20 +220,38 @@ class DownloadStorageService(
     fun getVideoFilePath(serverId: ServerId, ratingKey: String, extension: String): String =
         LocalPath.join(getMediaDirectory(serverId, ratingKey), "video.$extension")
 
-    /** `<downloads>/<serverId>/<itemId>/subtitles`, created. */
-    fun getSubtitlesDirectory(serverId: ServerId, ratingKey: String): String =
-        ensureDirectoryExists(LocalPath.join(getMediaDirectory(serverId, ratingKey), "subtitles"))
-
-    fun getSubtitlePath(serverId: ServerId, ratingKey: String, trackId: Int, extension: String): String =
-        LocalPath.join(getSubtitlesDirectory(serverId, ratingKey), "$trackId.$extension")
+    /** `<base>/downloads`, whatever folder downloads go to now: a document's sidecars live there. */
+    val appDownloadsDirectory: String get() = LocalPath.join(baseAppDirectoryPath(), DOWNLOADS)
 
     /**
-     * The app-managed subtitle directory of file [partIndex] (0-based, above 0) of an item stacked across several
-     * files, used when that file is a storage-access-framework document: `part<N>` under [getSubtitlesDirectory], so
-     * one file's sidecars are never offered while another plays. Not created here.
+     * The subtitles of an item's storage-access-framework documents: `<serverId>/<itemId>/subtitles` in
+     * [appDownloadsDirectory], a later file's ([partIndex] above 0, of a stacked item) in `part<N>` below it, so one
+     * file's sidecars are never offered while another plays. Not created here.
      */
-    fun getPartSubtitlesDirectory(serverId: ServerId, ratingKey: String, partIndex: Int): String =
-        LocalPath.join(getDownloadsDirectory(), *itemComponents(serverId.value, ratingKey).toTypedArray(), "subtitles", "part${partIndex + 1}")
+    fun documentSubtitlesDirectory(serverId: ServerId, ratingKey: String, partIndex: Int = 0): String {
+        val item = LocalPath.join(appDownloadsDirectory, *itemComponents(serverId.value, ratingKey).toTypedArray(), "subtitles")
+        return if (partIndex == 0) item else LocalPath.join(item, "part${partIndex + 1}")
+    }
+
+    /**
+     * The path in [appDownloadsDirectory] that earlier releases named a movie's or episode's document sidecars after
+     * (`<path>_subs`, an episode's `<path>.jpg`); null for other kinds.
+     */
+    fun earlierDocumentSidecarBase(item: MediaItem, showYear: Int? = null): String? {
+        if (item.title == null) return null
+        return when {
+            item.isEpisode -> LocalPath.join(appDownloadsDirectory, *getEpisodeSafPathComponents(item, showYear).toTypedArray(), getEpisodeSafBaseName(item))
+            item.isMovie -> LocalPath.join(appDownloadsDirectory, *getMovieSafPathComponents(item).toTypedArray(), getMovieSafBaseName(item))
+            else -> null
+        }
+    }
+
+    /** The `subtitles` folder beside [videoPath] in the item's own `<serverId>/<itemId>` folder; null in any other folder. */
+    fun itemFolderSubtitlesDirectory(serverId: ServerId, ratingKey: String, videoPath: String): String? {
+        val folder = LocalPath.dirname(videoPath)
+        val names = listOf(LocalPath.basename(LocalPath.dirname(folder)), LocalPath.basename(folder))
+        return if (names == itemComponents(serverId.value, ratingKey)) LocalPath.join(folder, "subtitles") else null
+    }
 
     /**
      * The path (or bare name) of file [partIndex] (0-based, above 0) of an item stacked across several files, beside
@@ -232,45 +262,20 @@ class DownloadStorageService(
         return "${LocalPath.withoutExtension(firstFilePath)} - part${partIndex + 1}.$extension"
     }
 
-    /** Whether [fileBaseName] (no extension) names a later file of the item whose first file is [firstFileBaseName]. */
-    fun isPartFileBaseName(firstFileBaseName: String, fileBaseName: String): Boolean {
-        val prefix = "$firstFileBaseName - part"
-        if (!fileBaseName.startsWith(prefix)) return false
-        val number = fileBaseName.substring(prefix.length).toIntOrNull() ?: return false
-        return number > 1 && fileBaseName == "$prefix$number"
-    }
-
     fun getMovieDirectory(movie: MediaItem): String = downloadsSubdirectory(getMovieSafPathComponents(movie))
 
     fun getMovieVideoPath(movie: MediaItem, extension: String): String =
         LocalPath.join(getMovieDirectory(movie), getMovieSafFileName(movie, extension))
 
-    /** `<downloads>/TV Shows/<Show> (<Year>)`; [showYear] is the show's premiere year (an episode's year can differ). */
-    fun getShowDirectory(metadata: MediaItem, showYear: Int? = null): String =
-        downloadsSubdirectory(getShowSafPathComponents(metadata, showYear))
-
-    /** The season directory of an episode ([MediaItem.parentIndex] is its season). */
+    /**
+     * The season directory of an episode ([MediaItem.parentIndex] is its season); [showYear] is the show's premiere
+     * year (an episode's year can differ).
+     */
     fun getSeasonDirectory(metadata: MediaItem, showYear: Int? = null): String =
         downloadsSubdirectory(getEpisodeSafPathComponents(metadata, showYear))
 
     fun getEpisodeVideoPath(episode: MediaItem, extension: String, showYear: Int? = null): String =
         LocalPath.join(getSeasonDirectory(episode, showYear), "${formatEpisodeFileName(episode)}.$extension")
-
-    /** The thumbnail earlier releases saved beside an episode's video. */
-    fun getEpisodeThumbnailPath(episode: MediaItem, showYear: Int? = null): String =
-        LocalPath.join(getSeasonDirectory(episode, showYear), "${formatEpisodeFileName(episode)}.jpg")
-
-    fun getEpisodeSubtitlesDirectory(episode: MediaItem, showYear: Int? = null): String =
-        ensureDirectoryExists(LocalPath.join(getSeasonDirectory(episode, showYear), "${formatEpisodeFileName(episode)}_subs"))
-
-    fun getEpisodeSubtitlePath(episode: MediaItem, trackId: Int, extension: String, showYear: Int? = null): String =
-        LocalPath.join(getEpisodeSubtitlesDirectory(episode, showYear), "$trackId.$extension")
-
-    fun getMovieSubtitlesDirectory(movie: MediaItem): String =
-        ensureDirectoryExists(LocalPath.join(getMovieDirectory(movie), "${movieFileBaseName(movie)}_subs"))
-
-    fun getMovieSubtitlePath(movie: MediaItem, trackId: Int, extension: String): String =
-        LocalPath.join(getMovieSubtitlesDirectory(movie), "$trackId.$extension")
 
     /** A downloaded video's sidecar subtitle directory: its path with the extension replaced by `_subs`. */
     fun sidecarSubtitlesDirectoryPath(videoPath: String): String = videoPath.replace(EXTENSION, "_subs")
@@ -336,6 +341,28 @@ class DownloadStorageService(
         return candidates.firstOrNull { fileSystem.exists(Path(it)) } ?: candidates.firstOrNull() ?: toAbsolutePath(storedPath)
     }
 
+    /**
+     * The file a download wrote as [storedPath], to delete: unlike [ensureAbsolutePath], never a same-named file in the
+     * app's storage while the folder it was written to is away. Only a path inside the app's storage, or inside its
+     * container before that moved ([isMovedContainer]), follows it.
+     */
+    fun writtenPath(storedPath: String): String {
+        val resolved = ensureAbsolutePath(storedPath)
+        if (!LocalPath.isAbsolute(storedPath)) return resolved
+        val base = baseAppDirectoryPath()
+        val root = storedPath.substringBeforeLast("/$DOWNLOADS/")
+        return if (LocalPath.isWithin(base, storedPath) || isMovedContainer(root, base)) resolved else LocalPath.normalize(storedPath)
+    }
+
+    /** Whether [earlier] and [now] are one directory of an iOS container that moved: the same but for its UUID. */
+    private fun isMovedContainer(earlier: String, now: String): Boolean {
+        val before = earlier.split('/')
+        val after = now.split('/')
+        if (before.size != after.size) return false
+        val changed = before.indices.filter { before[it] != after[it] }
+        return changed.size == 1 && CONTAINER_ID.matches(before[changed[0]]) && CONTAINER_ID.matches(after[changed[0]])
+    }
+
     /** `["Movies", "<Title> (<Year>)"]`. */
     fun getMovieSafPathComponents(movie: MediaItem): List<String> = listOf("Movies", movieFolderName(movie))
 
@@ -345,10 +372,6 @@ class DownloadStorageService(
 
     fun getShowSafPathComponents(metadata: MediaItem, showYear: Int? = null): List<String> =
         listOf("TV Shows", showFolderName(metadata, showYear))
-
-    /** A season's own components: its number is [MediaItem.index]. */
-    fun getSeasonSafPathComponents(season: MediaItem, showYear: Int? = null): List<String> =
-        listOf("TV Shows", showFolderName(season, showYear), "Season ${pad(season.index ?: 0)}")
 
     /** `["Music", "<Album artist>", "<Album>"]`, `Unknown Artist`/`Unknown Album` when missing or emptied. */
     fun getTrackSafPathComponents(track: MediaItem): List<String> {
@@ -443,6 +466,7 @@ class DownloadStorageService(
         private const val TAG = "DownloadStorage"
         internal const val DOWNLOADS = "downloads"
         internal const val ARTWORK = "artwork"
+        private const val KEY_PROBE = "/?a=1"
         const val PATH_TYPE_FILE = "file"
         const val PATH_TYPE_SAF = "saf"
         const val SCRUB_PREVIEW_BIF = "index.bif"
@@ -450,6 +474,7 @@ class DownloadStorageService(
         private const val PREVIEWS = "previews"
         private val EXTENSION = Regex("""\.[^.]+$""")
         private val ILLEGAL = Regex("""[<>:"/\\|?*\u0000-\u001F\u007F]""")
+        private val CONTAINER_ID = Regex("[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
         private val EDGE_DOTS = Regex("""^\.+|\.+$""")
 
         /** The most UTF-8 bytes a name part takes, leaving room in a 255-byte file name for its prefix, tag and suffix. */
@@ -493,7 +518,6 @@ class DownloadStorageService(
 
         @OptIn(DelicateCryptographyApi::class)
         internal fun md5Hex(text: String): String =
-            cryptoProvider.get(MD5).hasher().hashBlocking(text.encodeToByteArray())
-                .joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
+            cryptoProvider.get(MD5).hasher().hashBlocking(text.encodeToByteArray()).toHexString()
     }
 }

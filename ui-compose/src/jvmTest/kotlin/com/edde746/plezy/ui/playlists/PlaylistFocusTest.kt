@@ -26,6 +26,7 @@ import com.edde746.plezy.model.LibraryPage
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaPlaylist
+import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.playlists.PlaylistDetailStore
 import com.edde746.plezy.strings.T
@@ -59,6 +60,16 @@ class PlaylistFocusTest {
     @Test
     fun thePageOpensWithFocusOnPlay() = runComposeUiTest {
         page()
+        onNode(hasText(T.common.play) and hasClickAction()).assertIsFocused()
+    }
+
+    /** Up from the first entry goes back to Play, never to the actions after it (Delete playlist, one OK from asking). */
+    @Test
+    fun upFromTheFirstEntryGoesToPlay() = runComposeUiTest {
+        page()
+        key(Key.DirectionDown)
+        onNodeWithText("First").assertIsFocused()
+        key(Key.DirectionUp)
         onNode(hasText(T.common.play) and hasClickAction()).assertIsFocused()
     }
 
@@ -153,7 +164,8 @@ class PlaylistFocusTest {
 
     /** A store over [client]'s editable video playlist. */
     private fun storeOver(client: MediaBackend) = PlaylistDetailStore(
-        client = client,
+        client = { client },
+        serverId = ServerId(SERVER),
         playlistId = PLAYLIST,
         cardOptions = { CardOptions() },
         play = { _, _, _ -> },
@@ -190,7 +202,7 @@ class PlaylistFocusTest {
 
         /** A server holding one editable video playlist of [items]; it accepts every move, telling [moved] the item and its new index. */
         fun playlistServer(items: List<MediaItem>, moved: (MediaItem, Int) -> Unit = { _, _ -> }): MediaBackend =
-            Proxy.newProxyInstance(MediaBackend::class.java.classLoader, arrayOf(MediaBackend::class.java)) { _, method, args ->
+            Proxy.newProxyInstance(MediaBackend::class.java.classLoader, arrayOf(MediaBackend::class.java)) { proxy, method, args ->
                 when (method.name) {
                     "fetchPlaylistMetadata" -> MediaPlaylist(id = PLAYLIST, backend = BackendKind.JELLYFIN, title = "Binge", playlistType = "video")
                     "fetchPlaylistPage" -> LibraryPage(items, totalCount = items.size)
@@ -198,6 +210,7 @@ class PlaylistFocusTest {
                     "getServerId" -> SERVER
                     "toString" -> "PlaylistServer"
                     "hashCode" -> 0
+                    "equals" -> proxy === args[0]
                     else -> null
                 }
             } as MediaBackend

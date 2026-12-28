@@ -69,6 +69,7 @@ enum class ShellBack {
  * - An [availability] not [ShellAvailability.decided] yet changes nothing: the chrome waits for it to be.
  * - While the player is open the chrome holds what it shows: an [availability] change, going offline included, applies
  *   once the player closes, so a stream plays on through it (and fails on its own when its server is really gone).
+ *   The sign-in and the required profile picker hold it the same way, until the app is entered.
  * - [back]: pops the shown stack; at another destination's root shows the first; at the first's root arms the exit for
  *   3 s, and a second back in that window exits. On the Apple TV the system takes that back instead.
  */
@@ -144,7 +145,7 @@ class ShellStore(
         navigator.select(libraries)
     }
 
-    /** A destination picked: the start's pending one, an offline switch's return and the armed exit are dropped. */
+    /** A destination picked or opened: the start's pending one, an offline switch's return and the armed exit are dropped. */
     private fun picked() {
         pending = null
         if (offline) autoSwitched = false
@@ -161,9 +162,7 @@ class ShellStore(
     /** Opens [destination] at its root (a library opened from an item, a link); ignored while it doesn't show. */
     fun openAtRoot(destination: TopLevelDestination) {
         if (destination !in visible) return
-        pending = null
-        if (offline) autoSwitched = false
-        disarmExit()
+        picked()
         navigator.select(destination)
     }
 
@@ -200,10 +199,14 @@ class ShellStore(
         scope.cancel()
     }
 
-    /** Applies [availability] once it is decided and differs from what shows, unless the player is open: held until it closes. */
+    /**
+     * Applies [availability] once it is decided and differs from what shows, unless the player is open or the sign-in or
+     * the required picker holds the shown stack: held until the player closes, or the app is entered. Switching away
+     * under a gate would leave it on its stack, out of sight, to show again later.
+     */
     private fun follow() {
         val next = availability.value
-        if (next.decided && next != applied && Route.Player !in navigator.stacks.value) changed(next)
+        if (next.decided && next != applied && !navigator.gated && Route.Player !in navigator.stacks.value) changed(next)
     }
 
     private fun changed(next: ShellAvailability) {
@@ -214,11 +217,7 @@ class ShellStore(
         visible = visibleFor(next)
         navigator.first = visible.first()
         val shown = navigator.stacks.value.shown
-        // The sign-in or the required picker holds the shown stack until the app is entered: switching away would leave
-        // it there, out of sight, to show again once the device is back online.
-        val gated = navigator.backStack.value.first().let { it == Route.SignIn || it == Route.ProfilePicker(required = true) }
         when {
-            gated -> Unit
             offline && !wasOffline -> {
                 lastOnline = shown
                 if (shown !in visible) {
@@ -246,8 +245,10 @@ class ShellStore(
     }
 
     private fun disarmExit() {
-        exitWindow?.cancel()
+        val armed = exitWindow ?: return
+        armed.cancel()
         exitWindow = null
+        publish()
     }
 
     private fun visibleFor(availability: ShellAvailability) =

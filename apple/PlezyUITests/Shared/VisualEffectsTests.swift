@@ -9,11 +9,6 @@ import XCTest
 ///   channel's step writing the hex digits anew in upper case, and the number dialog naming its steps ("Намали",
 ///   "Увеличи").
 final class VisualEffectsTests: PlezyUITestCase {
-    private var server: String {
-        if let given = ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"], !given.isEmpty { return given }
-        return "jellyfin=maestro:maestro@http://192.168.0.15:28096"
-    }
-
     /// The element labelled `label`, of any type.
     private func labelled(_ label: String) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
@@ -25,7 +20,7 @@ final class VisualEffectsTests: PlezyUITestCase {
             settings: ["theme_mode=dark", "visual_effects=full"],
             // Music libraries browse in Libraries, which has no element of the library's own: the session opens on
             // the artist (as MusicTests' do).
-            arguments: ["--dev-server", server, "--dev-open-music", "artist=Plezy Test Artist"]
+            arguments: ["--dev-server", Self.testServer, "--dev-open-music", "artist=Plezy Test Artist"]
         )
         require("music.artist", timeout: 90, "Plezy Test Artist's screen")
         let album = labelled("Sine Album")
@@ -58,14 +53,16 @@ final class VisualEffectsTests: PlezyUITestCase {
     /// follows the switch live, to dark and back; where it doesn't (iOS 27's simulators: every app stays light), the
     /// live part is noted as unproven and the rest still holds.
     func testSystemThemeFollowsTheDevice() {
+        // Not a `defer`, which a failure's end of the test skips.
+        addTeardownBlock { @MainActor in XCUIDevice.shared.appearance = .light }
         XCUIDevice.shared.appearance = .light
-        launchDev(settings: ["theme_mode=system"], arguments: ["--dev-server", server, "--dev-open", "settings"])
+        launchDev(settings: ["theme_mode=system"], arguments: ["--dev-server", Self.testServer, "--dev-open", "settings"])
         require("settings.screen", timeout: 60, "Settings")
         let light = luminance(within: 5) { $0 >= 0.6 }
         shot("system light device")
         if light < 0.6 { fail("System on a light device paints dark (luminance \(light))") }
 
-        launchDev(settings: ["theme_mode=dark"], arguments: ["--dev-server", server, "--dev-open", "settings"])
+        launchDev(settings: ["theme_mode=dark"], arguments: ["--dev-server", Self.testServer, "--dev-open", "settings"])
         require("settings.screen", timeout: 60, "Settings")
         let dark = luminance(within: 5) { $0 <= 0.4 }
         shot("dark light device")
@@ -73,7 +70,6 @@ final class VisualEffectsTests: PlezyUITestCase {
 
         let systemSettings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
         XCUIDevice.shared.appearance = .dark
-        defer { XCUIDevice.shared.appearance = .light }
         systemSettings.launch()
         let switches = luminance(within: 5) { $0 <= 0.4 } <= 0.4
         systemSettings.terminate()
@@ -81,7 +77,7 @@ final class VisualEffectsTests: PlezyUITestCase {
             XCTContext.runActivity(named: "The simulator applies no appearance switch to its apps: System's live switch is unproven here") { _ in }
             return
         }
-        launchDev(settings: ["theme_mode=system"], arguments: ["--dev-server", server, "--dev-open", "settings"])
+        launchDev(settings: ["theme_mode=system"], arguments: ["--dev-server", Self.testServer, "--dev-open", "settings"])
         require("settings.screen", timeout: 60, "Settings")
         let darkDevice = luminance(within: 5) { $0 <= 0.4 }
         shot("system dark device")
@@ -126,7 +122,7 @@ final class VisualEffectsTests: PlezyUITestCase {
     #if os(tvOS)
     func testValueControlsNameTheirSteps() {
         let strings = BulgarianStrings.self
-        launchDev(settings: ["theme_mode=dark"], languages: ["bg"], arguments: ["--dev-open", "settings", "--dev-server", server])
+        launchDev(settings: ["theme_mode=dark"], languages: ["bg"], arguments: ["--dev-open", "settings", "--dev-server", Self.testServer])
         require("settings.screen", timeout: 90, "Settings")
         // Settings' rows settle as the rest of its content comes, before focus walks them.
         Thread.sleep(forTimeInterval: 2)

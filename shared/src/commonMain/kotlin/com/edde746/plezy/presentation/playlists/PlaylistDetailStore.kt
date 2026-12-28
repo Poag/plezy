@@ -9,13 +9,23 @@ import com.edde746.plezy.model.EpisodePosterMode
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaPlaylist
+import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.model.formatEpisodeLabel
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.MediaCardUi
 import com.edde746.plezy.presentation.browse.PagedCards
+import com.edde746.plezy.presentation.browse.RemovedItems
 import com.edde746.plezy.presentation.browse.toCardUi
 import com.edde746.plezy.presentation.detail.AppendPager
 import com.edde746.plezy.presentation.detail.SectionLoad
+import com.edde746.plezy.presentation.detail.followEdits
+import com.edde746.plezy.presentation.detail.followMarks
+import com.edde746.plezy.presentation.detail.onDeletion
+import com.edde746.plezy.presentation.detail.onRemoval
+import com.edde746.plezy.presentation.metadata.EditedItem
+import com.edde746.plezy.servers.DeletionEvent
+import com.edde746.plezy.servers.RemovalEvent
+import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
@@ -28,6 +38,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -70,35 +81,51 @@ data class PlaylistDetailState(
 }
 
 /**
- * The playlist [playlistId] of [client]'s server: loads 200 entries at a time, all of them in turn, and edits them
- * optimistically: a move or removal shows at once and goes to the server; a refusal puts the order back as it was, an
- * error (the outcome unknown) loads the playlist again. Main thread only.
+ * The playlist [playlistId] of [client]'s server (as connected now, null while it isn't): loads 200 entries at a time,
+ * all of them in turn, and edits them optimistically: a move or removal shows at once and goes to the server; a refusal
+ * puts the order back as it was, an error (the outcome unknown) loads the playlist again. Main thread only.
  *
- * @param fresh the items with the watch state the app knows, now and as it changes.
+ * @param watchState the watch state the app knows over the server's: the rows show it.
  * @param play plays the playlist from an item (shuffled, or from its first item when null).
  * @param delete asks, then deletes the playlist, calling back once it is gone.
  * @param openMenu opens an item's menu.
  * @param message shows a message (a snackbar): the text and whether it is an error.
  */
 class PlaylistDetailStore(
-    private val client: MediaBackend,
+    private val client: () -> MediaBackend?,
+    private val serverId: ServerId,
     private val playlistId: String,
     private val cardOptions: () -> CardOptions,
-    private val fresh: (List<MediaItem>) -> Flow<List<MediaItem>> = { flowOf(it) },
+    private val watchState: WatchStateStore? = null,
     private val play: (MediaPlaylist, shuffle: Boolean, startIndex: Int?) -> Unit,
     private val delete: (MediaPlaylist, onDeleted: () -> Unit) -> Unit,
     private val openMenu: (MediaItem) -> Unit,
     private val back: () -> Unit,
     private val message: (String, Boolean) -> Unit,
     parentScope: CoroutineScope,
+    /** The removals the user makes: an item being deleted leaves the rows at once. */
+    removals: Flow<RemovalEvent> = emptyFlow(),
+    /** Items whose metadata was edited: a loaded one is fetched again. */
+    edited: Flow<EditedItem> = emptyFlow(),
+    /** The items deleted, here or by another app. */
+    deletions: Flow<DeletionEvent> = emptyFlow(),
+    /** Emits when playlists change (an item added to one): the rows are read again in place. */
+    playlistsChanged: Flow<Any?> = emptyFlow(),
 ) {
     private val scope = parentScope.childScope()
     private val mutableState = MutableStateFlow(PlaylistDetailState())
     private val items = MutableStateFlow<List<MediaItem>>(emptyList())
-    private val pages = AppendPager({ start -> client.fetchPlaylistPage(playlistId, start, AppendPager.PAGE_SIZE) }, ::paged)
+    private val removed = RemovedItems()
+    private val pages = AppendPager(MediaItem::playlistItemId, { start -> requireClient().fetchPlaylistPage(playlistId, start, AppendPager.PAGE_SIZE) }, ::paged, removed::contains, landing = { watchState?.landing() })
     private var playlist: MediaPlaylist? = null
     private var pending = false
+
+    /** The playlist changed on the server while a change of the user's was [pending]: it is read again after that. */
+    private var stale = false
     private var moveOrigin: Pair<Int, List<MediaItem>>? = null
+
+    /** The rows a change the server refuses goes back to, while it is [pending]. */
+    private var undo: List<MediaItem> = emptyList()
     private var loadJob: Job? = null
     private var moreJob: Job? = null
     private var shown: List<MediaItem> = emptyList()
@@ -109,9 +136,52 @@ class PlaylistDetailStore(
     init {
         scope.launch {
             @OptIn(ExperimentalCoroutinesApi::class)
-            items.flatMapLatest(fresh).collect { publish(it) }
+            items.flatMapLatest(::fresh).collect { publish(it) }
+        }
+        watchState?.let { known ->
+            scope.launch {
+                pages.followMarks(known) {
+                    moveOrigin = moveOrigin?.let { (index, before) -> index to known.settled(before) }
+                    undo = known.settled(undo)
+                    items.value = pages.items
+                }
+            }
+        }
+        scope.launch {
+            removals.collect {
+                if (pages.holds(it::isOrHolds)) cancelMove()
+                pages.onRemoval(removed, it)
+            }
+        }
+        scope.launch {
+            deletions.collect {
+                if (!it.isDownloadOnly && pages.holds(it::isOrHolds)) cancelMove()
+                if (pages.onDeletion(removed, it)) refresh()
+            }
+        }
+        scope.launch {
+            pages.followEdits(edited, serverId, { client()?.fetchItem(it) }, watchState) { items.value = pages.items }
+        }
+        scope.launch {
+            playlistsChanged.collect {
+                cancelMove()
+                refresh()
+            }
         }
         load()
+    }
+
+    /** [items] with the watch state the app knows, now and as it changes. */
+    private fun fresh(items: List<MediaItem>): Flow<List<MediaItem>> = watchState?.freshWatchState(items) ?: flowOf(items)
+
+    /** The playlist changed on the server: its rows are read again in place. */
+    private fun refresh() {
+        stale = pending
+        if (pending) return
+        scope.launch {
+            pages.refresh()
+            loadRest()
+        }
     }
 
     /** Loads the playlist from its first page (again, after an error). */
@@ -122,7 +192,7 @@ class PlaylistDetailStore(
         mutableState.value = mutableState.value.copy(loading = true, error = null, moreError = null, moving = null)
         loadJob = scope.launch {
             val metadata = try {
-                playlist ?: client.fetchPlaylistMetadata(playlistId) ?: throw IllegalStateException(T.playlists.errorLoading)
+                playlist ?: requireClient().fetchPlaylistMetadata(playlistId) ?: throw IllegalStateException(T.playlists.errorLoading)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -162,7 +232,7 @@ class PlaylistDetailStore(
     fun playFrom(index: Int) {
         val metadata = playlist ?: return
         if (index !in items.value.indices) return
-        play(metadata, false, index)
+        play(metadata, false, pages.serverIndex(index))
     }
 
     /** Opens the item menu of the row at [index]. */
@@ -237,7 +307,7 @@ class PlaylistDetailStore(
         val before = items.value
         val item = before.getOrNull(index) ?: return
         setRows(before.toMutableList().apply { removeAt(index) })
-        mutate(T.playlists.errorRemoving, before, { client.removeFromPlaylist(playlistId, item) }) {
+        mutate(T.playlists.errorRemoving, before, { requireClient().removeFromPlaylist(playlistId, item) }) {
             // The server's total shrank with the list: without this the rows fall one short and editing locks.
             pages.total -= 1
             message(T.playlists.itemRemoved, false)
@@ -250,7 +320,7 @@ class PlaylistDetailStore(
         val after = items.value
         val item = after[index]
         val previous = if (index == 0) null else after[index - 1]
-        mutate(T.playlists.errorReordering, before, { client.movePlaylistItem(playlistId, item, index, previous) }) { }
+        mutate(T.playlists.errorReordering, before, { requireClient().movePlaylistItem(playlistId, item, index, previous) }) { }
     }
 
     /**
@@ -259,6 +329,7 @@ class PlaylistDetailStore(
      */
     private fun mutate(failure: String, before: List<MediaItem>, call: suspend () -> Boolean, onSuccess: () -> Unit) {
         pending = true
+        undo = before
         publish()
         scope.launch {
             // The change goes ahead when the screen is left meanwhile, and its failure is said wherever the user is.
@@ -281,11 +352,14 @@ class PlaylistDetailStore(
                     publish()
                 }
                 false -> {
-                    setRows(before)
+                    // Without what was deleted meanwhile. Only a whole playlist changes, so these are all its rows.
+                    setRows(undo.filterNot(removed::isDeleted))
+                    pages.total = pages.items.size
                     publish()
                 }
                 null -> load()
             }
+            if (stale) refresh()
         }
     }
 
@@ -306,24 +380,28 @@ class PlaylistDetailStore(
     /** [rows] are the playlist's rows now (a move, a removal, one put back). */
     private fun setRows(rows: List<MediaItem>) {
         pages.items = rows
-        items.value = rows
+        items.value = pages.items
     }
 
-    private fun canMutate(): Boolean = playlist?.smart == false && pages.complete && !pending
+    /** The server, or the failure a load or a change shows without it. */
+    private fun requireClient(): MediaBackend = client() ?: throw IllegalStateException(T.errors.noClientAvailable)
+
+    private fun canMutate(): Boolean = playlist?.smart == false && pages.complete && pages.wholeListed && !pages.reading && !pending
 
     private fun publish(fresh: List<MediaItem> = shown, base: PlaylistDetailState = mutableState.value) {
         shown = fresh
         val options = cardOptions()
+        val client = client()
         // A row's 60 × 90 poster is an episode's series poster whatever the cards show; a smart playlist's grid follows them.
         val poster = if (playlist?.smart == true) options else options.copy(episodePosterMode = EpisodePosterMode.SERIES_POSTER)
+        val keys = rowKeys(fresh)
         mutableState.value = base.copy(
-            rows = madeRows.cards(fresh, poster) { it.row(poster) },
+            rows = madeRows.cards(fresh, Pair(client, poster)) { index, item -> item.row(keys[index], client, poster) },
             editable = canMutate(),
         )
     }
 
-    private fun MediaItem.row(poster: CardOptions): PlaylistRow {
-        val key = rowKey(this)
+    private fun MediaItem.row(key: String, client: MediaBackend?, poster: CardOptions): PlaylistRow {
         return PlaylistRow(
             key = key,
             card = toCardUi(client, poster).copy(id = key, title = displayTitle),
@@ -340,10 +418,24 @@ class PlaylistDetailStore(
     }
 }
 
-/** A row's key: the playlist entry's id (an item can be in a playlist more than once), else the item's. */
-fun rowKey(item: MediaItem): String {
-    val entry = item.playlistItemId ?: return item.id
-    return if (item.backend == BackendKind.PLEX) "p:$entry" else "j:$entry"
+/**
+ * The rows' keys: each playlist entry's id, else the item's, a repeat of it (an item can be in a playlist more than
+ * once) numbered by its occurrence.
+ */
+fun rowKeys(items: List<MediaItem>): List<String> {
+    val seen = HashMap<String, Int>()
+    return items.map { item ->
+        val entry = item.playlistItemId
+        when {
+            entry == null -> {
+                val occurrence = seen.getOrElse(item.id) { 0 }
+                seen[item.id] = occurrence + 1
+                if (occurrence == 0) item.id else "${item.id}#$occurrence"
+            }
+            item.backend == BackendKind.PLEX -> "p:$entry"
+            else -> "j:$entry"
+        }
+    }
 }
 
 /** A playlist row's second line: "S1 E2 · Title", "2019 · Edition", "Artist · Album", else the kind. */

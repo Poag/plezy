@@ -3,6 +3,7 @@ package com.edde746.plezy.plex.tv
 import com.edde746.plezy.backend.MediaServerAuthException
 import com.edde746.plezy.backend.MediaServerHttpException
 import com.edde746.plezy.backend.MediaServerPinExpiredException
+import com.edde746.plezy.log.LogRedaction
 import com.edde746.plezy.playback.resolve.FakeHttp
 import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
@@ -46,17 +47,31 @@ internal fun TestScope.authWith(
 private fun serverJson(
     owned: String = "true",
     product: String? = null,
-    lastSeenAt: String? = null,
     port: String = "32400",
     local: String = "true",
     relay: String = "false",
     ipv6: String = "false",
 ) = """{"name":"Home Server","clientIdentifier":"srv-1","accessToken":"server-token","owned":$owned,"provides":"server",
-    ${product?.let { "\"product\":$it," }.orEmpty()}${lastSeenAt?.let { "\"lastSeenAt\":$it," }.orEmpty()}
+    ${product?.let { "\"product\":$it," }.orEmpty()}
     "connections":[{"protocol":"https","address":"192.168.1.3","port":$port,"uri":"https://192-168-1-3.machine.plex.direct:32400",
     "local":$local,"relay":$relay,"IPv6":$ipv6}]}"""
 
 class PlexAuthServiceTest {
+    @Test
+    fun `the tokens of an account and its Home user never reach the log`() = runTest {
+        LogRedaction.clear()
+        val (auth, _) = authWith { request ->
+            jsonResponse(if (request.url.encodedPath.endsWith("/switch")) """{"authToken":"home-user-token"}""" else "[${serverJson()}]")
+        }
+        try {
+            auth.fetchServers("account-token")
+            auth.switchToUser("uuid-1", "account-token")
+            assertEquals("… …", LogRedaction.redactLiterals("account-token home-user-token"))
+        } finally {
+            LogRedaction.clear()
+        }
+    }
+
     @Test
     fun `fetchServers retries resources through plex tv after clients host transport failure`() = runTest {
         val (auth, http) = authWith { request ->
@@ -89,8 +104,7 @@ class PlexAuthServiceTest {
         assertEquals(listOf("srv-1"), auth.fetchServers("token").map { it.clientIdentifier })
 
         body = """[{"provides":"server","name":"Broken"}]"""
-        val error = assertFailsWith<PlexServerParsingException> { auth.fetchServers("token") }
-        assertEquals(1, error.invalidServers.size)
+        assertFailsWith<PlexServerParsingException> { auth.fetchServers("token") }
 
         body = "[]"
         assertEquals(emptyList(), auth.fetchServers("token"))
@@ -109,6 +123,14 @@ class PlexAuthServiceTest {
 
         assertEquals("claimed-token", token)
         assertEquals(2, pollCount)
+    }
+
+    @Test
+    fun `pollPinUntilClaimed keeps asking a busy or failing plex tv`() = runTest {
+        val answers = ArrayDeque(listOf(429, 503))
+        val (auth, _) = authWith { answers.removeFirstOrNull()?.let { jsonResponse("{}", status = it) } ?: jsonResponse("""{"authToken":"claimed-token"}""") }
+
+        assertEquals("claimed-token", auth.pollPinUntilClaimed(1))
     }
 
     @Test
@@ -251,7 +273,6 @@ class PlexAuthServiceTest {
                 "[" + serverJson(
                     owned = "\"1\"",
                     product = "42",
-                    lastSeenAt = "123",
                     port = "\"32400\"",
                     local = "\"1\"",
                     relay = "0",
@@ -264,7 +285,6 @@ class PlexAuthServiceTest {
 
         assertTrue(server.owned)
         assertEquals("42", server.product)
-        assertNull(server.lastSeenAt)
         assertEquals(32400, server.connections.first().port)
         assertTrue(server.connections.first().local)
         assertFalse(server.connections.first().relay)

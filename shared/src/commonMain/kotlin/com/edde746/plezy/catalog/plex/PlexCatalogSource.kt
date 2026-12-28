@@ -22,11 +22,11 @@ import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.CountryCodes
 import com.edde746.plezy.model.ExternalIds
 import com.edde746.plezy.model.MediaKind
-import com.edde746.plezy.plex.flexBoolOrNull
+import com.edde746.plezy.model.flexBoolOrNull
+import com.edde746.plezy.model.objectList
 import com.edde746.plezy.plex.flexInt
 import com.edde746.plezy.plex.flexLong
 import com.edde746.plezy.plex.normalizedPlexRating
-import com.edde746.plezy.plex.objectList
 import com.edde746.plezy.plex.plexRatingSources
 import com.edde746.plezy.plex.stringOrNull
 import com.edde746.plezy.plex.trimmedText
@@ -256,7 +256,7 @@ class PlexCatalogSource(
             logoUrl = clearLogoWide ?: clearLogo,
             bannerUrl = metadata["banner"].trimmedText() ?: imageBanner,
             ratings = plexRatingSources(metadata),
-            nextEpisode = nextAirDate?.let { CatalogNextEpisode(airsAt = it) },
+            nextEpisode = nextAirDate?.let { CatalogNextEpisode(airsAt = it, dayOnly = true) },
             releaseDate = dateOf(metadata["originallyAvailableAt"]),
             endDate = if (isShow && continuing == false) {
                 dateOf(metadata["lastEpisodeOriginallyAvailableAt"]) ?: dateOf(metadata["lastSeasonOriginallyAvailableAt"])

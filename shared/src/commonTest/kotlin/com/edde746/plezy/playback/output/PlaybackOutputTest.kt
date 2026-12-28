@@ -19,6 +19,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,11 +35,18 @@ class PlaybackOutputTest {
     private val modes = listOf(60.0, 23.976, 24.0, 50.0).mapIndexed { i, rate -> DisplayMode(i + 1, 3840, 2160, rate) }
 
     /** A host whose switches wait for [settle] to be completed (one per apply) when it asks for one. */
-    private class Host(private val modes: List<DisplayMode>) : PlaybackOutputHost {
+    private class Host(private val modes: List<DisplayMode>) : ExitRestoringOutputHost {
         val plans = mutableListOf<OutputPlan>()
         var restores = 0
+        override var restoresBeforeExit = false
+        var exitRestores = 0
+        var exitSettle: CompletableDeferred<Unit>? = null
         var displayReads = 0
         var settle: CompletableDeferred<Unit>? = null
+
+        /** The applies cancelled while they waited for [settle]. */
+        var abandoned = 0
+        override var settleSeconds = 0
         var switchesFirst = false
         /** What the engine answers the next plans' HDR output: taken unless a test refuses it. */
         var hdrTaken = true
@@ -60,12 +68,22 @@ class PlaybackOutputTest {
 
         override suspend fun apply(plan: OutputPlan): Boolean {
             plans += plan
-            settle?.await()
+            try {
+                settle?.await()
+            } catch (e: CancellationException) {
+                abandoned++
+                throw e
+            }
             return hdrTaken
         }
 
         override fun restore() {
             restores++
+        }
+
+        override suspend fun restoreBeforeExit() {
+            exitRestores++
+            exitSettle?.await()
         }
     }
 
@@ -281,6 +299,45 @@ class PlaybackOutputTest {
     }
 
     @Test
+    fun theFirstFrameIsHeldForTheHostsSettleTime() = outputTest { scope ->
+        host.settleSeconds = 5
+        firstFrame(1, 23.976)
+        scope.advanceTimeBy(4_900)
+        assertTrue(output.negotiating.value)
+        scope.advanceTimeBy(200)
+        assertFalse(output.negotiating.value)
+    }
+
+    @Test
+    fun aNewerPlanDoesNotWaitOutTheHostsSettleTime() = outputTest { scope ->
+        host.settleSeconds = 10
+        firstFrame(1, 23.976)
+        scope.runCurrent()
+        val plans = host.plans.size
+        load(2)
+        firstFrame(2, 50.0)
+        scope.runCurrent()
+        assertEquals(plans + 1, host.plans.size)
+    }
+
+    @Test
+    fun `a first frame during the switch to its own mode is held until the display settled`() = outputTest { scope ->
+        host.switchesFirst = true
+        val settle = CompletableDeferred<Unit>()
+        host.settle = settle
+        scope.backgroundScope.launch { output.preOpen(ServerStream(transcode = false, frameRate = 23.976, width = 3840, height = 2160)) }
+        scope.runCurrent()
+        load(1)
+        firstFrame(1, 23.976)
+        scope.runCurrent()
+        assertTrue(output.negotiating.value)
+        settle.complete(Unit)
+        scope.runCurrent()
+        assertFalse(output.negotiating.value)
+        assertEquals(23.976, host.plans.last().mode?.refreshRate)
+    }
+
+    @Test
     fun aNewerItemAbandonsThePendingNegotiationWithoutReleasingItsOwn() = outputTest { scope ->
         val first = CompletableDeferred<Unit>()
         host.settle = first
@@ -335,6 +392,22 @@ class PlaybackOutputTest {
         assertFalse(host.plans.last().hdrOutput)
     }
 
+    /** The viewer turns the volume as the display switches: it is saved, and the switch goes on. */
+    @Test
+    fun aSettingThatChangesNothingInThePlanLeavesARunningSwitchAlone() = outputTest { scope ->
+        val settle = CompletableDeferred<Unit>()
+        host.settle = settle
+        firstFrame(1, 23.976)
+        scope.runCurrent()
+        settings.update { it.copy(volume = 40.0) }
+        scope.runCurrent()
+        assertTrue(output.negotiating.value, "the switch was abandoned")
+        assertEquals(0, host.abandoned)
+        settle.complete(Unit)
+        scope.runCurrent()
+        assertFalse(output.negotiating.value)
+    }
+
     @Test
     fun releaseRestoresTheDisplayOnce() = outputTest { scope ->
         firstFrame(1, 23.976)
@@ -349,6 +422,49 @@ class PlaybackOutputTest {
     }
 
     @Test
+    fun aTvHostRestoresTheSwitchedModeBeforeTheExitAndTheReleaseRestoresNothingMore() = outputTest { scope ->
+        host.restoresBeforeExit = true
+        firstFrame(1, 23.976)
+        scope.runCurrent()
+        assertTrue(output.restoresBeforeExit)
+        val settle = CompletableDeferred<Unit>()
+        host.exitSettle = settle
+        val exit = scope.async { output.releaseBeforeExit() }
+        scope.runCurrent()
+        assertEquals(1, host.exitRestores)
+        assertFalse(exit.isCompleted, "the exit waits for the display")
+        settle.complete(Unit)
+        scope.runCurrent()
+        assertTrue(exit.isCompleted)
+        assertFalse(output.restoresBeforeExit)
+        output.release()
+        assertEquals(0, host.restores, "the release restores nothing more")
+        val count = host.plans.size
+        firstFrame(2, 50.0)
+        scope.runCurrent()
+        assertEquals(count, host.plans.size, "nothing after the exit")
+    }
+
+    @Test
+    fun withoutASwitchedModeTheExitIsAPlainRelease() = outputTest { _ ->
+        host.restoresBeforeExit = true
+        assertFalse(output.restoresBeforeExit, "no mode asked for yet")
+        output.releaseBeforeExit()
+        assertEquals(0, host.exitRestores)
+        assertEquals(1, host.restores)
+    }
+
+    @Test
+    fun aHostThatDoesntRestoreBeforeTheExitRestoresOnRelease() = outputTest { scope ->
+        firstFrame(1, 23.976)
+        scope.runCurrent()
+        assertFalse(output.restoresBeforeExit)
+        output.releaseBeforeExit()
+        assertEquals(0, host.exitRestores)
+        assertEquals(1, host.restores)
+    }
+
+    @Test
     fun aSuspendRestoresTheDisplayAndTheNextFirstFramePlansAgain() = outputTest { scope ->
         firstFrame(1, 23.976)
         scope.runCurrent()
@@ -356,11 +472,13 @@ class PlaybackOutputTest {
         output.suspend()
         assertEquals(1, host.restores, "once")
         val count = host.plans.size
+        assertEquals(1, host.displayReads)
 
         // The video opens again after the background.
         load(2)
         firstFrame(2, 23.976)
         scope.runCurrent()
+        assertEquals(2, host.displayReads, "the restored display is read again, so the host follows it again")
         assertEquals(count + 1, host.plans.size)
         assertEquals(23.976, host.plans.last().mode?.refreshRate)
         output.release()

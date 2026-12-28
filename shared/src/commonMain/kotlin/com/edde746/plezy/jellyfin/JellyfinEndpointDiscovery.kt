@@ -13,6 +13,7 @@ import com.edde746.plezy.backend.net.hasUrlScheme
 import com.edde746.plezy.backend.net.isCertificateFailure
 import com.edde746.plezy.backend.net.MediaServerHttpClient
 import com.edde746.plezy.backend.net.raceEndpointCandidates
+import com.edde746.plezy.backend.net.plaintextAddressIn
 import com.edde746.plezy.backend.net.resolveTypedAddress
 import com.edde746.plezy.backend.net.throwIfHttpError
 import com.edde746.plezy.model.MediaBrowserDialect
@@ -24,13 +25,18 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.URLBuilder
 import io.ktor.http.encodedPath
 import io.ktor.http.Url
+import io.ktor.http.parseUrl
 import io.ktor.http.takeFrom
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlin.time.Duration
 import kotlin.time.TimeSource
@@ -95,9 +101,15 @@ class JellyfinEndpointDiscovery(
 
     private class Probed(val serverInfo: JellyfinServerInfo, val effectiveBaseUrl: String)
 
-    /** The server at [baseUrl], without authenticating. Every failure, a Jellyfin below 10.9 included, is a [MediaServerUrlException]. */
-    suspend fun probe(baseUrl: String, timeout: Duration = MediaServerTimeouts.JELLYFIN_PROBE): JellyfinServerInfo =
-        probeServer(baseUrl, MediaServerTimeouts.CONNECT, timeout).serverInfo.also(::requireSupportedVersion)
+    /**
+     * The server at [baseUrl], without authenticating; [connectTimeout] bounds reaching it, [timeout] the whole probe.
+     * Every failure, a Jellyfin below 10.9 included, is a [MediaServerUrlException].
+     */
+    suspend fun probe(
+        baseUrl: String,
+        timeout: Duration = MediaServerTimeouts.JELLYFIN_PROBE,
+        connectTimeout: Duration = MediaServerTimeouts.CONNECT,
+    ): JellyfinServerInfo = probeServer(baseUrl, connectTimeout, timeout).serverInfo.also(::requireSupportedVersion)
 
     /** Jellyfin before 10.9 lacks the `/UserItems`, `/UserPlayedItems`, `/UserFavoriteItems` and `/UserViews` routes. */
     private fun requireSupportedVersion(info: JellyfinServerInfo) {
@@ -169,8 +181,8 @@ class JellyfinEndpointDiscovery(
      * typed URLs are kept, besides the active one. A bare entry none of whose guesses is accepted is left out; the
      * entries left must all reach one server.
      *
-     * @throws MediaServerUrlException a bare entry's certificate failure when nothing is left to race, else as
-     *   [raceEndpoints] does.
+     * @throws MediaServerUrlException when nothing is left to race: a bare entry's address that answered only on plain
+     *   HTTP ([plaintextAddressIn]), else its certificate failure; else as [raceEndpoints] does.
      */
     suspend fun raceUserInput(
         input: JellyfinEndpointUserInputCandidates,
@@ -194,7 +206,10 @@ class JellyfinEndpointDiscovery(
         val urls = input.explicitBaseUrls + resolved.mapNotNull { it.getOrNull() }
         if (urls.isEmpty()) {
             val product = dialect.productName
-            throw resolved.firstNotNullOfOrNull { result -> result.exceptionOrNull()?.takeIf(::isCertificateFailure) }
+            val failures = resolved.mapNotNull { it.exceptionOrNull() }
+            throw failures.firstNotNullOfOrNull { failure ->
+                plaintextAddressIn(failure)?.let { MediaServerUrlException("$product answered on plain HTTP only", T.addServer.onlyUnencrypted(url = it), failure) }
+            } ?: failures.firstOrNull(::isCertificateFailure)
                 ?: MediaServerUrlException("No reachable $product server found", T.addServer.noReachableServer(product = product))
         }
         val separateEntries = if (urls.size > 1) urls else emptyList()
@@ -204,6 +219,10 @@ class JellyfinEndpointDiscovery(
     /**
      * Races public probes of [baseUrls] and returns persistence-safe endpoints. [expectedMachineId] pins the server;
      * [baseUrlsToPersist] picks what is stored; identity mismatches are checked across [baseUrlsToValidate].
+     *
+     * Every URL is waited for, unless an [answerWindow] is given: then all are probed at once and once each, without a
+     * head start for [preferredUrl], and once one answered as the expected server the others have that long left to
+     * answer. One that didn't counts as unreachable.
      */
     suspend fun raceEndpoints(
         baseUrls: Iterable<String>,
@@ -211,6 +230,7 @@ class JellyfinEndpointDiscovery(
         expectedMachineId: String? = null,
         baseUrlsToPersist: Iterable<String>? = null,
         baseUrlsToValidate: Iterable<String>? = null,
+        answerWindow: Duration? = null,
     ): JellyfinEndpointRaceResult {
         val product = dialect.productName
         val urls = normalizeBaseUrls(baseUrls)
@@ -220,6 +240,7 @@ class JellyfinEndpointDiscovery(
         val persistUrls = baseUrlsToPersist?.let(::normalizeBaseUrls) ?: urls
         val validateUrls = (baseUrlsToValidate?.let(::normalizeBaseUrls) ?: urls).toSet()
         val preferred = preferredUrl?.takeIf { it.isNotBlank() }?.let(::normalizeBaseUrl)
+        val expectedId = expectedMachineId?.trim()?.takeIf { it.isNotEmpty() }
         val candidates = urls.mapIndexed { i, url -> Candidate(url, i) }
 
         val lock = Mutex()
@@ -231,9 +252,29 @@ class JellyfinEndpointDiscovery(
 
         var first: EndpointRaceSelection<Candidate, ProbeResult>? = null
         var best: EndpointRaceSelection<Candidate, ProbeResult>? = null
-        // The first-success race returns while slower phase-one probes still run (each until its URL can't be reached
-        // or answers). They run in this scope, so it waits for their identities before persisted fallbacks are filtered.
-        coroutineScope {
+        if (answerWindow != null) {
+            coroutineScope {
+                val answered = CompletableDeferred<Unit>()
+                val probes = launch {
+                    for (candidate in candidates) launch {
+                        val answer = record(candidate, probeWithLatency(candidate.url, MediaServerTimeouts.CONNECTION_RACE))
+                        val machineId = answer.serverInfo?.machineId ?: return@launch
+                        if (expectedId == null || machineId == expectedId) answered.complete(Unit)
+                    }
+                }
+                select {
+                    answered.onAwait {}
+                    probes.onJoin {}
+                }
+                withTimeoutOrNull(answerWindow) { probes.join() }
+                probes.cancel()
+            }
+            best = lowestLatency(identityResults)?.let {
+                EndpointRaceSelection(EndpointRacePhase.BEST, it, identityResults.getValue(it), successfulResults = identityResults)
+            }
+        } else coroutineScope {
+            // The first-success race returns while slower phase-one probes still run (each until its URL can't be reached
+            // or answers). They run in this scope, so it waits for their identities before persisted fallbacks are filtered.
             raceEndpointCandidates(
                 label = "$product server URL",
                 candidates = candidates,
@@ -254,7 +295,6 @@ class JellyfinEndpointDiscovery(
         var selectedCandidate = selected.candidate
         var selectedResult = selected.result
 
-        val expectedId = expectedMachineId?.trim()?.takeIf { it.isNotEmpty() }
         if (expectedId != null) {
             val matching = successfulResults.filterValues { it.serverInfo?.machineId == expectedId }
             lowestLatency(matching)?.let {
@@ -408,6 +448,19 @@ class JellyfinEndpointDiscovery(
                 }
             }
             return JellyfinEndpointUserInputCandidates(explicit.toList(), bare)
+        }
+
+        /** Whether [address] is plain HTTP by a guess alone: no URL of [given] is plain HTTP on its host and port (a redirect can add a path). */
+        fun isGuessedPlaintext(address: String, given: List<String>): Boolean {
+            fun plaintextOrigin(url: String) = url.takeIf { it.startsWith("http://") }?.let(::parseUrl)?.let { it.host to it.port }
+            val origin = plaintextOrigin(address) ?: return false
+            return given.none { plaintextOrigin(it) == origin }
+        }
+
+        /** The [entered] URLs, one per line, with [address] in place of the bare entry it is a guess for, else after them. */
+        fun withGuessed(address: String, entered: List<String>, dialect: MediaBrowserDialect): String {
+            val index = entered.indexOfFirst { !hasUrlScheme(it) && address in expandInputToBaseUrls(it, dialect) }
+            return (if (index < 0) entered + address else entered.toMutableList().also { it[index] = address }).joinToString("\n")
         }
 
         /** Canonicalized, blanks dropped, first occurrence kept. */

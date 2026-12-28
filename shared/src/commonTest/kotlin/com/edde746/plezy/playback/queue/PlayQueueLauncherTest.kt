@@ -13,6 +13,7 @@ import com.edde746.plezy.plex.PlexClient
 import com.edde746.plezy.plex.TEST_SERVER_ID
 import com.edde746.plezy.plex.jsonResponse
 import com.edde746.plezy.plex.testPlexClient
+import com.edde746.plezy.servers.FakeOnlineServers
 import com.edde746.plezy.servers.PlaybackStateStore
 import com.edde746.plezy.strings.T
 import io.ktor.client.engine.mock.MockRequestHandleScope
@@ -26,7 +27,11 @@ import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlin.test.assertNull
 import kotlinx.coroutines.test.runTest
 
 class PlayQueueLauncherTest {
@@ -43,15 +48,15 @@ class PlayQueueLauncherTest {
             requests += Request("${request.method.value} ${request.url.encodedPath}", request.url.parameters.names().associateWith { request.url.parameters[it] })
             handler(request)
         },
-        machineIdentifier = "machine-1",
     )
 
     private fun TestScope.launcher(
         vararg clients: MediaBackend,
         startsFromBeginning: Boolean = false,
+        readStartsFromBeginning: suspend () -> Boolean = { startsFromBeginning },
         play: suspend (MediaItem, Boolean) -> Unit = { item, resolve -> played += item to resolve },
         mediaBrowserQueues: (MediaBackend) -> JellyfinSequentialLauncher? = { null },
-    ) = PlayQueueLauncher(this, FakeServers(*clients), playback, { startsFromBeginning }, play, mediaBrowserQueues)
+    ) = PlayQueueLauncher(this, FakeOnlineServers(*clients), playback, readStartsFromBeginning, play, mediaBrowserQueues)
 
     private fun entry(id: String, queueItemId: Int = 41, type: String = "movie", viewOffset: Long? = null) =
         """{"playQueueItemID":$queueItemId,"ratingKey":"$id","type":"$type"${viewOffset?.let { ",\"viewOffset\":$it" }.orEmpty()}}"""
@@ -96,7 +101,7 @@ class PlayQueueLauncherTest {
         // The server expands a section's shows to their episodes; one URI covers movie and show libraries.
         val create = requests.single()
         assertEquals("POST /playQueues", create.call)
-        assertEquals("server://machine-1/com.plexapp.plugins.library/library/sections/2/all", create.params["uri"])
+        assertEquals("server://server-1/com.plexapp.plugins.library/library/sections/2/all", create.params["uri"])
         assertEquals("1", create.params["shuffle"])
         assertEquals(73, playback.playQueueId)
         assertEquals("ep-9", played.single().first.id)
@@ -223,7 +228,7 @@ class PlayQueueLauncherTest {
 
         assertIs<PlayQueueResult.Error>(result)
         assertSame(failure, result.cause)
-        assertEquals(T.messages.failedPlayback(action = T.common.play, error = localizedErrorReason(failure)), result.message)
+        assertEquals(T.messages.failedPlayback(error = localizedErrorReason(failure)), result.message)
         assertTrue(playback.isQueueActive)
         assertEquals("movie-1", playback.currentQueueItem?.id)
     }
@@ -256,6 +261,35 @@ class PlayQueueLauncherTest {
     }
 
     @Test
+    fun `a shuffle cancelled while it reads its setting neither publishes nor plays`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val read: suspend () -> Boolean = { gate.await().let { true } }
+        val resumed = plex { jsonResponse(queueJson(entry("m", viewOffset = 60_000), shuffled = true)) }
+        val launch = launcher(resumed, readStartsFromBeginning = read).launchPlaylist(plexPlaylist, shuffle = true)
+        runCurrent()
+        launch.cancel()
+        gate.complete(Unit)
+        assertEquals(PlayQueueResult.Cancelled, launch.await())
+        assertTrue(played.isEmpty())
+        assertNull(playback.playQueueId)
+    }
+
+    @Test
+    fun `a shuffled show whose scope is cancelled as its queue comes in neither publishes nor plays`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val client = plex { jsonResponse(queueJson(entry("ep", type = "episode"), shuffled = true)).also { gate.await() } }
+        val show = MediaItem(id = "show", backend = BackendKind.PLEX, kind = MediaKind.SHOW, serverId = TEST_SERVER_ID)
+        val launcher = launcher(client)
+        val link = launch { coroutineScope { launcher.launchShuffledShow(show, this).await() } }
+        runCurrent()
+        gate.complete(Unit)
+        link.cancel()
+        link.join()
+        assertTrue(played.isEmpty())
+        assertNull(playback.playQueueId)
+    }
+
+    @Test
     fun aShuffledLaunchKeepsTheResumeOffsetWhenThePrefIsOff() = runTest {
         val client = plex { jsonResponse(queueJson(entry("ep-1", type = "episode", viewOffset = 120_000), shuffled = true)) }
 
@@ -275,36 +309,6 @@ class PlayQueueLauncherTest {
     }
 
     @Test
-    fun aCollectionQueueStartsAtTheChosenItem() = runTest {
-        val client = plex { jsonResponse(queueJson(entry("first", queueItemId = 40), entry("chosen", queueItemId = 41), selected = 41)) }
-        val collection = MediaItem(
-            id = "c-5", backend = BackendKind.PLEX, kind = MediaKind.COLLECTION, serverId = TEST_SERVER_ID, libraryId = "3", libraryTitle = "Films",
-        )
-
-        val result = launcher(client).launchCollection(collection, shuffle = false, startItem = MediaItem(id = "chosen", backend = BackendKind.PLEX, kind = MediaKind.MOVIE)).await()
-
-        assertEquals(PlayQueueResult.Success, result)
-        val create = requests.single().params
-        assertEquals("server://machine-1/com.plexapp.plugins.library/library/collections/c-5", create["uri"])
-        assertEquals("/library/metadata/chosen", create["key"])
-        assertEquals("0", create["shuffle"])
-        assertEquals("chosen", played.single().first.id)
-        assertEquals("c-5", playback.shuffleContextKey)
-    }
-
-    @Test
-    fun aShuffledCollectionIgnoresTheStartItemAndPlaysTheHead() = runTest {
-        val client = plex { jsonResponse(queueJson(entry("head", queueItemId = 40), entry("other", queueItemId = 41), shuffled = true, selected = 41)) }
-        val collection = MediaItem(id = "c-5", backend = BackendKind.PLEX, kind = MediaKind.COLLECTION, serverId = TEST_SERVER_ID)
-
-        launcher(client).launchCollection(collection, shuffle = true, startItem = MediaItem(id = "other", backend = BackendKind.PLEX, kind = MediaKind.MOVIE)).await()
-
-        assertEquals(null, requests.single().params["key"])
-        assertEquals("1", requests.single().params["shuffle"])
-        assertEquals("head", played.single().first.id)
-    }
-
-    @Test
     fun anEmptyCreatedQueueIsReadAgainByItsId() = runTest {
         val client = plex { request ->
             if (request.method.value == "POST") jsonResponse(queueJson()) else jsonResponse(queueJson(entry("late")))
@@ -315,7 +319,7 @@ class PlayQueueLauncherTest {
 
         assertEquals(PlayQueueResult.Success, result)
         assertEquals(listOf("POST /playQueues", "GET /playQueues/73"), requests.map { it.call })
-        assertEquals("server://machine-1/com.plexapp.plugins.library/library/sections/1/folder?parent=9", requests.first().params["uri"])
+        assertEquals("server://server-1/com.plexapp.plugins.library/library/sections/1/folder?parent=9", requests.first().params["uri"])
         assertEquals("late", played.single().first.id)
         assertEquals("/library/sections/1/folder?parent=9", playback.shuffleContextKey)
     }
@@ -353,7 +357,7 @@ class PlayQueueLauncherTest {
         val result = launcher(client).launchShuffledShow(season).await()
 
         assertEquals(PlayQueueResult.Success, result)
-        assertEquals("server://machine-1/com.plexapp.plugins.library/library/metadata/show-1/allLeaves", requests.single().params["uri"])
+        assertEquals("server://server-1/com.plexapp.plugins.library/library/metadata/show-1/allLeaves", requests.single().params["uri"])
         assertEquals("1", requests.single().params["shuffle"])
         val item = played.single().first
         assertEquals(TEST_SERVER_ID, item.serverId)

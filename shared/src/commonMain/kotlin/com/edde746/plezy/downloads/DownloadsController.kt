@@ -44,15 +44,16 @@ import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,6 +80,9 @@ data class DownloadedLibrary(val serverId: String, val libraryId: String?, val t
 interface DownloadServers : SyncRuleServers {
     /** The servers that are online now: those that get a Continue Watching rule while that is on. */
     fun onlineServerIds(): Set<ServerId> = emptySet()
+
+    /** Waits until the servers are [profileId]'s own ([OwnServers.awaitOf]); false once another profile is active. */
+    suspend fun awaitOf(profileId: String): Boolean
 }
 
 /** Thrown when a sync-rule edit or cleanup meets a cleanup or rule pass in progress. */
@@ -126,12 +130,16 @@ class DownloadsController internal constructor(
     loadOnStart: Boolean = true,
     /** The manager's retry of one download; tests replace it to observe the retry order. */
     private val retryOnManager: suspend (globalKey: String, client: MediaBackend) -> Unit = manager::retryDownload,
+    /** The scopes the downloads' watch state is kept under, by server (the app's watch-state overlay resolves by them). */
+    onWatchScopes: (Map<ServerId, String?>) -> Unit = {},
 ) : ProfileDownloads {
     private data class QueueOwnership(val profileId: String, val generation: Int)
 
+    /** What one pass over several items shares: the parents it fetched, and the servers whose titles it queued. */
     private class RelatedMetadataContext {
         val hydratedMetadataKeys = mutableSetOf<String>()
         val ensuredArtworkKeys = mutableSetOf<String>()
+        val queuedFrom = mutableSetOf<MediaBackend>()
     }
 
     private data class HydrationResult(val metadata: MediaItem?, val networkFilled: Boolean, val stale: Boolean)
@@ -147,19 +155,26 @@ class DownloadsController internal constructor(
         connectivity,
         cellularBlocked = manager::shouldBlockDownloadOnCellularWith,
         ordering = specialsOrdering,
+        removesWatched = autoRemoveWatchedDownloads,
         clock = clock,
         hiddenLibraryIds = hiddenLibraryIds,
     )
 
     private val downloadsMap = mutableMapOf<String, DownloadProgress>()
-    private val metadataStore = DownloadMetadataStore(manager, watchQueue, caches, watchStateNotifier, scope, activeProfileId, ::notifyChanged)
+    private val metadataStore = DownloadMetadataStore(manager, watchQueue, caches, watchStateNotifier, scope, activeProfileId, ::notifyChanged, onWatchScopes)
     private val metadataMap: MutableMap<String, MediaItem> get() = metadataStore.items
     private val artworkPaths: MutableMap<String, String?> get() = metadataStore.artworkPaths
     private val queueing = mutableMapOf<String, QueueOwnership>()
     private val ownedDownloadKeys = mutableSetOf<String>()
     private val downloadLibraries = mutableMapOf<String, LibraryStamp>()
-    private val deletionProgress = mutableMapOf<String, DeletionProgress>()
+    private val _deletionProgress = MutableStateFlow<Map<String, DeletionProgress>>(emptyMap())
+
+    /** The deletions running now, by the global key each was asked for (a download's, or its show's, season's, album's or artist's). */
+    val deletionProgress: StateFlow<Map<String, DeletionProgress>> = _deletionProgress.asStateFlow()
     private val retryingKeys = mutableSetOf<String>()
+
+    /** The removals running now, by global key ([removeDownload]). */
+    private val removals = mutableMapOf<String, Job>()
     private val syncRulesMap = mutableMapOf<String, SyncRule>()
     /** Rule targets fetched and pinned since the profile loaded: each is fetched once, so its title stays offline. */
     private val pinnedRuleTargets = mutableSetOf<String>()
@@ -237,10 +252,9 @@ class DownloadsController internal constructor(
 
     private val isOffline: Boolean get() = offlineSource?.isOffline?.value ?: false
 
-    suspend fun setDownloadLocation(path: String, pathType: String, checkCurrent: (() -> Unit)? = null) =
-        manager.setDownloadLocation(path, pathType, checkCurrent)
+    suspend fun setDownloadLocation(path: String, pathType: String) = manager.setDownloadLocation(path, pathType)
 
-    suspend fun resetDownloadLocation(checkCurrent: (() -> Unit)? = null) = manager.resetDownloadLocation(checkCurrent)
+    suspend fun resetDownloadLocation() = manager.resetDownloadLocation()
 
     /** Switches the visible ownership and rules to [profileId]; physical downloads stay as they are. */
     fun setActiveProfileId(profileId: String?) {
@@ -276,6 +290,28 @@ class DownloadsController internal constructor(
 
     private fun isCurrent(ownership: QueueOwnership) =
         !disposed && activeProfileId == ownership.profileId && profileGeneration == ownership.generation
+
+    /**
+     * Runs one whole action of the user's for the profile active now: the first step it would take once another profile
+     * is active ends it, cancelled, instead of acting for that one. Inside a running action it only checks that.
+     */
+    suspend fun <T> asOneProfile(action: suspend () -> T): T {
+        val ownership = ownership()
+        return if (currentCoroutineContext()[ActionOwner] != null) action() else withContext(ActionOwner(ownership)) { action() }
+    }
+
+    /** Whom a step acts for: the profile its action began as ([asOneProfile], [whileQueueing]), else the active one. */
+    private suspend fun ownership(): QueueOwnership =
+        currentCoroutineContext()[ActionOwner]?.ownership?.also(::requireCurrent) ?: captureQueueOwnership()
+
+    private fun requireCurrent(ownership: QueueOwnership) {
+        if (!isCurrent(ownership)) throw CancellationException("Another profile took over")
+    }
+
+    /** Whose the running action is, and the key it holds as queueing ([whileQueueing]). */
+    private class ActionOwner(val ownership: QueueOwnership, val queueing: String? = null) : AbstractCoroutineContextElement(ActionOwner) {
+        companion object Key : CoroutineContext.Key<ActionOwner>
+    }
 
     private fun owns(globalKey: String) = globalKey in ownedDownloadKeys
 
@@ -326,21 +362,6 @@ class DownloadsController internal constructor(
     /** Releases every download [profileId] owns; rows no other valid profile owns are deleted with their files. */
     override suspend fun deleteDownloadsForProfile(profileId: String) = releaseDownloadsForProfileWhere(profileId) { true }
 
-    /** Keeps the files through a full logout: ownership is detached and the next profile adopts the rows. */
-    suspend fun detachDownloadsForLogout() {
-        activeProfileId = null
-        metadataStore.setActiveProfileId(null)
-        profileGeneration++
-        initialized.await()
-        profileScopedReload?.join()
-        manager.preparePlexMetadataForLogoutTransfer()
-        library.clearAllDownloadOwners()
-        ownedDownloadKeys.clear()
-        syncRulesMap.clear()
-        collections.clear()
-        notifyChanged()
-    }
-
     /** Releases [profileId]'s downloads from [serverIds] (a removed connection); shared rows stay for their owners. */
     override suspend fun releaseDownloadsForProfileServers(profileId: String, serverIds: Set<String>) {
         if (serverIds.isEmpty()) return
@@ -353,20 +374,40 @@ class DownloadsController internal constructor(
         for (globalKey in library.getDownloadOwnerKeysForProfile(profileId)) {
             if (!shouldRelease(globalKey)) continue
             val meta = metadataMap[globalKey]
-            if (releaseDownloadForProfile(globalKey, profileId, onlyIfShared = true)) {
-                if (meta != null && activeProfileId == profileId) deletionNotifier.notifyDeletedItem(meta, isDownloadOnly = true)
-                changed = true
-                continue
-            }
-            // The last owner stays recorded until the files are gone, so a retry can finish the cleanup.
-            val finalOwner = library.getDownloadOwner(profileId, globalKey)
-            manager.deleteDownload(globalKey)
-            releaseDownloadForProfile(globalKey, profileId, ownerHint = finalOwner)
-            forget(globalKey)
-            if (meta != null) deletionNotifier.notifyDeletedItem(meta, isDownloadOnly = true)
+            val gone = removeDownload(globalKey, profileId) { manager.deleteDownload(globalKey) }
+            if (meta != null && (gone || activeProfileId == profileId)) deletionNotifier.notifyDeletedItem(meta, isDownloadOnly = true)
             changed = true
         }
         if (changed) notifyChanged()
+    }
+
+    /**
+     * Takes [globalKey] from [profileId]: its ownership alone while another profile owns the download too, else [remove]
+     * takes the files and the row, and the owner goes last, so a retry can finish the cleanup; true then. Once begun that
+     * goes through, whether the screen that asked stays or not. A claim waits for its end ([awaitRemoval]), or it would
+     * be of a download about to go.
+     */
+    private suspend fun removeDownload(globalKey: String, profileId: String, remove: suspend () -> Unit): Boolean {
+        awaitRemoval(globalKey)
+        val removal = Job()
+        removals[globalKey] = removal
+        try {
+            if (releaseDownloadForProfile(globalKey, profileId, onlyIfShared = true)) return false
+            withContext(NonCancellable) {
+                val finalOwner = library.getDownloadOwner(profileId, globalKey)
+                remove()
+                releaseDownloadForProfile(globalKey, profileId, ownerHint = finalOwner)
+                forget(globalKey)
+            }
+            return true
+        } finally {
+            removals -= globalKey
+            removal.complete()
+        }
+    }
+
+    private suspend fun awaitRemoval(globalKey: String) {
+        while (true) (removals[globalKey] ?: return).join()
     }
 
     private fun forget(globalKey: String) {
@@ -385,21 +426,22 @@ class DownloadsController internal constructor(
         loadSyncRules()
     }
 
-    private suspend fun loadPersistedDownloads() {
+    /** Loads every download and its metadata from the database and cache. */
+    internal suspend fun loadPersistedDownloads() {
         try {
             manager.awaitRecovery()
             downloadsMap.clear()
             artworkPaths.clear()
             metadataMap.clear()
             queueing.clear()
-            deletionProgress.clear()
+            _deletionProgress.value = emptyMap()
             ownedDownloadKeys.clear()
             downloadLibraries.clear()
             loadDownloadOwners()
             val rows = manager.getAllDownloads()
             val pinned = manager.getAllPinnedMetadata(activeProfileId)
             for (row in rows) {
-                downloadsMap[row.global_key] = row.toProgress()
+                downloadsMap[row.global_key] = manager.progressOf(row)
                 artworkPaths[row.global_key] = row.thumb_path
                 downloadLibraries[row.global_key] = LibraryStamp(row.library_id, row.library_title)
                 if (owns(row.global_key)) hydrateDownloadMetadata(row.global_key, pinned)
@@ -415,16 +457,6 @@ class DownloadsController internal constructor(
             Log.e(TAG, e) { "Failed to load persisted downloads" }
         }
     }
-
-    private fun Downloaded_media.toProgress() = DownloadProgress(
-        globalKey = global_key,
-        status = DownloadedMediaStatus.of(status) ?: DownloadedMediaStatus.FAILED,
-        progress = progress.toInt(),
-        downloadedBytes = downloaded_bytes,
-        totalBytes = total_bytes ?: 0,
-        errorMessage = error_message,
-        downloadedAt = downloaded_at,
-    )
 
     private suspend fun applyOfflineWatchOverlay(expectedProfileGeneration: Int? = null) {
         metadataStore.hydrateOfflineWatchOverlay(
@@ -543,9 +575,11 @@ class DownloadsController internal constructor(
         return loaded
     }
 
-    private suspend fun pinSyncRuleTarget(serverId: ServerId, ratingKey: String): MediaItem? =
-        manager.fetchAndPinMetadata(serverId, ratingKey, preferActiveScope = true, activeProfileId = activeProfileId)
-            ?.also { pinnedRuleTargets += buildGlobalKey(serverId, ratingKey) }
+    private suspend fun pinSyncRuleTarget(serverId: ServerId, ratingKey: String): MediaItem? {
+        val generation = profileGeneration
+        return manager.fetchAndPinMetadata(serverId, ratingKey, preferActiveScope = true, activeProfileId = activeProfileId)
+            ?.also { if (generation == profileGeneration) pinnedRuleTargets += buildGlobalKey(serverId, ratingKey) }
+    }
 
     private suspend fun loadDownloadOwners() {
         try {
@@ -569,9 +603,6 @@ class DownloadsController internal constructor(
             Log.w(TAG, e) { "Failed to load download ownership" }
         }
     }
-
-    /** Reloads every download and its metadata from the database and cache. */
-    suspend fun refresh() = loadPersistedDownloads()
 
     /**
      * Reloads the profile's downloaded metadata and its rules' targets from the cache (after a watch-state sync),
@@ -640,11 +671,8 @@ class DownloadsController internal constructor(
     }
 
     private fun onDeletionProgressUpdate(progress: DeletionProgress) {
-        if (progress.isComplete) deletionProgress -= progress.globalKey else deletionProgress[progress.globalKey] = progress
-        if (batchDeletionDepth == 0 && owns(progress.globalKey)) notifyChanged()
+        _deletionProgress.update { if (progress.isComplete) it - progress.globalKey else it + (progress.globalKey to progress) }
     }
-
-    fun getDeletionProgress(globalKey: String): DeletionProgress? = deletionProgress[globalKey]
 
     /** The progress [getProgress] reports for [globalKey], now and on every change. */
     fun progressFlow(globalKey: String): Flow<DownloadProgress?> = _changes.map { getProgress(globalKey) }.distinctUntilChanged()
@@ -957,30 +985,18 @@ class DownloadsController internal constructor(
 
     /**
      * A container's progress over the leaves the profile queued under it (5 of a 50-episode show reach 100% at 5/5):
-     * completed when all are, partial when some are and none is moving, else downloading, queued, failed. The percent
-     * averages the leaves (completed = 100) and stays below 100 until every leaf completes.
+     * its status is [determineDownloadAggregateStatus]'s. The percent averages the leaves (completed = 100) and stays
+     * below 100 until every leaf completes.
      */
     private fun aggregateProgress(serverId: ServerId, id: String, leaves: List<DownloadProgress>, music: Boolean): DownloadProgress? {
         val total = leaves.size
         if (total == 0) return null
-        val counts = leaves.groupingBy { it.status }.eachCount()
-        val completedCount = counts[DownloadedMediaStatus.COMPLETED] ?: 0
-        val downloading = counts[DownloadedMediaStatus.DOWNLOADING] ?: 0
-        val queued = counts[DownloadedMediaStatus.QUEUED] ?: 0
-        val failed = counts[DownloadedMediaStatus.FAILED] ?: 0
-        val status = when {
-            completedCount == total -> DownloadedMediaStatus.COMPLETED
-            completedCount > 0 && downloading == 0 && queued == 0 -> DownloadedMediaStatus.PARTIAL
-            downloading > 0 -> DownloadedMediaStatus.DOWNLOADING
-            queued > 0 -> DownloadedMediaStatus.QUEUED
-            failed > 0 -> DownloadedMediaStatus.FAILED
-            else -> return null
-        }
+        val completedCount = leaves.count { it.status == DownloadedMediaStatus.COMPLETED }
         val summed = leaves.sumOf { if (it.status == DownloadedMediaStatus.COMPLETED) 100 else it.progress }
         val raw = (summed.toDouble() / total).roundToInt()
         return DownloadProgress(
             globalKey = buildGlobalKey(serverId, id),
-            status = status,
+            status = determineDownloadAggregateStatus(leaves.map { it.status }),
             progress = if (completedCount == total) 100 else raw.coerceAtMost(99),
             currentFile = "$completedCount/$total ${if (music) "tracks" else "episodes"}",
         )
@@ -1002,11 +1018,16 @@ class DownloadsController internal constructor(
         }
     }
 
-    fun isDownloaded(globalKey: String) = getProgress(globalKey)?.status == DownloadedMediaStatus.COMPLETED
-
-    fun isDownloading(globalKey: String) = getProgress(globalKey)?.status == DownloadedMediaStatus.DOWNLOADING
-
-    fun isQueued(globalKey: String) = getProgress(globalKey)?.status == DownloadedMediaStatus.QUEUED
+    /**
+     * The owned downloads at one of [statuses] that [globalKey] stands for: itself, or those under a show, season,
+     * album or artist.
+     */
+    fun leafKeys(globalKey: String, vararg statuses: DownloadedMediaStatus): List<String> {
+        if (globalKey in downloadsMap) return listOf(globalKey).filter { owns(it) && downloadsMap[it]?.status in statuses }
+        val (serverId, id) = parseGlobalKey(globalKey) ?: return emptyList()
+        return leafDownloads(serverId, grandparentId = id).ifEmpty { leafDownloads(serverId, parentId = id) }
+            .filter { it.status in statuses }.map { it.globalKey }
+    }
 
     /** Whether [globalKey] is being expanded into its downloads right now. */
     fun isQueueing(globalKey: String) = globalKey in queueing
@@ -1029,13 +1050,14 @@ class DownloadsController internal constructor(
 
     /** The cached metadata of an item, read through the active profile's own scope (never a download creator's). */
     suspend fun lookupOfflineMetadata(serverId: ServerId, itemId: String): MediaItem? =
-        manager.lookupMetadata(serverId, itemId, preferActiveScope = true, activeProfileId = activeProfileId)
+        manager.lookupMetadata(serverId, itemId, preferActiveScope = true, activeProfileId = activeProfileId)?.let(metadataStore::applyWatchState)
 
     // endregion
 
     // region queueing
 
-    private suspend fun ensureNotCellularBlocked() {
+    /** Throws [CellularDownloadBlockedException] when Wi-Fi-only blocks a download now. */
+    suspend fun ensureNotCellularBlocked() {
         if (manager.shouldBlockDownloadOnCellularWith(connectivity())) throw CellularDownloadBlockedException()
     }
 
@@ -1046,26 +1068,20 @@ class DownloadsController internal constructor(
      * queueing elsewhere.
      */
     suspend fun <T> whileQueueing(globalKey: String, request: suspend () -> T): T? {
-        val held = currentCoroutineContext()[QueueClaim]
-        if (held != null && held.globalKey == globalKey && queueing[globalKey] == held.ownership) return request()
+        val ownership = ownership()
+        if (currentCoroutineContext()[ActionOwner]?.queueing == globalKey) return request()
         if (globalKey in queueing) return null
-        val ownership = captureQueueOwnership()
         // Claimed before the first suspension, so a second tap cannot start a duplicate expansion.
         queueing[globalKey] = ownership
         notifyChanged()
         try {
-            return withContext(QueueClaim(globalKey, ownership)) { request() }
+            return withContext(ActionOwner(ownership, globalKey)) { request() }
         } finally {
             if (queueing[globalKey] == ownership) {
                 queueing -= globalKey
                 notifyChanged()
             }
         }
-    }
-
-    /** The [whileQueueing] claim the running request holds. */
-    private class QueueClaim(val globalKey: String, val ownership: QueueOwnership) : AbstractCoroutineContextElement(QueueClaim) {
-        companion object Key : CoroutineContext.Key<QueueClaim>
     }
 
     /**
@@ -1085,7 +1101,7 @@ class DownloadsController internal constructor(
         val config = versionConfig ?: DownloadVersionConfig()
         // The claim is held while the permission prompt is open too.
         return whileQueueing(item.globalKey) {
-            val ownership = captureQueueOwnership()
+            val ownership = ownership()
             ensureNotCellularBlocked()
             if (!isCurrent(ownership)) return@whileQueueing 0
             notificationPermission.ensure()
@@ -1132,7 +1148,7 @@ class DownloadsController internal constructor(
         versionConfig: DownloadVersionConfig = DownloadVersionConfig(),
     ): Int {
         if (!manager.downloadsSupported) return 0
-        val ownership = captureQueueOwnership()
+        val ownership = ownership()
         ensureNotCellularBlocked()
         if (!isCurrent(ownership)) return 0
         manager.beginUserDownloadRequest()
@@ -1155,19 +1171,20 @@ class DownloadsController internal constructor(
                 if (hasActiveOwnedDownload(key)) associateSyncRuleDownload(syncRule, key, ownership)
             }
         }
-        val context = RelatedMetadataContext()
-        var count = 0
-        for (item in candidates) {
-            if (!isCurrent(ownership)) return count
-            val withServer = ensureServerId(item, client.serverId.value)
-            if (hasActiveOwnedDownload(withServer.globalKey)) continue
-            val config = versionConfig.forListMember(withServer)
-            val queued = queueSingleDownload(withServer, client, ownership, config.mediaIndex, config, context, config.quality)
-            if (syncRule != null) associateSyncRuleDownload(syncRule, withServer.globalKey, ownership)
-            if (queued) count++
+        return collectionPass(ownership) { context ->
+            var count = 0
+            for (item in candidates) {
+                if (!isCurrent(ownership)) return@collectionPass count
+                val withServer = ensureServerId(item, client.serverId.value)
+                if (hasActiveOwnedDownload(withServer.globalKey)) continue
+                val config = versionConfig.forListMember(withServer)
+                val queued = queueSingleDownload(withServer, client, ownership, config.mediaIndex, config, context, config.quality)
+                if (syncRule != null) associateSyncRuleDownload(syncRule, withServer.globalKey, ownership)
+                if (queued) count++
+            }
+            if (syncRule != null && isCurrent(ownership)) markSyncRuleDownloadLinksInitialized(syncRule.globalKey)
+            count
         }
-        if (syncRule != null && isCurrent(ownership)) markSyncRuleDownloadLinksInitialized(syncRule.globalKey)
-        return count
     }
 
     private fun ensureServerId(item: MediaItem, fallback: String?) = if (item.serverId != null) item else item.copy(serverId = fallback)
@@ -1191,6 +1208,8 @@ class DownloadsController internal constructor(
         if (automatic && manager.queueBlockedByStorageFailure) return false
         var toStore = if (item.serverId == null) item.copy(serverId = client.serverId.value) else item
         val globalKey = toStore.globalKey
+        awaitRemoval(globalKey)
+        if (!isCurrent(ownership)) return false
 
         // One physical download per item: an active one is claimed for this profile instead of queued again.
         val existing = downloadsMap[globalKey]
@@ -1204,6 +1223,10 @@ class DownloadsController internal constructor(
                 Log.w(TAG, e) { "Failed to pin metadata while claiming $globalKey" }
             }
             if (!isCurrent(ownership)) return false
+            // Another profile's removal took it meanwhile, or is about to: queued anew.
+            if (globalKey in removals || globalKey !in downloadsMap) {
+                return queueSingleDownload(item, client, ownership, mediaIndex, versionConfig, relatedContext, quality, automatic)
+            }
             val claimed = claimDownloadForProfile(globalKey, ownership, client)
             if (!isCurrent(ownership)) return false
             if (claimed) {
@@ -1248,6 +1271,8 @@ class DownloadsController internal constructor(
             fetchAndStoreParentMetadata(toStore, client, ownership, relatedContext ?: RelatedMetadataContext())
             if (!isCurrent(ownership)) return false
         }
+        awaitRemoval(globalKey)
+        if (!isCurrent(ownership)) return false
         // The stop may have tripped during the metadata work above.
         if (automatic && manager.queueBlockedByStorageFailure) return false
         metadataMap[globalKey] = toStore
@@ -1256,10 +1281,32 @@ class DownloadsController internal constructor(
         downloadsMap[globalKey] = DownloadProgress(globalKey, DownloadedMediaStatus.QUEUED)
         notifyChanged()
         val stored = manager.queueDownload(toStore, client, mediaIndex = resolvedIndex, transcodeQuality = quality)
+        if (!isCurrent(ownership)) return true
         if (stored != toStore) metadataMap[globalKey] = stored
         if (stored.libraryId != null || stored.libraryTitle != null) downloadLibraries[globalKey] = LibraryStamp(stored.libraryId, stored.libraryTitle)
-        if (stored.isMovie || stored.isEpisode) scope.launch { refreshCollections(client) }
+        refreshCollectionsAfter(stored, client, ownership, relatedContext)
         return true
+    }
+
+    /** [queued] may be in a collection not known yet: looked up now, or once its pass ([context]) is through. */
+    private fun refreshCollectionsAfter(queued: MediaItem, client: MediaBackend, ownership: QueueOwnership, context: RelatedMetadataContext?) {
+        if (!queued.isMovie && !queued.isEpisode) return
+        if (context == null) launchCollectionsRefresh(client, ownership) else context.queuedFrom += client
+    }
+
+    /** Looks up the collections with [client], [ownership]'s profile's; not once another profile is active. */
+    private fun launchCollectionsRefresh(client: MediaBackend, ownership: QueueOwnership) {
+        scope.launch { if (isCurrent(ownership)) refreshCollections(client) }
+    }
+
+    /** Runs [pass] over several items, then looks up the collections of what it queued, once per server. */
+    private suspend fun <T> collectionPass(ownership: QueueOwnership, pass: suspend (RelatedMetadataContext) -> T): T {
+        val context = RelatedMetadataContext()
+        try {
+            return pass(context)
+        } finally {
+            for (client in context.queuedFrom) launchCollectionsRefresh(client, ownership)
+        }
     }
 
     /**
@@ -1288,7 +1335,7 @@ class DownloadsController internal constructor(
                 Log.w(TAG, e) { "Failed to load parent metadata while claiming $globalKey" }
             }
         }
-        if (hydrated.isMovie || hydrated.isEpisode) scope.launch { refreshCollections(client) }
+        refreshCollectionsAfter(hydrated, client, ownership, context)
     }
 
     private suspend fun fetchAndStoreParentMetadata(leaf: MediaItem, client: MediaBackend, ownership: QueueOwnership, context: RelatedMetadataContext) {
@@ -1347,11 +1394,14 @@ class DownloadsController internal constructor(
         return count
     }
 
-    /** Queues a show's or season's episodes the profile does not have yet (completed, downloading or queued). */
-    suspend fun queueMissingEpisodes(item: MediaItem, client: MediaBackend, versionConfig: DownloadVersionConfig? = null): Int {
+    /**
+     * Queues a show's or season's episodes the profile does not have yet (completed, downloading or queued), a show's
+     * Specials per [includeSpecials].
+     */
+    suspend fun queueMissingEpisodes(item: MediaItem, client: MediaBackend, versionConfig: DownloadVersionConfig? = null, includeSpecials: Boolean = true): Int {
         require(item.isShow || item.isSeason) { "queueMissingEpisodes only supports shows/seasons" }
         manager.beginUserDownloadRequest()
-        return expandAndQueue(item, client, captureQueueOwnership(), versionConfig, DownloadFilter.ALL, null, skipExisting = true)
+        return expandAndQueue(item, client, ownership(), versionConfig, DownloadFilter.ALL, null, skipExisting = true, includeSpecials = includeSpecials)
     }
 
     private suspend fun expandAndQueue(
@@ -1368,24 +1418,25 @@ class DownloadsController internal constructor(
         val withSpecials = includeSpecials || (container.isSeason && isSpecialSeasonNumber(container.index))
         val episodes = collectEpisodes(client, container.id, filter == DownloadFilter.UNWATCHED, specialsOrdering(), container, withSpecials)
         if (!isCurrent(ownership)) return 0
-        val context = RelatedMetadataContext()
-        var count = 0
-        try {
-            for (episode in episodes) {
-                if (!isCurrent(ownership)) return count
-                if (maxCount != null && count >= maxCount) break
-                val withServer = ensureServerId(episode, container.serverId)
-                if (skipExisting && owns(withServer.globalKey) &&
-                    downloadsMap[withServer.globalKey]?.status in SKIP_EXISTING_STATUSES
-                ) {
-                    continue
+        return collectionPass(ownership) { context ->
+            var count = 0
+            try {
+                for (episode in episodes) {
+                    if (!isCurrent(ownership)) return@collectionPass count
+                    if (maxCount != null && count >= maxCount) break
+                    val withServer = ensureServerId(episode, container.serverId)
+                    if (skipExisting && owns(withServer.globalKey) &&
+                        downloadsMap[withServer.globalKey]?.status in SKIP_EXISTING_STATUSES
+                    ) {
+                        continue
+                    }
+                    if (queueSingleDownload(withServer, client, ownership, versionConfig = versionConfig?.withAdditions(), relatedContext = context)) count++
                 }
-                if (queueSingleDownload(withServer, client, ownership, versionConfig = versionConfig?.withAdditions(), relatedContext = context)) count++
+            } finally {
+                versionConfig?.let { acceptedSignatureAdditions -= it }
             }
-        } finally {
-            versionConfig?.let { acceptedSignatureAdditions -= it }
+            count
         }
-        return count
     }
 
     // endregion
@@ -1393,6 +1444,7 @@ class DownloadsController internal constructor(
     // region actions
 
     private suspend fun whenOwnedIn(globalKey: String, statuses: Set<DownloadedMediaStatus>, action: suspend () -> Unit) {
+        ownership()
         if (!owns(globalKey)) return
         if (downloadsMap[globalKey]?.status in statuses) action()
     }
@@ -1404,23 +1456,33 @@ class DownloadsController internal constructor(
     suspend fun resumeDownload(globalKey: String, client: MediaBackend) =
         whenOwnedIn(globalKey, setOf(DownloadedMediaStatus.PAUSED)) { manager.resumeDownload(globalKey, client) }
 
-    /** Retries a failed download; a repeat call while the retry is in flight does nothing. */
-    suspend fun retryDownload(globalKey: String, client: MediaBackend) {
-        if (!retryingKeys.add(globalKey)) return
+    /**
+     * Retries a failed or cancelled download, or one waiting for its server; whether it did. A repeat call while the
+     * retry is in flight does nothing.
+     */
+    suspend fun retryDownload(globalKey: String, client: MediaBackend): Boolean {
+        ownership()
+        if (!owns(globalKey) || !retryingKeys.add(globalKey)) return false
         try {
-            whenOwnedIn(globalKey, setOf(DownloadedMediaStatus.FAILED)) { retryOnManager(globalKey, client) }
+            val download = downloadsMap[globalKey] ?: return false
+            if (!download.waitingForServer && download.status != DownloadedMediaStatus.FAILED && download.status != DownloadedMediaStatus.CANCELLED) return false
+            retryOnManager(globalKey, client)
+            return true
         } finally {
             retryingKeys -= globalKey
         }
     }
 
+    /** How many downloads [retryDownloads] retried, and how many it couldn't because their server has no client. */
+    data class RetryResult(val retried: Int, val unreachable: Int)
+
     /**
-     * Retries the failed downloads among [globalKeys] one at a time, in order. A key whose server [clientFor] cannot
-     * resolve stays failed; one key's error does not stop the rest; a profile switch does. Returns how many stayed
-     * failed because their server has no client.
+     * Retries [globalKeys] ([retryDownload]) one at a time, in order. A key whose server [clientFor] cannot resolve
+     * stays as it is; one key's error does not stop the rest; a profile switch does.
      */
-    suspend fun retryDownloads(globalKeys: Iterable<String>, clientFor: (String) -> MediaBackend?): Int {
+    suspend fun retryDownloads(globalKeys: Iterable<String>, clientFor: (String) -> MediaBackend?): RetryResult {
         val generation = profileGeneration
+        var retried = 0
         var unreachable = 0
         for (globalKey in globalKeys.toList()) {
             if (disposed || generation != profileGeneration) break
@@ -1430,37 +1492,32 @@ class DownloadsController internal constructor(
                 continue
             }
             try {
-                retryDownload(globalKey, client)
+                if (retryDownload(globalKey, client)) retried++
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, e) { "Failed to retry download $globalKey" }
             }
         }
-        return unreachable
+        return RetryResult(retried, unreachable)
     }
 
     /** Cancels a download: another owner's copy only loses this profile's ownership, the last owner's is removed. */
     suspend fun cancelDownload(globalKey: String) {
+        val profileId = ownership().profileId
         if (!owns(globalKey) || globalKey !in downloadsMap) return
-        val profileId = requireActiveProfileId()
         val removed = metadataMap[globalKey]
-        var released = releaseDownloadForProfile(globalKey, profileId, onlyIfShared = true)
-        if (!released) released = removeExclusiveDownload(globalKey, profileId) { manager.cancelAndRemoveDownload(globalKey) }
-        if (removed != null) {
-            deletionNotifier.notifyDeletedItem(removed, isDownloadOnly = true)
-        } else if (!released) {
-            return
-        }
+        removeDownload(globalKey, profileId) { manager.cancelAndRemoveDownload(globalKey) }
+        if (removed != null) deletionNotifier.notifyDeletedItem(removed, isDownloadOnly = true)
         notifyChanged()
     }
 
     /** Deletes a download, or every owned download below a show, season, album or artist. */
-    suspend fun deleteDownload(globalKey: String) = deleteDownload(globalKey, notify = true, generation = profileGeneration)
+    suspend fun deleteDownload(globalKey: String) = deleteDownload(globalKey, notify = true, generation = ownership().generation)
 
     /** Deletes every downloaded title of the collection folder [collectionGlobalKey]. */
     suspend fun deleteCollectionDownloads(collectionGlobalKey: String) {
-        val generation = profileGeneration
+        val generation = ownership().generation
         val titles = downloadedCollectionItems(collectionGlobalKey)
         batchDeletionDepth++
         try {
@@ -1488,25 +1545,14 @@ class DownloadsController internal constructor(
                 if (meta == null) deleteOwnedContainerDownloads(globalKey, null, generation)
                 return
             }
-            val profileId = requireActiveProfileId()
-            if (!releaseDownloadForProfile(globalKey, profileId, onlyIfShared = true)) {
-                removeExclusiveDownload(globalKey, profileId) { manager.deleteDownload(globalKey) }
-            }
+            removeDownload(globalKey, requireActiveProfileId()) { manager.deleteDownload(globalKey) }
             if (notify && meta != null) deletionNotifier.notifyDeletedItem(meta, isDownloadOnly = true)
             if (notify) notifyChanged()
         } catch (e: Throwable) {
-            deletionProgress -= globalKey
+            _deletionProgress.update { it - globalKey }
             if (notify) notifyChanged()
             throw e
         }
-    }
-
-    private suspend fun removeExclusiveDownload(globalKey: String, profileId: String, remove: suspend () -> Unit): Boolean {
-        val finalOwner = library.getDownloadOwner(profileId, globalKey)
-        remove()
-        val released = releaseDownloadForProfile(globalKey, profileId, ownerHint = finalOwner)
-        forget(globalKey)
-        return released
     }
 
     private suspend fun deleteOwnedContainerDownloads(globalKey: String, container: MediaItem?, generation: Int) {
@@ -1515,14 +1561,16 @@ class DownloadsController internal constructor(
         if (container == null && keys.isEmpty()) return
         batchDeletionDepth++
         try {
-            for (key in keys) {
+            for ((done, key) in keys.withIndex()) {
                 if (generation != profileGeneration) return
+                onDeletionProgressUpdate(DeletionProgress(globalKey, container?.displayTitle ?: T.common.unknown, done, keys.size))
                 val meta = metadataMap[key]
                 deleteDownload(key, notify = false, generation = generation)
                 if (meta != null) deletionNotifier.notifyDeletedItem(meta, isDownloadOnly = true)
             }
         } finally {
             batchDeletionDepth--
+            _deletionProgress.update { it - globalKey }
         }
         if (container != null) deletionNotifier.notifyDeletedItem(container, isDownloadOnly = true)
         notifyChanged()
@@ -1556,21 +1604,23 @@ class DownloadsController internal constructor(
     suspend fun applyDownloadOnWifiOnly(wifiOnly: Boolean) = manager.applyDownloadOnWifiOnly(wifiOnly)
 
     /**
-     * Deletes [globalKey] when it is a completed episode or movie and says so on [autoRemovedMessages]. The watched
-     * judgment is the caller's.
+     * Deletes [globalKey] when it is a completed episode or movie and says so on [autoRemovedMessages]; nothing once
+     * [profileId], who watched it, isn't the active profile. The watched judgment is the caller's.
      */
-    suspend fun deleteWatchedDownload(globalKey: String) {
-        val title = deleteCompletedLeaf(globalKey) ?: return
+    suspend fun deleteWatchedDownload(globalKey: String, profileId: String?) {
+        if (profileId != activeProfileId) return
+        val title = deleteCompletedLeaf(globalKey, profileGeneration) ?: return
         _autoRemoved.tryEmit(T.messages.autoRemovedWatchedDownload(title = title))
     }
 
     /** Deletes [globalKey] when it is a completed episode or movie; the deleted item's title, else null. */
-    private suspend fun deleteCompletedLeaf(globalKey: String): String? {
+    private suspend fun deleteCompletedLeaf(globalKey: String, generation: Int): String? {
         val meta = metadataStore.resolved(globalKey) ?: return null
         if (!meta.isEpisode && !meta.isMovie) return null
         if (!completed(globalKey)) return null
+        if (generation != profileGeneration) return null
         Log.i(TAG) { "Auto-deleting watched download ${meta.title} ($globalKey)" }
-        deleteDownload(globalKey)
+        deleteDownload(globalKey, notify = true, generation = generation)
         return meta.title ?: T.common.unknown
     }
 
@@ -1588,7 +1638,7 @@ class DownloadsController internal constructor(
             if (meta.isUnwatchedOrInProgress) continue
             if (activeGlobalKey != null && meta.globalKey == activeGlobalKey) continue
             try {
-                deleteCompletedLeaf(globalKey)?.let { deleted += it }
+                deleteCompletedLeaf(globalKey, generation)?.let { deleted += it }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1609,8 +1659,11 @@ class DownloadsController internal constructor(
     suspend fun syncDownloadCollections(serverIds: Iterable<ServerId>) {
         if (!manager.downloadsSupported) return
         ensureInitialized()
+        val generation = profileGeneration
+        if (activeProfileId?.let { servers.awaitOf(it) } != true) return
         profileScopedReload?.join()
         for (serverId in serverIds) {
+            if (generation != profileGeneration) return
             val client = servers.client(serverId)?.takeIf { servers.isServerOnline(serverId) } ?: continue
             refreshCollections(client)
         }
@@ -1727,12 +1780,14 @@ class DownloadsController internal constructor(
         transcodeQuality: TranscodeQualityPreset = TranscodeQualityPreset.ORIGINAL,
         versionSignature: String? = null,
     ): SyncRule {
-        val profileId = requireActiveProfileId()
+        val ownership = ownership()
         val rule = syncRuleRepository.upsert(
-            profileId, serverId, ratingKey, target, episodeCount, mediaIndex, downloadFilter, includeSpecials, transcodeQuality, versionSignature,
+            ownership.profileId, serverId, ratingKey, target, episodeCount, mediaIndex, downloadFilter, includeSpecials, transcodeQuality, versionSignature,
         )
+        requireCurrent(ownership)
         // Pinned now, so the rule keeps its title after a restart offline.
         val pinned = pinSyncRuleTarget(serverId, ratingKey)
+        requireCurrent(ownership)
         (targetMetadata ?: pinned)?.let { item ->
             metadataMap[buildGlobalKey(serverId, ratingKey)] = item.serverId?.let { item } ?: item.copy(serverId = serverId.value)
         }
@@ -1747,17 +1802,13 @@ class DownloadsController internal constructor(
         episodeCount: Int? = null,
         downloadFilter: SyncRuleFilter? = null,
         enabled: Boolean? = null,
-        includeSpecials: Boolean? = null,
-        mediaIndex: Int? = null,
-        checkCurrent: (() -> Unit)? = null,
     ): SyncRule {
         val profileId = requireActiveProfileId()
         val generation = profileGeneration
         val expected = syncRulesMap[globalKey]
         check(expected != null && expected.profileId == profileId) { "Sync rule is not owned by this profile" }
-        validateSyncRuleOptions(expected, episodeCount, downloadFilter, includeSpecials, mediaIndex)
+        validateSyncRuleOptions(expected, episodeCount, downloadFilter)
         fun guard(requireIdle: Boolean = true) {
-            checkCurrent?.invoke()
             check(!disposed && activeProfileId == profileId && profileGeneration == generation) { "Download profile changed" }
             if (requireIdle && (syncRuleCleanupInProgress || syncRuleExecutor.isExecuting || globalKey in removingSyncRuleKeys)) {
                 throw SyncRuleCleanupBusyException()
@@ -1765,7 +1816,7 @@ class DownloadsController internal constructor(
             check(syncRulesMap[globalKey]?.id == expected.id) { "Sync rule no longer exists" }
         }
         guard()
-        val updated = syncRuleRepository.updateOptions(expected, episodeCount, downloadFilter, enabled, includeSpecials, mediaIndex)
+        val updated = syncRuleRepository.updateOptions(expected, episodeCount, downloadFilter, enabled)
         guard(requireIdle = false)
         syncRulesMap[globalKey] = updated
         notifyChanged()
@@ -1774,7 +1825,7 @@ class DownloadsController internal constructor(
 
     /** Deletes a rule; its downloads stay. */
     suspend fun deleteSyncRule(globalKey: String) {
-        requireActiveProfileId()
+        ownership()
         deleteSyncRuleRecord(globalKey, syncRulesMap[globalKey] ?: syncRuleRepository.rule(globalKey))
         notifyChanged()
     }
@@ -1837,7 +1888,8 @@ class DownloadsController internal constructor(
                 SyncRuleTarget.CONTINUE_WATCHING -> syncRuleRepository.markDownloadLinksInitialized(rule.globalKey)
                 SyncRuleTarget.COLLECTION, SyncRuleTarget.PLAYLIST -> {
                     val backfilled = syncRuleExecutor.backfillListRuleDownloadLinks(rule, servers, statusSnapshot(), metadataMap.toMap()) { resolved, key ->
-                        if (isCurrent(ownership) && hasActiveOwnedDownload(key)) syncRuleRepository.linkDownload(resolved, key)
+                        requireCurrent(ownership)
+                        if (hasActiveOwnedDownload(key)) syncRuleRepository.linkDownload(resolved, key)
                     }
                     if (!backfilled) throw SyncRuleCleanupUnavailableException(rule.globalKey)
                 }
@@ -1867,35 +1919,56 @@ class DownloadsController internal constructor(
         val profileId = activeProfileId
         if (profileId.isNullOrEmpty()) return emptyList()
         val ownership = captureQueueOwnership()
+        if (!servers.awaitOf(profileId) || !isCurrent(ownership)) return emptyList()
         if (singleKey == null && syncRulesMap.isEmpty() || singleKey != null && singleKey !in syncRulesMap) return emptyList()
         // Before the executor: a stopped pass sends no requests and doesn't restart the cooldown.
         if (manager.queueBlockedByStorageFailure) {
             Log.d(TAG) { "Skipping ${singleKey?.let { "sync rule $it" } ?: "sync rules"}: downloads stopped for storage" }
             return emptyList()
         }
-        val context = RelatedMetadataContext()
-        val associate: AssociateSyncRuleDownload = { rule, key -> associateSyncRuleDownload(rule, key, ownership) }
-        // A profile switch mid-pass stops queueing; what is queued is claimed for the rule's owner.
-        val queueSingle: QueueSyncRuleDownload = { item, client, config ->
-            isCurrent(ownership) &&
-                queueSingleDownload(item, client, ownership, config.mediaIndex, config, context, config.quality, automatic = true)
+        // A profile switch ends the pass at its next step, its rule not run through; what is queued is claimed for the
+        // rule's owner.
+        val own = object : SyncRuleServers {
+            override fun client(serverId: ServerId): MediaBackend? {
+                requireCurrent(ownership)
+                return servers.client(serverId)
+            }
+
+            override fun isServerOnline(serverId: ServerId): Boolean = servers.isServerOnline(serverId)
         }
-        // A Continue Watching rule drops the downloads of items that left the shelf; a profile switch mid-pass stops it.
+        val associate: AssociateSyncRuleDownload = { rule, key ->
+            requireCurrent(ownership)
+            associateSyncRuleDownload(rule, key, ownership)
+        }
+        // A Continue Watching rule drops the downloads of items that left its rows; a profile switch mid-pass stops it.
         val removeLeft: RemoveSyncRuleDownload = { _, key ->
             if (isCurrent(ownership)) deleteDownload(key, notify = true, generation = ownership.generation)
         }
-        val results = if (singleKey != null) {
-            listOfNotNull(
-                syncRuleExecutor.executeSingleRule(
-                    profileId, singleKey, servers, statusSnapshot(), metadataMap.toMap(),
-                    associateDownload = associate, queueSingleDownload = queueSingle, removeDownload = removeLeft, isOffline = isOffline,
-                ),
-            )
-        } else {
-            syncRuleExecutor.executeSyncRules(
-                profileId, servers, statusSnapshot(), metadataMap.toMap(),
-                associateDownload = associate, queueSingleDownload = queueSingle, removeDownload = removeLeft, isOffline = isOffline, force = force,
-            ).filter { it.queuedCount > 0 }
+        val results = try {
+            collectionPass(ownership) { context ->
+                val queueSingle: QueueSyncRuleDownload = { item, client, config ->
+                    requireCurrent(ownership)
+                    queueSingleDownload(item, client, ownership, config.mediaIndex, config, context, config.quality, automatic = true)
+                }
+                if (singleKey != null) {
+                    listOfNotNull(
+                        syncRuleExecutor.executeSingleRule(
+                            profileId, singleKey, own, statusSnapshot(), metadataMap.toMap(),
+                            associateDownload = associate, queueSingleDownload = queueSingle, removeDownload = removeLeft, isOffline = isOffline,
+                        ),
+                    )
+                } else {
+                    syncRuleExecutor.executeSyncRules(
+                        profileId, own, statusSnapshot(), metadataMap.toMap(),
+                        associateDownload = associate, queueSingleDownload = queueSingle, removeDownload = removeLeft, isOffline = isOffline, force = force,
+                    ).filter { it.queuedCount > 0 }
+                }
+            }
+        } catch (e: CancellationException) {
+            // The pass ended with its profile, not its caller: that may watch for the next profile's passes too.
+            currentCoroutineContext().ensureActive()
+            if (isCurrent(ownership)) throw e
+            emptyList()
         }
         // The Continue Watching rule has no target item to name its toast after.
         return results.map { result ->
@@ -1963,7 +2036,7 @@ class DownloadsController internal constructor(
 
     // region triggers
 
-    private var autoDeleteRun: CompletableDeferred<Unit>? = null
+    private var autoDeleteRunning = false
     private val pendingSyncKeys = LinkedHashSet<String>()
     private var watchDebounce: Job? = null
     private var lastHadWifi: Boolean? = null
@@ -2005,11 +2078,11 @@ class DownloadsController internal constructor(
      * cooldown). Passes run one at a time; target keys arriving meanwhile run after the current pass.
      */
     suspend fun autoDeleteAndSync(targetKeys: List<String>? = null, force: Boolean = false) {
-        autoDeleteRun?.let {
+        if (autoDeleteRunning) {
             if (targetKeys != null) pendingSyncKeys += targetKeys
             return
         }
-        val run = CompletableDeferred<Unit>().also { autoDeleteRun = it }
+        autoDeleteRunning = true
         try {
             syncContinueWatchingRules()
             refreshMetadataFromCache()
@@ -2033,8 +2106,7 @@ class DownloadsController internal constructor(
                 if (synced.isNotEmpty()) _syncedNewEpisodes.tryEmit(syncedMessage(synced))
             }
         } finally {
-            autoDeleteRun = null
-            run.complete(Unit)
+            autoDeleteRunning = false
             if (pendingSyncKeys.isNotEmpty() && !disposed) {
                 val keys = pendingSyncKeys.toList()
                 pendingSyncKeys.clear()
@@ -2058,14 +2130,8 @@ class DownloadsController internal constructor(
         private val SKIP_EXISTING_STATUSES = setOf(DownloadedMediaStatus.COMPLETED, DownloadedMediaStatus.DOWNLOADING, DownloadedMediaStatus.QUEUED)
 
         /** Checks the options each rule kind uses: list rules take a filter, episode rules a count; both a version. */
-        fun validateSyncRuleOptions(
-            rule: SyncRule,
-            episodeCount: Int? = null,
-            downloadFilter: SyncRuleFilter? = null,
-            includeSpecials: Boolean? = null,
-            mediaIndex: Int? = null,
-        ) {
-            if (rule.target == SyncRuleTarget.CONTINUE_WATCHING && (episodeCount != null || downloadFilter != null || includeSpecials != null || mediaIndex != null)) {
+        fun validateSyncRuleOptions(rule: SyncRule, episodeCount: Int? = null, downloadFilter: SyncRuleFilter? = null) {
+            if (rule.target == SyncRuleTarget.CONTINUE_WATCHING && (episodeCount != null || downloadFilter != null)) {
                 throw UnsupportedOperationException("Continue Watching rules have no options")
             }
             val isList = rule.target == SyncRuleTarget.COLLECTION || rule.target == SyncRuleTarget.PLAYLIST
@@ -2074,8 +2140,6 @@ class DownloadsController internal constructor(
                 require(episodeCount >= 0) { "Episode count must be nonnegative" }
             }
             if (downloadFilter != null && !isList) throw UnsupportedOperationException("Episode rules always select unwatched episodes")
-            if (includeSpecials != null && rule.target != SyncRuleTarget.SHOW) throw UnsupportedOperationException("Only show rules use includeSpecials")
-            if (mediaIndex != null) require(mediaIndex >= 0) { "Version index must be nonnegative" }
         }
     }
 }

@@ -42,6 +42,11 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
     /// (`decodeVideoWhileSeen`).
     private var inBackground = false
     #endif
+    #if os(iOS)
+    /// The external screen that showed the video went with the app already away and no picture in picture up: it opens
+    /// by itself only as the app leaves, so it doesn't until the app was back (`pictureInPictureStarting`).
+    private var screenLostWhileAway = false
+    #endif
     #if os(macOS)
     /// The PreventUserIdleDisplaySleep assertion while the display is kept awake (`keepDisplayAwake`).
     private var displayAssertion: IOPMAssertionID?
@@ -49,7 +54,7 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
     private var keepAwake = false
     /// The player's window is in sight, and the screens are asleep (`followVisibility`): the video shows only while
     /// the one is and the other isn't (`showVideoWhileSeen`).
-    private var windowVisible = true
+    private var windowVisible = false
     private var screensAsleep = false
     /// The observers of the screens' sleep and wake, on the workspace's notification center.
     private var workspaceObservers: [any NSObjectProtocol] = []
@@ -84,11 +89,12 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
 
     var engine: any PlayerEngine { mpv }
 
-    /// iOS: with auto picture in picture on, the window may open as the app leaves, so the lifecycle is left alone;
-    /// the Mac plays on in the background and tvOS has no auto start.
+    /// iOS: with auto picture in picture on, the window may open as the app leaves, so the lifecycle is left alone, but
+    /// for a video whose external screen went later (`screenLostWhileAway`); the Mac plays on in the background and
+    /// tvOS has no auto start.
     var pictureInPictureStarting: Bool {
         #if os(iOS)
-        surface.pictureInPicture.autoPipOn
+        surface.pictureInPicture.autoPipOn && !screenLostWhileAway
         #else
         false
         #endif
@@ -110,6 +116,11 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
     /// libplacebo runs mpv's shaders on the display layer output, ambient lighting's among them.
     var runsAmbientLighting: Bool { true }
 
+    /// Nothing: the engine dims subtitles over HDR video on Android only (`DeviceFeatures.hdrSubtitleBrightness`).
+    func setHdrSubtitleBrightness(percent: Int32) {}
+
+    func onSpeedCorrection() { mpv.onSpeedCorrection() }
+
     func attach(store: PlayerStore) {
         #if os(iOS) || os(tvOS)
         audio = PlaybackAudioSession(store: store) { [mpv] in mpv.reloadAudioOutput() }
@@ -124,7 +135,12 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
         }
         #endif
         #if os(iOS)
-        surface.onPlacementChanged = { [weak self] in self?.followExternalScreen() }
+        surface.onPlacementChanged = { [weak self] in
+            guard let self else { return }
+            // Before the store hears of the move, whose pause asks `pictureInPictureStarting`.
+            screenLostWhileAway = inBackground && !surface.videoOnExternalScreen && !surface.pictureInPicture.showsVideo
+            followExternalScreen()
+        }
         followExternalScreen()
         #endif
     }
@@ -211,13 +227,14 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
                 let changed = notification.object.map { ObjectIdentifier($0 as AnyObject) }
                 MainActor.assumeIsolated {
                     guard let self, let window = self.surface.window, changed == ObjectIdentifier(window) else { return }
-                    let visible = window.occlusionState.contains(.visible)
-                    self.attachedStore?.onVisibleChanged(visible: visible)
-                    self.windowVisible = visible
-                    self.showVideoWhileSeen()
+                    self.readWindowVisible()
                 }
             },
         ]
+        // A playback may start unseen: its surface in no window yet, the window minimized, the screens asleep.
+        screensAsleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        surface.onWindowChanged = { [weak self] in self?.readWindowVisible() }
+        readWindowVisible()
         let workspace = NSWorkspace.shared.notificationCenter
         workspaceObservers = [
             (NSWorkspace.screensDidSleepNotification, true),
@@ -242,6 +259,9 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
                     guard let self, let store = self.attachedStore else { return }
                     store.onVisibleChanged(visible: visible)
                     self.inBackground = !visible
+                    #if os(iOS)
+                    if visible { self.screenLostWhileAway = false }
+                    #endif
                     if visible { self.surface.recoverDisplayLayer() }
                     self.decodeVideoWhileSeen()
                 }
@@ -251,6 +271,13 @@ final class ApplePlayback: @preconcurrency PlatformPlayback {
     }
 
     #if os(macOS)
+    /// Whether the surface is in a window that is in sight, as the store hears it.
+    private func readWindowVisible() {
+        windowVisible = surface.window?.occlusionState.contains(.visible) == true
+        attachedStore?.onVisibleChanged(visible: windowVisible)
+        showVideoWhileSeen()
+    }
+
     /// The video shows only while someone may see it: the window in sight and the screens awake (picture in picture
     /// keeps the video's layers in its own window). Back in sight, a display layer the surface had to flush draws its
     /// paused frame again.

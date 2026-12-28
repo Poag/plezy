@@ -1,9 +1,11 @@
 package com.edde746.plezy.playback.output
 
 import com.edde746.plezy.log.Log
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -45,6 +47,52 @@ object ModeSwitch {
             ?: return landed(display.value, target, startId, fps)
         delay(SETTLE_MS + extraDelayMs)
         return landed(display.value, target, startId, fps)
+    }
+
+    const val EXIT_SETTLE_MS = 250L
+
+    const val EXIT_WATCHDOG_MS = 3_000L
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun awaitLeft(display: StateFlow<DisplayMode?>, contentId: Int): Boolean = withTimeoutOrNull(EXIT_WATCHDOG_MS) {
+        display.transformLatest { mode ->
+            if (mode != null && mode.id != contentId) {
+                delay(EXIT_SETTLE_MS)
+                emit(Unit)
+            }
+        }.first()
+    } != null
+}
+
+/**
+ * The mode switches of one display ([ModeSwitch]), whose mode [shown] follows. One cut short leaves its mode unsettled:
+ * the display may show it already, HDMI still renegotiating, so the next switch to it waits as the first would have.
+ */
+class ModeSwitches(private val shown: StateFlow<DisplayMode?>) {
+    private class Unsettled(val target: Int, val start: Int)
+
+    private var unsettled: Unsettled? = null
+
+    /** The display shows [target] and nothing is left to wait for. */
+    fun settledOn(target: DisplayMode): Boolean = shown.value?.id == target.id && unsettled?.target != target.id
+
+    /** Waits out the switch to [target] just asked for, from the mode shown now ([ModeSwitch.await]). */
+    suspend fun await(target: DisplayMode, fps: Double, extraDelayMs: Long): Boolean {
+        val start = unsettled?.takeIf { it.target == target.id }?.start ?: shown.value?.id ?: NO_MODE
+        unsettled = Unsettled(target.id, start)
+        val landed = ModeSwitch.await(shown, target, start, fps, extraDelayMs)
+        unsettled = null
+        return landed
+    }
+
+    /** The display's mode went back to the system. */
+    fun clear() {
+        unsettled = null
+    }
+
+    private companion object {
+        /** No display mode: what a switch started from when the display's mode wasn't known. */
+        const val NO_MODE = -1
     }
 }
 

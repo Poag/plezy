@@ -6,13 +6,14 @@ import com.edde746.plezy.livetv.MediaGrabOperation
 import com.edde746.plezy.livetv.MediaSubscription
 import com.edde746.plezy.livetv.liveTvDvr
 import com.edde746.plezy.log.Log
+import com.edde746.plezy.plex.PlexMetadataType
 import com.edde746.plezy.presentation.livetv.LiveTvMessage
 import com.edde746.plezy.presentation.livetv.LiveTvRecordingsTab
 import com.edde746.plezy.presentation.livetv.LiveTvRefreshGate
 import com.edde746.plezy.presentation.livetv.LiveTvRefreshResumeReason
 import com.edde746.plezy.presentation.livetv.LiveTvServers
 import com.edde746.plezy.format.clockTime
-import com.edde746.plezy.presentation.livetv.liveTvDuration
+import com.edde746.plezy.presentation.livetv.liveTvLength
 import com.edde746.plezy.presentation.livetv.liveTvRelativeDay
 import com.edde746.plezy.presentation.livetv.localUtcOffsetSeconds
 import com.edde746.plezy.presentation.livetv.forEachLiveTvServer
@@ -79,7 +80,7 @@ enum class RuleAction { EDIT, DELETE }
  *
  * Loads run one at a time: one asked for during a load runs once after it ([reload] coalesces). A load commits only
  * the servers that answered; when none did, a 403 from any says the DVR needs an admin, else the load failed. The tab
- * refreshes every 30 s while [refresh] is open and reloads at once when the tab is selected again.
+ * refreshes every 30 s while [refresh] is open and reloads at once when the tab is selected or the screen shown again.
  *
  * Tapping a recording asks to cancel it; tapping a rule offers Edit (the Edit rule sheet) and Delete (after a
  * confirmation). A cancel or delete marks its row busy until it fails or the lists it reloads have landed.
@@ -90,6 +91,8 @@ class RecordingsStore(
     private var use24HourClock: Boolean,
     appForeground: StateFlow<Boolean>,
     parentScope: CoroutineScope,
+    /** A recording was cancelled or a rule changed here: the guide's airings carry their rules. */
+    private val onChanged: () -> Unit = {},
     private val now: () -> Instant = { Clock.System.now() },
     private val utcOffset: (Long) -> Int = ::localUtcOffsetSeconds,
 ) : LiveTvRecordingsTab {
@@ -116,7 +119,7 @@ class RecordingsStore(
     private var pendingRule: Rule? = null
     private var pendingAction: PendingChange? = null
 
-    // The recordings and rules whose cancel or delete runs, by server and key (a row's id also holds its place).
+    // The recordings and rules whose cancel or delete runs, by server and key (a row's id also counts equal keys).
     private val busyGrabs = HashSet<String>()
     private val busyRules = HashSet<String>()
 
@@ -128,7 +131,7 @@ class RecordingsStore(
         interval = REFRESH_INTERVAL,
         appForeground = appForeground,
         onTick = { reload() },
-        onResumed = { if (it == LiveTvRefreshResumeReason.TAB_SELECTED) reload() },
+        onResumed = { if (it != LiveTvRefreshResumeReason.APP_FOREGROUND) reload() },
     )
 
     init {
@@ -199,7 +202,10 @@ class RecordingsStore(
         scope.launch {
             val change = action.change()
             update { it.copy(message = change.message) }
-            if (change.done) reload().join()
+            if (change.done) {
+                onChanged()
+                reload().join()
+            }
             action.busy -= action.key
             publish()
         }
@@ -229,7 +235,10 @@ class RecordingsStore(
         val options = RecordOptionsStore(rule.client, serverSettings, RecordOptionsMode.Edit(rule.rule), scope) { outcome ->
             state.value.recordOptions?.release()
             update { it.copy(recordOptions = null, message = editOutcomeMessage(outcome) ?: it.message) }
-            if (outcome == RecordOutcome.UPDATED) reload()
+            if (outcome == RecordOutcome.UPDATED) {
+                onChanged()
+                reload()
+            }
         }
         update { it.copy(recordOptions = options) }
     }
@@ -242,6 +251,9 @@ class RecordingsStore(
         }
         val loadedGrabs = mutableListOf<Grab>()
         val loadedRules = mutableListOf<Rule>()
+        // How many rows so far have each key.
+        val grabKeys = HashMap<String, Int>()
+        val ruleKeys = HashMap<String, Int>()
         var anyAnswered = false
         var adminError = false
         var otherError = false
@@ -255,9 +267,21 @@ class RecordingsStore(
             val serverGrabs = dvr.fetchScheduledRecordings()
             val serverRules = dvr.fetchRecordingRules()
             anyAnswered = true
-            serverGrabs.forEach { loadedGrabs += Grab("${entry.serverId}\u0000${it.id}\u0000${loadedGrabs.size}", client, it) }
-            serverRules.forEach { loadedRules += Rule("${entry.serverId}\u0000${it.key}\u0000${loadedRules.size}", client, it) }
+            serverGrabs.forEach { operation ->
+                val key = "${entry.serverId}\u0000${operation.operationKey}"
+                val equal = grabKeys[key] ?: 0
+                grabKeys[key] = equal + 1
+                loadedGrabs += Grab("$key\u0000$equal", client, operation)
+            }
+            serverRules.forEach { rule ->
+                val key = "${entry.serverId}\u0000${rule.key}"
+                val equal = ruleKeys[key] ?: 0
+                ruleKeys[key] = equal + 1
+                loadedRules += Rule("$key\u0000$equal", client, rule)
+            }
         }
+        // A refresh no server answered keeps the lists.
+        if (answered && !anyAnswered && otherError && !adminError) return
         grabs = loadedGrabs.sortedBy { it.operation.program?.beginsAt ?: 0 }
         rules = loadedRules.sortedWith(compareBy<Rule> { it.rule.type ?: 0 }.thenBy { it.rule.title.orEmpty() })
         answered = anyAnswered
@@ -295,7 +319,7 @@ class RecordingsStore(
             listOfNotNull(
                 liveTvRelativeDay(begins, now().epochSeconds, utcOffset),
                 clockTime(begins, use24HourClock, utcOffset),
-                program.endsAt?.let { liveTvDuration(((it - begins) / 60).toInt()) }?.takeIf { it.isNotEmpty() },
+                program.endsAt?.let { liveTvLength(((it - begins) / 60).toInt()) },
             ).joinToString(" · ")
         }
         return GrabRow(
@@ -316,7 +340,11 @@ class RecordingsStore(
     private fun ruleRow(rule: Rule): RuleRow {
         val subscription = rule.rule
         val parts = listOfNotNull(
-            if (subscription.type == MediaSubscription.TYPE_SERIES) T.liveTv.recordSeries else T.liveTv.recordEpisode,
+            when (subscription.type) {
+                MediaSubscription.TYPE_SERIES -> T.liveTv.recordSeries
+                PlexMetadataType.MOVIE -> null
+                else -> T.liveTv.recordEpisode
+            },
             subscription.airingsType?.takeIf { it.isNotEmpty() },
             subscription.grabOperations.size.takeIf { it > 0 }?.let(T.liveTv::recordingsCount),
         )

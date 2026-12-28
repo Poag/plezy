@@ -10,6 +10,7 @@ import com.edde746.plezy.playback.PlaybackFailure
 import dev.edde746.mpv.engine.EngineState
 import dev.edde746.mpv.engine.SkipKind
 import dev.edde746.mpv.engine.SkipSegment
+import dev.edde746.mpv.engine.SkipSegments
 import dev.edde746.mpv.engine.TrackKind
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.DurationUnit
@@ -58,11 +59,8 @@ interface PlayerSession {
      */
     fun onSecondSubtitleSelected(id: Long?) {}
 
-    /**
-     * The user picked [SessionInfo.moreSubtitles]' subtitle at [url]: the session adds it to the file and selects it
-     * once the engine lists it, as a pick of the user's ([onTrackSelected]).
-     */
-    fun addSubtitle(url: String) {}
+    /** The subtitle shortcut hid the subtitles ([hidden]) or showed them again: no choice of track, none is kept. */
+    fun onSubtitlesHidden(hidden: Boolean) {}
 
     /** The user turned auto-play of the next episode on or off in the player: [NextEpisode.autoplay] follows at once. */
     fun setAutoPlayNext(enabled: Boolean) {}
@@ -119,6 +117,9 @@ interface PlayerSession {
     /** The user changed the speed: kept for the title's scope. */
     fun onSpeedChanged(speed: Double) {}
 
+    /** The player is on its way out and only waits for the display: a live session opens nothing more. [close] follows. */
+    fun leaving() {}
+
     /**
      * Leaves the video (its last progress saved and reported stopped), releases the engine and ends the session; the
      * last reports complete in the background. The app calls it once, as the player closes.
@@ -130,6 +131,12 @@ interface PlayerSession {
      * ([pastCredits]). A live stream and a URL's video never finish.
      */
     fun finishesIfClosed(): Boolean = false
+
+    /** The intros, recaps and credits [state]'s chapters say there are, where the server has no markers ([SessionInfo.segments]). */
+    fun chapterSegments(state: EngineState): List<SkipSegment> = SkipSegments.of(state.chapters, state.durationSeconds)
+
+    /** A file is opening (its first frame not shown yet) and will play by itself. */
+    fun opensPlaying(): Boolean = false
 
     /**
      * The viewer answered [SessionInfo.choice] with its option [index]; null dismissed it (Back). The session takes
@@ -215,9 +222,10 @@ data class QueueEntry(
  * @param posterUrl the poster (an episode's series poster), the image Discord shows
  *   ([com.edde746.plezy.presentation.player.DiscordActivity]); null when there is none.
  * @param resolving the session is still getting the video's playable URL from its server; shown apart from buffering.
+ * @param opensPaused the video was paused while it opens and opens that way: the OS media controls show it paused.
+ *   Only a URL's session says so ([UrlPlaybackSession]).
  * @param episode the video is one of a series' episodes: the controls show the previous and next buttons, as for an
  *   item of a [queue] ([com.edde746.plezy.presentation.player.EpisodeButtons]).
- * @param trailer the video is a trailer of the title.
  * @param nextEpisode what plays next, when there is a next episode; null again as another item opens, until its own
  *   lookup lands.
  * @param hasPreviousEpisode there is an episode before this one ([PlayerSession.playPreviousEpisode]); false again as
@@ -225,8 +233,6 @@ data class QueueEntry(
  * @param skipping what the player does with intros, recaps and credits ([SkipModes]); a change to the settings reaches
  *   it while the video plays.
  * @param videoClick what a click on the video does with a mouse, followed while the video plays as [skipping] is.
- * @param moreSubtitles the subtitles found for the open file and not added to it ([PlayerSession.addSubtitle]), in
- *   the order found; empty before the file opens and its subtitles are found.
  * @param local the video plays from a file on this device (a download): the info panel says so and shows no network.
  * @param live the playback is live: the title is, or the engine's reports say the open file is a live stream (while
  *   it can't seek in it, its duration grows past the first one reported or, without one, its position runs on; a
@@ -239,6 +245,7 @@ data class QueueEntry(
  * @param versions the video's versions; [versionIndex] the one playing. Fewer than two: nothing to choose.
  * @param quality the quality column; null where there is nothing to choose (no transcoding, live, a download).
  * @param transcoding the server transcodes the video playing.
+ * @param multipart the video is several files behind each other: a seek into another one opens it.
  * @param sourceAudio / [sourceSubtitles] the server's tracks of the source while the player picks them on the server
  *   (it transcodes); empty otherwise, when the engine's own tracks are the choice.
  * @param chapters the server's chapters with thumbnails; null when it has none, and the engine's chapters show.
@@ -252,7 +259,6 @@ data class QueueEntry(
  * @param subtitleSearch the server has subtitle search ([PlayerSession.searchSubtitles]: Plex).
  * @param fileInfo the server has the file's info ([PlayerSession.loadFileInfo]; not live).
  * @param rewindOnResumeSeconds a play after a pause first seeks back this far (`rewind_on_resume`), 0 off.
- * @param audioOffsetSeconds / [subtitleOffsetSeconds] the title's saved sync offsets, applied as the video opens.
  * @param notice the last message for the viewer ("Transcoding unavailable — playing original quality"), shown as the
  *   player's toast each time its serial changes; null before any.
  * @param choice a question for the viewer the player shows over the video until [PlayerSession.answerChoice]; null
@@ -262,8 +268,9 @@ data class QueueEntry(
  *   from the end.
  * @param stoppedByServer the server ended this playback's session (an admin's stop) and the viewer hasn't played since:
  *   the video may play out what it buffered, but nothing starts the next item for the viewer.
- * @param nextFailures how often the next item, started by the end of the video, failed to open because its server
- *   didn't answer: each one offers it again ([com.edde746.plezy.playback.session.playNextRetryPresentation]).
+ * @param nextFailures how often the next item, started by the end of the video or its credits, failed to open because
+ *   its server didn't answer: each one offers it again
+ *   ([com.edde746.plezy.playback.session.playNextRetryPresentation]).
  * @param connectionLost the video waits for data from its server, and that server didn't answer when asked as the wait
  *   began: the stream keeps reconnecting meanwhile. False again once the stream plays.
  */
@@ -275,14 +282,13 @@ data class SessionInfo(
     /** The server's item playing; null for a URL's video and before the first item loads. */
     val item: MediaItem? = null,
     val resolving: Boolean = false,
+    val opensPaused: Boolean = false,
     val episode: Boolean = false,
-    val trailer: Boolean = false,
     val nextEpisode: NextEpisode? = null,
     val hasPreviousEpisode: Boolean = false,
     val failure: PlaybackFailure? = null,
     val skipping: SkipModes = SkipModes(),
     val videoClick: VideoClickAction = VideoClickAction.PAUSE,
-    val moreSubtitles: List<ExternalSubtitle> = emptyList(),
     val live: Boolean = false,
     val liveWindow: LiveWindow? = null,
     val local: Boolean = false,
@@ -290,6 +296,7 @@ data class SessionInfo(
     val versionIndex: Int = 0,
     val quality: QualityChoice? = null,
     val transcoding: Boolean = false,
+    val multipart: Boolean = false,
     val sourceAudio: List<SourceTrack> = emptyList(),
     val sourceSubtitles: List<SourceTrack> = emptyList(),
     val chapters: List<SessionChapter>? = null,
@@ -301,8 +308,6 @@ data class SessionInfo(
     val subtitleSearch: Boolean = false,
     val fileInfo: Boolean = false,
     val rewindOnResumeSeconds: Int = 0,
-    val audioOffsetSeconds: Double = 0.0,
-    val subtitleOffsetSeconds: Double = 0.0,
     val notice: SessionNotice? = null,
     val choice: SessionChoice? = null,
     val ended: Boolean = false,
@@ -310,14 +315,6 @@ data class SessionInfo(
     val nextFailures: Int = 0,
     val connectionLost: Boolean = false,
 )
-
-/**
- * A subtitle file found for the open video and not part of it ([SessionInfo.moreSubtitles]): its [url] (which can
- * carry a key), its BCP 47 [language] when known and its [title] when it has one.
- */
-data class ExternalSubtitle(val url: String, val language: String?, val title: String?) {
-    override fun toString(): String = "ExternalSubtitle(url=<redacted>, language=$language, title=$title)"
-}
 
 /**
  * A live stream's rewind window: how far its HLS playlist reaches behind the live edge (the

@@ -3,10 +3,12 @@ package com.edde746.plezy.presentation.explore
 import com.edde746.plezy.catalog.CatalogHub
 import com.edde746.plezy.catalog.CatalogHubSource
 import com.edde746.plezy.catalog.CatalogHubStyle
+import com.edde746.plezy.catalog.CatalogItem
 import com.edde746.plezy.catalog.CatalogPage
 import com.edde746.plezy.catalog.CatalogRowId
 import com.edde746.plezy.catalog.CatalogSource
 import com.edde746.plezy.catalog.CatalogSourceId
+import com.edde746.plezy.catalog.toMediaItems
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaHub
 import com.edde746.plezy.model.MediaItem
@@ -166,11 +168,10 @@ class ExploreStore internal constructor(
     fun submitSearch(): Boolean = search.submit()
 
     /**
-     * Every item of a shelf, for its View All grid: pages of [VIEW_ALL_PAGE_LIMIT], at most [VIEW_ALL_MAX_PAGES]. A
-     * provider hub pages through its own endpoint. Throws when a page fails.
+     * Every item of a shelf of [source], for its View All grid: pages of [VIEW_ALL_PAGE_LIMIT], at most
+     * [VIEW_ALL_MAX_PAGES]. A provider hub pages through its own endpoint. Throws when a page fails.
      */
-    suspend fun loadAll(row: ExploreRow): List<MediaItem> {
-        val source = activeSource ?: return emptyList()
+    suspend fun loadAll(row: ExploreRow, source: CatalogSource): List<MediaItem> {
         row.row?.let { fixed ->
             return loadAllPages(fixed.id) { page -> source.fetchRow(fixed, page = page, limit = VIEW_ALL_PAGE_LIMIT) }
         }
@@ -185,11 +186,11 @@ class ExploreStore internal constructor(
     }
 
     private suspend fun loadAllPages(label: String, fetchPage: suspend (Int) -> CatalogPage): List<MediaItem> {
-        val items = mutableListOf<MediaItem>()
+        val items = mutableListOf<CatalogItem>()
         var page = 1
         while (true) {
             val result = fetchPage(page)
-            result.items.mapTo(items) { it.toMediaItem() }
+            items += result.items
             if (!result.hasMore) break
             if (page >= VIEW_ALL_MAX_PAGES) {
                 Log.w(TAG) { "$label View All truncated at ${items.size} items ($page pages)" }
@@ -197,7 +198,7 @@ class ExploreStore internal constructor(
             }
             page++
         }
-        return items
+        return items.toMediaItems()
     }
 
     private fun switchTo(next: CatalogSource?) {
@@ -224,7 +225,7 @@ class ExploreStore internal constructor(
     private fun followWatchlist() {
         watchlistChangesJob?.cancel()
         val source = activeSource ?: return
-        watchlistChangesJob = scope.launch { source.watchlistChanges.collect { onWatchlistChanged() } }
+        watchlistChangesJob = scope.launch { source.watchlistMutations.collect { onWatchlistChanged() } }
     }
 
     /** Starts a load of the rows, or returns the one running. */
@@ -265,7 +266,7 @@ class ExploreStore internal constructor(
             // Stale rows beat an error.
             if (rows.isEmpty() && providerHubs.isEmpty()) {
                 loadState = LoadState.ERROR
-                error = firstError?.message
+                error = firstError?.let { T.errors.unableToLoad(isolate(source.displayName)) }
             } else {
                 loadState = LoadState.LOADED
             }
@@ -459,7 +460,7 @@ private fun CatalogPage.toHub(id: String, identifier: String, title: String) = M
     identifier = identifier,
     title = title,
     type = "mixed",
-    items = items.map { it.toMediaItem() },
+    items = items.toMediaItems(),
     size = totalResults ?: items.size,
     more = hasMore,
 )

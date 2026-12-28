@@ -29,7 +29,6 @@ import com.edde746.plezy.seerr.SeerrMediaInfo
 import com.edde746.plezy.seerr.SeerrMediaStatus
 import com.edde746.plezy.seerr.SeerrNamedValue
 import com.edde746.plezy.seerr.SeerrPage
-import com.edde746.plezy.seerr.SeerrPermission
 import com.edde746.plezy.seerr.SeerrRelatedVideo
 import com.edde746.plezy.seerr.SeerrRequestStatus
 import kotlin.coroutines.cancellation.CancellationException
@@ -58,9 +57,6 @@ class SeerrCatalogSource(val client: SeerrClient) : CatalogSource {
     override val supportsWatchlist: Boolean get() = false
 
     override val watchlistChanges: Flow<Unit> = emptyFlow()
-
-    /** Whether the signed-in user may request titles of [kind], read from the live permission mask. */
-    fun canRequest(kind: MediaKind): Boolean = SeerrPermission.canRequest(client.session.permissions, movie = kind == MediaKind.MOVIE)
 
     /** Seerr pages hold a fixed 20 items: [limit] is ignored and [CatalogPage.hasMore] follows `totalPages`. */
     override suspend fun fetchRow(row: CatalogRowId, page: Int, limit: Int): CatalogPage = coroutineScope {
@@ -321,7 +317,7 @@ class SeerrCatalogSource(val client: SeerrClient) : CatalogSource {
         /**
          * The request state of one variant. A request's PENDING waits for approval; the media's PENDING is an approved
          * request queued in the pipeline. A failed request with no approved one beside it outranks a Processing or
-         * Pending media status the failure left behind, so re-requesting stays open. Completed requests are settled.
+         * Pending media status the failure left behind. Completed requests are settled.
          */
         fun requestState(info: SeerrMediaInfo, is4k: Boolean, mediaStatus: SeerrMediaStatus): CatalogRequestState? {
             val statuses = info.requests.orEmpty().filter { (it.is4k ?: false) == is4k }.map { it.status }.toSet()

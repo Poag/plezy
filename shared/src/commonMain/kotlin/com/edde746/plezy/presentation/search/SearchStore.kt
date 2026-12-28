@@ -17,14 +17,20 @@ import com.edde746.plezy.model.rankMediaSearchResults
 import com.edde746.plezy.model.rankPeopleSearchResults
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.MediaCardUi
+import com.edde746.plezy.presentation.browse.RemovedItems
 import com.edde746.plezy.presentation.browse.seasonRoute
 import com.edde746.plezy.presentation.browse.toCardUi
 import com.edde746.plezy.presentation.metadata.EditedItem
 import com.edde746.plezy.presentation.navigation.Route
+import com.edde746.plezy.servers.DeletionEvent
+import com.edde746.plezy.servers.RemovalEvent
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.servers.SearchAggregationResult
+import com.edde746.plezy.servers.WatchLanding
 import com.edde746.plezy.servers.WatchStateChangeType
 import com.edde746.plezy.servers.WatchStateEvent
+import com.edde746.plezy.servers.WatchStateStore
+import com.edde746.plezy.servers.one
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -146,8 +152,14 @@ class SearchDeps(
     val menu: (MediaItem) -> Unit,
     /** Watch-state changes: a shown title they touch (other than its progress) is fetched again from its server. */
     val watchStates: Flow<WatchStateEvent>,
+    /** The watch state the app knows over the servers': the titles show it. */
+    val watchState: WatchStateStore? = null,
     /** Titles whose metadata was edited: a shown one is fetched again from its server. */
     val edited: Flow<EditedItem> = emptyFlow(),
+    /** The removals the user makes: a title being deleted leaves the results at once. */
+    val removals: Flow<RemovalEvent> = emptyFlow(),
+    /** The titles deleted, here or by another app. */
+    val deletions: Flow<DeletionEvent> = emptyFlow(),
     /** A title fetched from its own server, null when it has none. */
     val fetchItem: suspend (ServerId, String) -> MediaItem?,
     /** The names of the servers the profile sees that refused its sign-in (the session expired), as they change. */
@@ -199,6 +211,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
     /** The submitted query whose results take focus when they land; null when none is waiting. */
     private var focusQuery: String? = null
     private var result: SearchAggregationResult? = null
+    private val removed = RemovedItems()
     private var hiddenWatch: Job? = null
 
     /** The sentence for the servers whose sign-in has expired ([SearchDeps.sessionExpired]); null while none has. */
@@ -206,7 +219,21 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
 
     init {
         scope.launch { deps.watchStates.collect(::onWatchState) }
+        deps.watchState?.let { known -> scope.launch { known.changes.collect { onMarks(known) } } }
         scope.launch { deps.edited.collect { edit -> refetch(edit.serverId) { it.id == edit.itemId } } }
+        scope.launch {
+            deps.removals.collect {
+                removed.onRemoval(it)
+                publish(searching = mutableState.value.searching)
+            }
+        }
+        scope.launch {
+            deps.deletions.collect {
+                if (it.isDownloadOnly) return@collect
+                removed.onDeletion(it)
+                publish(searching = mutableState.value.searching)
+            }
+        }
         scope.launch {
             deps.sessionExpired.collect {
                 expired = sessionExpiredMessage(it)
@@ -227,15 +254,15 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         // Text diverging from the running search invalidates it.
         if (inFlightQuery != null && inFlightQuery != query) cancelSearch()
         debounceJob?.cancel()
-        if (query == lastSearched && inFlightQuery == null) {
-            publish(searching = false)
+        if (query == lastSearched && inFlightQuery == null && result != null) {
+            publishQuery(searching = false)
             return
         }
         if (query == inFlightQuery) {
-            publish(searching = true)
+            publishQuery(searching = true)
             return
         }
-        publish(searching = mutableState.value.searching)
+        publishQuery(searching = mutableState.value.searching)
         debounceJob = scope.launch {
             delay(deps.debounce)
             run(query)
@@ -288,8 +315,13 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         item(key)?.let(deps.menu)
     }
 
-    private fun item(key: String): MediaItem? = result?.candidates?.firstOrNull { it.globalKey == key }
-        ?: result?.hits?.firstNotNullOfOrNull { (it as? SearchHit.Media)?.item?.takeIf { item -> item.globalKey == key } }
+    private fun item(key: String): MediaItem? = (
+        result?.candidates?.firstOrNull { it.globalKey == key }
+            ?: result?.hits?.firstNotNullOfOrNull { (it as? SearchHit.Media)?.item?.takeIf { item -> item.globalKey == key } }
+        )?.let(::known)
+
+    /** [item] with the watch state the app knows. */
+    private fun known(item: MediaItem): MediaItem = deps.watchState?.apply(item) ?: item
 
     fun selectFilter(filter: SearchFilter) {
         if (filter !in mutableState.value.filters) return
@@ -309,10 +341,11 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         cancelSearch()
         val runGeneration = ++generation
         inFlightQuery = query
-        publish(searching = true)
+        publishQuery(searching = true)
         searchJob = scope.launch {
             deps.hiddenLibrariesReady()
             watchHiddenLibraries()
+            val land = deps.watchState?.landing()
             val answer = try {
                 deps.search(query, deps.hiddenLibraryKeys())
             } catch (e: CancellationException) {
@@ -327,7 +360,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
             }
             if (runGeneration != generation) return@launch
             inFlightQuery = null
-            land(query, answer)
+            land(query, if (land == null) answer else answer.through(land))
         }
     }
 
@@ -370,10 +403,24 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         refetch(event.serverId) { event.affectsItem(it.id) }
     }
 
+    /** What the app knows of the titles' watch state changed: what the servers took of it stays in the titles. */
+    private fun onMarks(known: WatchStateStore) {
+        val shown = result ?: return
+        result = shown.through(known::settled)
+        publish(searching = mutableState.value.searching)
+    }
+
+    /** The answer with its titles gone through [land]. */
+    private fun SearchAggregationResult.through(land: WatchLanding): SearchAggregationResult = copy(
+        hits = hits.map { if (it is SearchHit.Media) SearchHit.Media(land.one(it.item)) else it },
+        candidates = land(candidates),
+    )
+
     private suspend fun refetch(serverId: ServerId, affects: (MediaItem) -> Boolean) {
         val shown = result ?: return
         val touched = shown.candidates.filter { it.serverId == serverId.value && affects(it) }
         for (stale in touched) {
+            val land = deps.watchState?.landing()
             val fetched = try {
                 deps.fetchItem(serverId, stale.id)
             } catch (e: CancellationException) {
@@ -382,9 +429,16 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
                 Log.w(TAG, e) { "Refreshing ${stale.globalKey} failed" }
                 null
             } ?: continue
-            replace(stale.globalKey, mergeFetchedMediaItem(fetched, serverId, stale))
+            val fresh = mergeFetchedMediaItem(fetched, serverId, stale)
+            replace(stale.globalKey, land?.one(fresh) ?: fresh)
         }
     }
+
+    /** [answer] without the titles deleted or being deleted, nor what they hold. */
+    private fun withoutRemoved(answer: SearchAggregationResult): SearchAggregationResult = answer.copy(
+        hits = answer.hits.filterNot { it is SearchHit.Media && it.item in removed },
+        candidates = removed.shown(answer.candidates),
+    )
 
     /** Puts [fresh] in place of the title [key] in the ranked list and the pool the chips filter, keeping their order. */
     private fun replace(key: String, fresh: MediaItem) {
@@ -407,8 +461,14 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         }
     }
 
+    /** The text or the search under way changed, not the results: those shown stay as they are. */
+    private fun publishQuery(searching: Boolean) {
+        val current = mutableState.value
+        if (current.phase == SearchPhase.RESULTS) mutableState.value = current.copy(query = text, searching = searching) else publish(searching)
+    }
+
     private fun publish(searching: Boolean) {
-        val answer = result
+        val answer = result?.let(::withoutRemoved)
         val query = lastSearched ?: text.trim()
         val filters = answer?.let(::filtersOf).orEmpty()
         val filter = mutableState.value.filter.takeIf { it in filters } ?: SearchFilter.All
@@ -449,7 +509,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
     }
 
     private fun row(hit: SearchHit): SearchResultUi = when (hit) {
-        is SearchHit.Media -> mediaRow(hit.item)
+        is SearchHit.Media -> mediaRow(known(hit.item))
         is SearchHit.Person -> personRow(hit.person)
     }
 
@@ -466,7 +526,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
             card = card,
             source = parts.takeIf { it.isNotEmpty() }?.joinToString(SOURCE_SEPARATOR),
             backend = item.backend,
-            label = listOfNotNull(card.title, card.caption.takeIf { titledByShow }).joinToString(T.detail.listSeparator),
+            label = (listOfNotNull(card.title, card.caption.takeIf { titledByShow }) + parts).joinToString(T.detail.listSeparator),
         )
     }
 
@@ -492,7 +552,7 @@ class SearchStore(private val deps: SearchDeps, parentScope: CoroutineScope) {
         const val LIMIT = 100
         const val SOURCE_SEPARATOR = " • "
         val KIND_ORDER = listOf(
-            MediaKind.MOVIE, MediaKind.SHOW, MediaKind.SEASON, MediaKind.EPISODE, MediaKind.ARTIST,
+            MediaKind.MOVIE, MediaKind.SHOW, MediaKind.SEASON, MediaKind.EPISODE, MediaKind.CLIP, MediaKind.ARTIST,
             MediaKind.ALBUM, MediaKind.TRACK, MediaKind.COLLECTION, MediaKind.PLAYLIST,
         )
     }
@@ -512,6 +572,7 @@ private fun kindLabel(kind: MediaKind): String = when (kind) {
     MediaKind.SHOW -> T.libraries.groupings.shows
     MediaKind.SEASON -> T.libraries.groupings.seasons
     MediaKind.EPISODE -> T.libraries.groupings.episodes
+    MediaKind.CLIP -> T.common.mediaKind.clip
     MediaKind.ARTIST -> T.libraries.groupings.artists
     MediaKind.ALBUM -> T.libraries.groupings.albums
     MediaKind.TRACK -> T.libraries.groupings.tracks

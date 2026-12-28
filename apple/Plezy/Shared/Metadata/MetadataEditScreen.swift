@@ -218,14 +218,15 @@ private struct DateSheet: View {
     }()
 
     var body: some View {
-        let save = SheetAction(title: dialog.saveLabel, id: "metadata.date.save") {
-            #if os(tvOS)
-            let parts = typed.split(separator: "-").compactMap { Int32($0) }
-            if parts.count == 3 { onSave(parts[0], parts[1], parts[2]) }
-            #else
-            let c = Self.calendar.dateComponents([.year, .month, .day], from: date)
+        #if os(tvOS)
+        let day = typedDay
+        #else
+        let day: Date? = date
+        #endif
+        let save = SheetAction(title: dialog.saveLabel, id: "metadata.date.save", enabled: day != nil) {
+            guard let day else { return }
+            let c = Self.calendar.dateComponents([.year, .month, .day], from: day)
             onSave(Int32(c.year ?? 1970), Int32(c.month ?? 1), Int32(c.day ?? 1))
-            #endif
         }
         let cancel = SheetAction(title: dialog.cancelLabel, id: "metadata.date.cancel", action: onCancel)
         SheetPage(title: dialog.title, cancel: cancel, confirm: save) {
@@ -254,6 +255,17 @@ private struct DateSheet: View {
             }
         }
     }
+
+    #if os(tvOS)
+    /// The day typed, nil while it isn't one of the calendar's within `range`.
+    private var typedDay: Date? {
+        let parts = typed.split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+        guard parts.count == 3, let year = parts[0], let month = parts[1], let day = parts[2] else { return nil }
+        let components = DateComponents(calendar: Self.calendar, year: year, month: month, day: day)
+        guard components.isValidDate, let date = components.date, range.contains(date) else { return nil }
+        return date
+    }
+    #endif
 
     private var range: ClosedRange<Date> {
         Self.calendar.date(from: DateComponents(year: 1800, month: 1, day: 1))!...Self.calendar.date(from: DateComponents(year: 2200, month: 12, day: 31))!
@@ -413,6 +425,10 @@ private struct ArtworkPickerSheet: View {
     @State private var state: StoreObserver<ArtworkPickerUiState>
     @State private var fromUrl = false
     @State private var importing = false
+    /// The picked file couldn't be read.
+    @State private var unreadable = false
+    /// Reads the file picked last.
+    @State private var reading: Task<Void, Never>?
 
     init(store: ArtworkPickerStore, onCancel: @escaping () -> Void) {
         self.store = store
@@ -453,7 +469,11 @@ private struct ArtworkPickerSheet: View {
                     Button(state.fromUrlLabel, systemImage: "link") { fromUrl = true }
                         .accessibilityIdentifier("metadata.artwork.url")
                     #if !os(tvOS)
-                    Button(state.uploadLabel, systemImage: "square.and.arrow.up") { importing = true }
+                    Button(state.uploadLabel, systemImage: "square.and.arrow.up") {
+                        reading?.cancel()
+                        unreadable = false
+                        importing = true
+                    }
                         .accessibilityIdentifier("metadata.artwork.upload")
                     #endif
                     #if os(tvOS)
@@ -479,12 +499,15 @@ private struct ArtworkPickerSheet: View {
         }
         #if !os(tvOS)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.image]) { result in
-            guard case .success(let url) = result else { return }
-            Task {
-                guard let data = await importedData(url) else { return }
-                store.upload(bytes: data.kotlinBytes, fileName: url.lastPathComponent)
+            guard case .success(let url) = result else { return unreadable = true }
+            reading = Task {
+                let data = await importedData(url)
+                if Task.isCancelled { return }
+                guard let data, !data.isEmpty else { return unreadable = true }
+                store.upload(bytes: DataBytesKt.bytesOf(data: data), fileName: url.lastPathComponent)
             }
         }
+        .toast(unreadable ? T.shared.metadataEdit.artworkUpdateFailed : nil, id: "metadata.artwork.message", isError: true) { unreadable = false }
         #endif
         .task { await self.state.observe() }
     }
@@ -518,16 +541,5 @@ private struct ArtworkTile: View {
                 .background(Circle().fill(Palette.primary))
                 .padding(6)
         }
-    }
-}
-
-extension Data {
-    /// These bytes as a Kotlin `ByteArray`.
-    var kotlinBytes: KotlinByteArray {
-        let array = KotlinByteArray(size: Int32(count))
-        for (index, byte) in enumerated() {
-            array.set(index: Int32(index), value: Int8(bitPattern: byte))
-        }
-        return array
     }
 }

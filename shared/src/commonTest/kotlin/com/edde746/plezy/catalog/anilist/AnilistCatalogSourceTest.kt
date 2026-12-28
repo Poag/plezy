@@ -1,5 +1,6 @@
 package com.edde746.plezy.catalog.anilist
 
+import com.edde746.plezy.catalog.AlreadyOnListException
 import com.edde746.plezy.catalog.CatalogAirStatus
 import com.edde746.plezy.catalog.CatalogCastMember
 import com.edde746.plezy.catalog.CatalogCreditRole
@@ -13,11 +14,11 @@ import com.edde746.plezy.catalog.CatalogRowId
 import com.edde746.plezy.catalog.CatalogSeasonName
 import com.edde746.plezy.catalog.CatalogSourceId
 import com.edde746.plezy.catalog.CatalogSourceMaterial
+import com.edde746.plezy.catalog.EntryInUseException
 import com.edde746.plezy.catalog.FixedAnimeMappings
 import com.edde746.plezy.catalog.aotSeason1
 import com.edde746.plezy.catalog.aotSeason3
 import com.edde746.plezy.catalog.yourNameMovie
-import com.edde746.plezy.model.CalendarDate
 import com.edde746.plezy.model.ExternalIds
 import com.edde746.plezy.model.ExternalSeasonRef
 import com.edde746.plezy.model.MediaKind
@@ -37,7 +38,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -181,7 +181,7 @@ class AnilistCatalogSourceTest {
     private val Recorded.variables: JsonObject get() = json()["variables"]?.jsonObject ?: JsonObject(emptyMap())
 
     /** An AniList service answering with [respond] (default: the viewer, a planning list and a page of AoT). */
-    private inner class Harness(scope: TestScope, rows: List<FribbRow>, clock: Clock) {
+    private inner class Harness(scope: TestScope, rows: List<FribbRow>) {
         var respond: (Recorded) -> Answer = { request ->
             when {
                 "Viewer { id }" in request.query -> viewer
@@ -194,19 +194,11 @@ class AnilistCatalogSourceTest {
         val source = AnilistCatalogSource(
             AnilistProvider(service.setup()).client(FakeCredentials(TrackerService.ANILIST)),
             mappings,
-            clock,
         )
         val requests get() = service.requests
     }
 
-    private fun TestScope.harness(
-        rows: List<FribbRow> = listOf(aotSeason1, aotSeason3, yourNameMovie),
-        clock: Clock = fixedClock("2026-04-15T12:00:00Z"),
-    ) = Harness(this, rows, clock)
-
-    private fun fixedClock(at: String) = object : Clock {
-        override fun now(): Instant = Instant.parse(at)
-    }
+    private fun TestScope.harness(rows: List<FribbRow> = listOf(aotSeason1, aotSeason3, yourNameMovie)) = Harness(this, rows)
 
     @Test
     fun trendingRowMapsRichMetadataWhileClampingThePageSize() = runTest {
@@ -318,31 +310,19 @@ class AnilistCatalogSourceTest {
     }
 
     @Test
-    fun airingRowSendsTheCurrentSeasonAndYear() = runTest {
-        val h = harness(clock = fixedClock("2026-04-15T12:00:00Z"))
+    fun airingRowAsksForWhatIsReleasingNow() = runTest {
+        val h = harness()
 
         h.source.fetchRow(CatalogRowId.AIRING_ANIME)
 
         val variables = h.requests.single().variables
-        assertEquals("SPRING", variables["season"]?.jsonPrimitive?.content)
-        assertEquals("2026", variables["seasonYear"]?.jsonPrimitive?.content)
+        assertTrue("status: \$status" in h.requests.single().query)
+        assertEquals("RELEASING", variables["status"]?.jsonPrimitive?.content)
         assertEquals("""["POPULARITY_DESC"]""", variables["sort"].toString())
     }
 
     @Test
-    fun currentAnimeSeasonHandlesTheDecemberRolloverAndSeasonBoundaries() {
-        fun season(date: String) = AnilistCatalogSource.currentAnimeSeason(checkNotNull(CalendarDate.parse(date)))
-        assertEquals(AnimeSeason("WINTER", 2026), season("2025-12-01"))
-        assertEquals(AnimeSeason("WINTER", 2026), season("2026-01-01"))
-        assertEquals(AnimeSeason("WINTER", 2026), season("2026-02-28"))
-        assertEquals(AnimeSeason("SPRING", 2026), season("2026-04-01"))
-        assertEquals(AnimeSeason("SUMMER", 2026), season("2026-07-01"))
-        assertEquals(AnimeSeason("FALL", 2026), season("2026-10-01"))
-        assertEquals(AnimeSeason("FALL", 2026), season("2026-11-30"))
-    }
-
-    @Test
-    fun planningRowCachesTheViewerIdSkipsCustomListsAndDeduplicatesMedia() = runTest {
+    fun planningRowCachesTheViewerIdAndTakesEachTitleOfEveryListOnce() = runTest {
         val h = harness()
         h.respond = { request ->
             if ("Viewer { id }" in request.query) {
@@ -352,7 +332,7 @@ class AnilistCatalogSourceTest {
                 planningAnswer(
                     listOf(
                         false to listOf(media(16498, idMal = 16498), media(16498, idMal = 16498)),
-                        true to listOf(media(999, idMal = 999)),
+                        true to listOf(media(16498, idMal = 16498), media(999, idMal = 999)),
                     ),
                     hasNextChunk = true,
                 )
@@ -364,9 +344,9 @@ class AnilistCatalogSourceTest {
 
         assertEquals(1, h.requests.count { "Viewer { id }" in it.query })
         assertEquals("7", h.requests.last().variables["userId"]?.jsonPrimitive?.content)
-        assertEquals(listOf(16498), first.items.map { it.ids.anilist })
+        assertEquals(listOf(16498, 999), first.items.map { it.ids.anilist })
         assertTrue(first.hasMore)
-        assertEquals(1, second.items.size)
+        assertEquals(2, second.items.size)
     }
 
     @Test
@@ -424,12 +404,13 @@ class AnilistCatalogSourceTest {
                 "staff(page: 1, perPage: \$staffPerPage)",
                 "characters(page: 1, perPage: \$castPerPage, sort: [ROLE, RELEVANCE])",
                 "recommendations(page: 1, perPage: \$relatedPerPage)",
-                "relations(page: 1, perPage: \$relatedPerPage)",
+                "relations {",
                 "relationType(version: 2)",
             )
         ) {
             assertTrue(expected in detail.query, expected)
         }
+        assertFalse("relations(" in detail.query, "AniList refuses a query that pages the relations")
         assertEquals("50", detail.variables["castPerPage"]?.jsonPrimitive?.content)
         assertEquals("1", detail.variables["relatedPerPage"]?.jsonPrimitive?.content)
         assertEquals("8", detail.variables["staffPerPage"]?.jsonPrimitive?.content)
@@ -482,6 +463,13 @@ class AnilistCatalogSourceTest {
     }
 
     @Test
+    fun resolveItemIdsPrefersTheSeriesOverASpecialFiledAsSeasonOne() = runTest {
+        val special = FribbRow(type = "ONA", anilist = 1, tvdb = 316842, tvdbSeason = 0, tmdbSeason = 1)
+        val h = harness(rows = listOf(special, FribbRow(type = "TV", anilist = 2, tvdb = 316842, tvdbSeason = 1, tmdbSeason = 1)))
+        assertEquals(2, h.source.resolveItemIds(MediaKind.SHOW, ExternalIds(tvdb = 316842))?.anilist)
+    }
+
+    @Test
     fun resolveItemIdsIsNullWhenTheMatchingRowLacksAnAniListId() = runTest {
         val h = harness(rows = listOf(FribbRow(mal = 1, tvdb = 2)))
         assertNull(h.source.resolveItemIds(MediaKind.SHOW, ExternalIds(tvdb = 2)))
@@ -490,11 +478,11 @@ class AnilistCatalogSourceTest {
     @Test
     fun aMalOnlyItemMutatesThroughItsMappedAniListId() = runTest {
         val h = harness()
-        h.respond = { data(buildJsonObject { put("SaveMediaListEntry", buildJsonObject { put("id", 1) }) }) }
+        h.respond = addResponder()
 
         h.source.addToWatchlist(MediaKind.MOVIE, CatalogItemIds(mal = 32281))
 
-        assertEquals("21519", h.requests.single().variables["mediaId"]?.jsonPrimitive?.content)
+        assertEquals("21519", h.requests.last().variables["mediaId"]?.jsonPrimitive?.content)
     }
 
     @Test
@@ -507,16 +495,34 @@ class AnilistCatalogSourceTest {
     @Test
     fun addWritesPlanningWithoutAProgressField() = runTest {
         val h = harness()
-        h.respond = { request ->
-            assertTrue("SaveMediaListEntry" in request.query)
-            assertFalse("progress" in request.query)
-            assertEquals(Json.parse("""{"mediaId":16498,"status":"PLANNING"}"""), request.variables)
-            data(buildJsonObject { put("SaveMediaListEntry", buildJsonObject { put("id", 1) }) })
-        }
+        h.respond = addResponder()
 
         h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498))
 
-        assertEquals(1, h.requests.size)
+        val save = h.requests.single { "SaveMediaListEntry" in it.query }
+        assertFalse("progress" in save.query)
+        assertEquals(Json.parse("""{"mediaId":16498,"status":"PLANNING"}"""), save.variables)
+    }
+
+    @Test
+    fun addLeavesAnEntryWithAnotherStatusAlone() = runTest {
+        val h = harness()
+        h.respond = listResponder(planned = emptyList(), entry = """{"id":99,"status":"COMPLETED"}""")
+
+        assertFailsWith<AlreadyOnListException> { h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498)) }
+        h.respond = listResponder(planned = emptyList(), entry = """{"id":99,"status":null}""")
+        assertFailsWith<AlreadyOnListException> { h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498)) }
+
+        assertTrue(h.requests.none { "SaveMediaListEntry" in it.query })
+        assertEquals(false, h.source.isOnWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498)))
+    }
+
+    /** An empty Planning list and no entry of the title; the save succeeds. */
+    private fun addResponder(): (Recorded) -> Answer {
+        val lookups = listResponder(planned = emptyList(), entry = "null")
+        return { request ->
+            if ("SaveMediaListEntry" in request.query) data(buildJsonObject { put("SaveMediaListEntry", buildJsonObject { put("id", 1) }) }) else lookups(request)
+        }
     }
 
     /** The snapshot load answers [planned] on Planning and the entry lookup [entry]; a delete fails the test. */
@@ -562,6 +568,19 @@ class AnilistCatalogSourceTest {
         assertTrue("mediaListEntry" in h.requests[0].query)
         assertTrue("MediaListCollection" in h.requests[1].query)
         assertEquals(false, h.source.isOnWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498)))
+    }
+
+    @Test
+    fun removeLeavesAnEntryWithProgressOrAScoreAlone() = runTest {
+        for (use in listOf("\"progress\":3", "\"repeat\":1", "\"score\":7.5")) {
+            val h = harness()
+            h.respond = listResponder(planned = listOf(16498), entry = """{"id":99,"status":"PLANNING",$use}""")
+            h.source.ensureWatchlistLoaded()
+
+            assertFailsWith<EntryInUseException>(use) { h.source.removeFromWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498)) }
+
+            assertEquals(true, h.source.isOnWatchlist(MediaKind.SHOW, CatalogItemIds(anilist = 16498)), use)
+        }
     }
 
     @Test
@@ -625,8 +644,9 @@ class AnilistCatalogSourceTest {
                     put(
                         "nodes",
                         buildJsonArray {
-                            add(buildJsonObject { put("mediaRecommendation", media(21519, idMal = 32281, title = "Your Name.", format = "MOVIE")) })
-                            add(buildJsonObject { put("mediaRecommendation", media(999, title = "Adult", isAdult = true)) })
+                            add(buildJsonObject { put("mediaRecommendation", media(21519, idMal = 32281, title = "Your Name.", format = "MOVIE").with("type" to "ANIME")) })
+                            add(buildJsonObject { put("mediaRecommendation", media(999, title = "Adult", isAdult = true).with("type" to "ANIME")) })
+                            add(buildJsonObject { put("mediaRecommendation", media(1001, title = "A manga", format = "MANGA").with("type" to "MANGA")) })
                         },
                     )
                 },
@@ -634,8 +654,9 @@ class AnilistCatalogSourceTest {
                     put(
                         "edges",
                         buildJsonArray {
-                            add(buildJsonObject { put("relationType", "SEQUEL"); put("node", media(35760, idMal = 35760, title = "Attack on Titan Season 3")) })
-                            add(buildJsonObject { put("relationType", "SOURCE"); put("node", media(1000, title = "Attack on Titan Manga")) })
+                            add(buildJsonObject { put("relationType", "SEQUEL"); put("node", media(35760, idMal = 35760, title = "Attack on Titan Season 3").with("type" to "ANIME")) })
+                            add(buildJsonObject { put("relationType", "SOURCE"); put("node", media(1000, title = "Attack on Titan Manga", format = "MANGA").with("type" to "MANGA")) })
+                            add(buildJsonObject { put("relationType", "CHARACTER"); put("node", media(1002, title = "A crossover").with("type" to "ANIME")) })
                         },
                     )
                 },
@@ -667,7 +688,7 @@ class AnilistCatalogSourceTest {
         assertEquals(CatalogRelationType.SEQUEL, detail.relations[0].type)
         assertEquals(35760, detail.relations[0].items.single().ids.anilist)
         assertEquals(CatalogRelationType.OTHER, detail.relations[1].type)
-        assertEquals(1000, detail.relations[1].items.single().ids.anilist)
+        assertEquals(1002, detail.relations[1].items.single().ids.anilist)
         assertEquals(
             listOf(CatalogCreditRole.DIRECTOR, CatalogCreditRole.WRITER, CatalogCreditRole.COMPOSER),
             detail.item.credits?.map { it.role },

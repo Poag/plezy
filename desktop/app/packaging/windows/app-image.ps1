@@ -61,7 +61,7 @@ function Assert-AppImage {
         [Parameter(Mandatory)][string]$ProjectRoot
     )
 
-    foreach ($Required in @("Plezy.exe", "app\Plezy.cfg", "runtime\bin\server\jvm.dll")) {
+    foreach ($Required in @("Plezy.exe", "app\Plezy.cfg", "runtime\bin\server\jvm.dll", "app\resources\sdl\SDL3.dll")) {
         if (-not (Test-Path -LiteralPath (Join-Path $AppDir $Required) -PathType Leaf)) {
             throw "Incomplete $Architecture app image: $AppDir has no $Required"
         }
@@ -69,6 +69,12 @@ function Assert-AppImage {
     $Libmpv = @(Get-ChildItem -LiteralPath (Join-Path $AppDir "app\resources\mpv") -Recurse -Filter "libmpv-2.dll")
     if ($Libmpv.Count -ne 1) {
         throw "Incomplete $Architecture app image: expected one libmpv-2.dll in app\resources\mpv, found $($Libmpv.Count)"
+    }
+    # The Vulkan loader libmpv-2.dll imports, beside it: Windows has one only where a GPU driver installed it, and
+    # without one it refuses libmpv-2.dll. The app loads it from there before libmpv.
+    $VulkanLoader = Join-Path $Libmpv[0].DirectoryName "vulkan-1.dll"
+    if (-not (Test-Path -LiteralPath $VulkanLoader -PathType Leaf)) {
+        throw "Incomplete $Architecture app image: no vulkan-1.dll beside $($Libmpv[0].FullName)"
     }
 
     # No debug symbols or link by-products ship: no *.pdb (native symbols go to the crash server from the build, never
@@ -86,9 +92,10 @@ function Assert-AppImage {
         throw "The $Architecture app image carries debug or link files that never ship: $($Forbidden -join ', ')"
     }
 
-    # The launcher, the JVM and libmpv must all be built for the package's architecture: the installer picks the image
-    # by the machine's, and the Store serves each package to its own.
-    foreach ($Binary in @((Join-Path $AppDir "Plezy.exe"), (Join-Path $AppDir "runtime\bin\server\jvm.dll"), $Libmpv[0].FullName)) {
+    # The launcher, the JVM, libmpv with its Vulkan loader and SDL must all be built for the package's architecture:
+    # the installer picks the image by the machine's, and the Store serves each package to its own.
+    $Sdl = Join-Path $AppDir "app\resources\sdl\SDL3.dll"
+    foreach ($Binary in @((Join-Path $AppDir "Plezy.exe"), (Join-Path $AppDir "runtime\bin\server\jvm.dll"), $Libmpv[0].FullName, $VulkanLoader, $Sdl)) {
         $Machine = Get-PeMachine -Path $Binary
         if ($Machine -ne $PeMachines[$Architecture]) {
             throw ("$Binary is built for PE machine 0x{0:X4}, not {1} (0x{2:X4})" -f $Machine, $Architecture, $PeMachines[$Architecture])

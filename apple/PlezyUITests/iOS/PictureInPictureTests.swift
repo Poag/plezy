@@ -4,11 +4,10 @@ import XCTest
 /// Picture in picture where AVKit has it (iPad; the iPhone simulators have none): a playing video goes into the PiP
 /// window from the player's button, the app then leaving for the home screen, and the player keeps its PiP button
 /// selected. Where AVKit has none, the button stays disabled while the video plays.
-/// `PLEZY_MEDIA_URL` (TEST_ENV MEDIA_URL=…) is the video; else Apple's public HLS sample.
+/// `PLEZY_MEDIA_URL` (TEST_ENV MEDIA_URL=…) is the video; else the test Jellyfin's `testVideo`.
 final class PictureInPictureTests: PlezyUITestCase {
     private var mediaUrl: String {
-        ProcessInfo.processInfo.environment["PLEZY_MEDIA_URL"]
-            ?? "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8"
+        ProcessInfo.processInfo.environment["PLEZY_MEDIA_URL"] ?? Self.testVideo
     }
 
     func testButtonEntersPictureInPictureDuringPlayback() throws {
@@ -38,10 +37,16 @@ final class PictureInPictureTests: PlezyUITestCase {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         // AVKit's PiP window (`PIPUIView`) shows; the app, still running for it, has left the screen to the home screen.
         require("PIPUIView", timeout: 15, "after the PiP button")
+        // Seen by the home screen's icons: the system counts an app with a PiP window as in the foreground.
+        let icon = springboard.icons["Plezy"].firstMatch
+        XCTAssertTrue(waitUntil(10) { icon.exists && icon.isHittable }, "the app leaves the screen to the home screen")
         shot("pip over home", of: springboard)
         app.activate()
-        _ = app.wait(for: .runningForeground, timeout: 10)
+        XCTAssertTrue(waitUntil(10) { !icon.exists || !icon.isHittable }, "the app comes back")
         shot("back in the app")
+        let engine = require("player.engine", timeout: 10, "the player's engine probe")
+        let back = position(engine)
+        XCTAssertTrue(waitUntil(15) { position(engine) > back }, "the video plays on back in the app: \(engine.value ?? "")")
     }
 
     /// The engine's position, from `player.engine`'s value `position=<s>`.

@@ -20,37 +20,36 @@ internal object ThirdPartyNotices {
     /**
      * What the app on [platform] (one of [DevicePlatform]: the device the graph runs on) ships, for every platform the
      * mpv player stack ([mpvStack]: mpv-build's GPL build, whose `versions.json` lists every native library per
-     * platform), the player's video shaders (NVIDIA Image Scaling, ArtCNN, Anime4K) and the shared core's libraries,
-     * then per platform:
+     * platform), the player's video shaders (NVIDIA Image Scaling, ArtCNN, Anime4K), Go Noto Current (the subtitle font
+     * libass falls back to, with its Hangul companion, the same family) and the shared core's libraries, then per
+     * platform:
      * - Android and desktop: Compose Multiplatform with the AndroidX libraries it builds on, Coil, ZXing (QR codes),
      *   Sentry's Java SDK (crash reports), and OkHttp (Ktor's engine there) with the libraries the JVM builds pull in;
      * - Android: AndroidX Core, Activity and Browser, Guava's ListenableFuture (AndroidX Core's), Accompanist (Coil's),
      *   Sentry's Android SDK with its native SDK (libsentry.so), and Play Billing with the Play services libraries it
      *   brings;
      * - desktop: Skiko's native library ([skikoNatives]) with the AOSP code Skiko's NOTICE names, the SQLite JDBC driver
-     *   with its SQLite, JmDNS (finding cast receivers), and the Java runtime a distribution bundles (JetBrains Runtime
-     *   on Linux; the build's OpenJDK on Windows), and on Linux dbus-java (MPRIS) and what the Flatpak adds
-     *   (build-flatpak.py): Noto Sans, the UI font, and the Ubuntu libraries libmpv links there (Lua, MuJS,
-     *   libdisplay-info, bzip2);
+     *   with its SQLite, JmDNS (finding cast receivers), and the OpenJDK runtime a distribution bundles, on Windows SDL
+     *   (the game controllers XInput doesn't read), and on Linux dbus-java (MPRIS), wayland-protocols (the window's)
+     *   and what the Flatpak adds (build-flatpak.py): Noto Sans, the UI font, and the Ubuntu libraries libmpv links
+     *   there (Lua, MuJS, libdisplay-info, bzip2);
      * - Apple: SKIE's runtime in the framework, SQLDelight's native driver SQLiter, Sentry's Cocoa SDK, Nuke (image
      *   loading) and Mozilla's root certificates (the player's trusted roots, curl's `cacert.pem`); on the Mac, Sparkle
-     *   (updates);
-     * - Android and Apple: Go Noto Current, the subtitle font libass falls back to (on Android with its Hangul
-     *   companion, the same family).
+     *   (updates).
      */
-    fun forPlatform(platform: String): List<ThirdPartyNotice> = mpvStack(platform) + common + when (platform) {
-        DevicePlatform.IOS, DevicePlatform.IPADOS -> apple + subtitleFont
-        DevicePlatform.MACOS -> apple + subtitleFont + listOf(
+    fun forPlatform(platform: String): List<ThirdPartyNotice> = mpvStack(platform) + common + subtitleFont + when (platform) {
+        DevicePlatform.IOS, DevicePlatform.IPADOS, DevicePlatform.TVOS -> apple
+        DevicePlatform.MACOS -> apple + listOf(
             ThirdPartyNotice("Sparkle", "MIT AND BSD-2-Clause AND Zlib", "https://github.com/sparkle-project/Sparkle"),
         )
-        DevicePlatform.TVOS -> apple + subtitleFont
-        DevicePlatform.ANDROID, DevicePlatform.ANDROID_TV -> compose + android + subtitleFont
+        DevicePlatform.ANDROID, DevicePlatform.ANDROID_TV -> compose + android
         DevicePlatform.WINDOWS -> skikoNatives(platform) + compose + desktop + listOf(
-            ThirdPartyNotice("OpenJDK", JAVA_RUNTIME, "https://openjdk.org/legal/gplv2+ce.html"),
+            ThirdPartyNotice("SDL", "Zlib", "https://github.com/libsdl-org/SDL"),
         )
         DevicePlatform.LINUX -> skikoNatives(platform) + compose + desktop + listOf(
-            ThirdPartyNotice("JetBrains Runtime", JAVA_RUNTIME, "https://github.com/JetBrains/JetBrainsRuntime"),
             ThirdPartyNotice("dbus-java", "MIT", "https://github.com/hypfvieh/dbus-java"),
+            // The Wayland protocols compose-dcomp's window speaks, compiled into its native library.
+            ThirdPartyNotice("wayland-protocols", "MIT", "https://gitlab.freedesktop.org/wayland/wayland-protocols"),
             // The Flatpak's own: its Noto Sans font and the Ubuntu libraries it adds (build-flatpak.py).
             ThirdPartyNotice("Noto Sans", "OFL-1.1", "https://github.com/notofonts/latin-greek-cyrillic"),
             ThirdPartyNotice("Lua", "MIT", "https://www.lua.org/license.html"),
@@ -80,12 +79,12 @@ internal object ThirdPartyNotices {
      * The mpv player stack on [platform], with its texts in mpv-build's artefact ([mpvLicenses]): the components About
      * names, each with its folder there, and mpv-build, whose page shows every component's texts: the whole folder, or
      * on Android, whose assets/licenses/ the app's own texts share, each of the AAR's folders ([mpvAndroidFolders]).
-     * The Apple package takes the libraries outside mpv, FFmpeg, libass and libplacebo prebuilt, as XCFrameworks named
-     * lib<name>, and names their folders so; Windows' build names FreeType's freetype2. On the desktop Skiko's HarfBuzz
-     * notice, and on Linux its FreeType notice ([skikoNatives]), with Skiko's texts, stand for libmpv's too, whose texts
-     * are on mpv-build's page; Linux's libmpv links the Flatpak runtime's FreeType, FriBidi and HarfBuzz. On Android
-     * the AAR also holds libmpv-android's JNI glue under Plezy's (mpv-android/) and the NDK's libc++_shared.so, and the
-     * texts of libdovi and the Rust standard library it is built with.
+     * The Apple package takes the libraries outside mpv, FFmpeg, libass, libplacebo and FreeType prebuilt, as
+     * XCFrameworks named lib<name>, and names their folders so; Windows' build names FreeType's freetype2. On the
+     * desktop Skiko's HarfBuzz notice, and on Linux its FreeType notice ([skikoNatives]), with Skiko's texts, stand for
+     * libmpv's too, whose texts are on mpv-build's page; Linux's libmpv links the Flatpak runtime's FreeType, FriBidi
+     * and HarfBuzz. On Android the AAR also holds libmpv-android's JNI glue under Plezy's (mpv-android/) and the NDK's
+     * libc++_shared.so, and the texts of libdovi and the Rust standard library it is built with.
      */
     private fun mpvStack(platform: String): List<ThirdPartyNotice> {
         val root = mpvLicenses(platform)
@@ -104,7 +103,7 @@ internal object ThirdPartyNotices {
         ) + when (platform) {
             DevicePlatform.LINUX -> emptyList()
             DevicePlatform.WINDOWS -> listOf(component(freeType, "freetype2"), component(friBidi))
-            else -> listOf(prebuilt(freeType), prebuilt(friBidi), prebuilt(harfBuzz))
+            else -> listOf(component(freeType), prebuilt(friBidi), prebuilt(harfBuzz))
         } + if (android) {
             listOf(
                 component(ThirdPartyNotice("libmpv-android", "MIT", "https://github.com/jarnedemeulemeester/libmpv-android"), "mpv-android"),
@@ -154,12 +153,18 @@ internal object ThirdPartyNotices {
         ThirdPartyNotice("Ktor", "Apache-2.0", "https://github.com/ktorio/ktor"),
         ThirdPartyNotice("SQLDelight", "Apache-2.0", "https://github.com/sqldelight/sqldelight"),
         ThirdPartyNotice("cryptography-kotlin", "Apache-2.0", "https://github.com/whyoleg/cryptography-kotlin"),
+        // The collation order in DucetOrder.kt, made from Unicode's DUCET and CLDR's root collation.
+        ThirdPartyNotice("Unicode data", "Unicode-3.0", "https://github.com/unicode-org/cldr"),
         // Watch together.
         ThirdPartyNotice("Open Watch Party", "Apache-2.0", "https://github.com/edde746/openwatchparty"),
         // The player's video shaders, as their GLSL files ship. Anime4K's downscale step is under the Unlicense.
         ThirdPartyNotice("NVIDIA Image Scaling", "MIT", "https://gist.github.com/agyild/7e8951915b2bf24526a9343d951db214"),
         ThirdPartyNotice("ArtCNN", "MIT", "https://github.com/Artoriuz/ArtCNN"),
         ThirdPartyNotice("Anime4K", "MIT AND Unlicense", "https://github.com/bloc97/Anime4K"),
+        // The databases the anime mappings are made from (AnimeMappings), which the app downloads.
+        ThirdPartyNotice("anime-offline-database", "ODbL-1.0 AND DbCL-1.0", "https://github.com/manami-project/anime-offline-database"),
+        ThirdPartyNotice("Fribb anime-lists", "ODbL-1.0", "https://github.com/Fribb/anime-lists"),
+        ThirdPartyNotice("Anime-Lists", "No licence stated", "https://github.com/Anime-Lists/anime-lists"),
     )
 
     /** The texts of compose-multiplatform-core (Material 3, Navigation 3, Lifecycle: one repository). */
@@ -171,6 +176,8 @@ internal object ThirdPartyNotices {
         ThirdPartyNotice("Material 3 for Compose", "Apache-2.0", "https://github.com/JetBrains/compose-multiplatform-core", composeCore),
         ThirdPartyNotice("Navigation 3", "Apache-2.0", "https://github.com/JetBrains/compose-multiplatform-core", composeCore),
         ThirdPartyNotice("Lifecycle", "Apache-2.0", "https://github.com/JetBrains/compose-multiplatform-core", composeCore),
+        // Material Icons and Material Symbols, as path data (PlezyIcons, SettingSymbols).
+        ThirdPartyNotice("Material Icons", "Apache-2.0", "https://github.com/google/material-design-icons"),
         ThirdPartyNotice("AndroidX", "Apache-2.0", "https://github.com/androidx/androidx"),
         ThirdPartyNotice("Coil", "Apache-2.0", "https://github.com/coil-kt/coil"),
         ThirdPartyNotice("ZXing", "Apache-2.0", "https://github.com/zxing/zxing"),
@@ -248,6 +255,7 @@ internal object ThirdPartyNotices {
         ThirdPartyNotice("kotlinx-datetime", "Apache-2.0", "https://github.com/Kotlin/kotlinx-datetime"),
         ThirdPartyNotice("JetBrains Runtime API", "Apache-2.0", "https://github.com/JetBrains/JetBrainsRuntimeApi"),
         ThirdPartyNotice("JmDNS", "Apache-2.0", "https://github.com/jmdns/jmdns"),
+        ThirdPartyNotice("OpenJDK", JAVA_RUNTIME, "https://openjdk.org/legal/gplv2+ce.html"),
     )
 
     private val apple = listOf(

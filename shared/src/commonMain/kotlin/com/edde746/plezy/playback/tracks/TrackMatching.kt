@@ -6,6 +6,7 @@ import com.edde746.plezy.model.MediaSubtitleTrack
 import com.edde746.plezy.model.audioCodecsMatch
 import com.edde746.plezy.model.effectiveForced
 import com.edde746.plezy.model.findByEvidence
+import com.edde746.plezy.model.languageMatch
 import com.edde746.plezy.model.subtitleCodecsMatch
 import com.edde746.plezy.model.titleScore
 
@@ -13,46 +14,50 @@ import com.edde746.plezy.model.titleScore
 // (language, codec, title…), never by list position alone.
 
 /**
- * How well player subtitle [native] matches server row [source]: language +10 (+1 for the exact code), codec +5,
- * title 0–3 (1 when the player has none), the same forced class +2, the same container position +1.
+ * How well player subtitle [native] matches server row [source]: language +20, codec +10, title 0–6 (2 when the player
+ * has none), the same forced class +4, the language's region too +2, the same position +1: the region and the position
+ * together never outweigh another fact.
  */
 private fun scoreSubtitleMatch(native: NativeSubtitleTrack, source: MediaSubtitleTrack, ordinalMatches: Boolean): Int {
     var score = 0
     if (languagesMatch(native.language, source.languageCode)) {
-        score += 10
-        if (languageCodesExactMatch(native.language, source.languageCode)) score += 1
+        score += 20
+        if (sameRegion(native.language, source.languageCode)) score += 2
     }
-    if (subtitleCodecsMatch(native.codec, source.codec)) score += 5
-    score += titleScore(native.title, source.title, source.displayTitle)
-    if (native.effectiveForced == source.effectiveForced) score += 2
+    if (subtitleCodecsMatch(native.codec, source.codec)) score += 10
+    score += 2 * titleScore(native.title, source.title, source.displayTitle)
+    if (native.effectiveForced == source.effectiveForced) score += 4
     if (ordinalMatches) score += 1
     return score
 }
 
 /**
- * How well player audio [native] matches server row [source]: language +10 (+1 exact), codec +5, channel count +3,
- * title +2, the same position +1.
+ * How well player audio [native] matches server row [source]: language +20, codec +10, channel count +6, title +4, the
+ * language's region too +2, the same position +1.
  */
 private fun scoreAudioMatch(native: NativeAudioTrack, source: MediaAudioTrack, ordinalMatches: Boolean): Int {
     var score = 0
     if (languagesMatch(native.language, source.languageCode)) {
-        score += 10
-        if (languageCodesExactMatch(native.language, source.languageCode)) score += 1
+        score += 20
+        if (sameRegion(native.language, source.languageCode)) score += 2
     }
-    if (audioCodecsMatch(native.codec, source.codec)) score += 5
-    if (native.channels != null && native.channels == source.channels) score += 3
-    if (titleScore(native.title, source.title, source.displayTitle) > 0) score += 2
+    if (audioCodecsMatch(native.codec, source.codec)) score += 10
+    if (native.channels != null && native.channels == source.channels) score += 6
+    if (titleScore(native.title, source.title, source.displayTitle) > 0) score += 4
     if (ordinalMatches) score += 1
     return score
 }
 
+/** The least score of a pair: a language match at least, or a codec's with enough else. */
+private const val LEAST_SCORE = 20
+
 private fun isDirectEmbeddedSource(track: MediaSubtitleTrack): Boolean = !track.isExternal
 
-private fun isDirectEmbeddedNative(track: NativeSubtitleTrack): Boolean = track.isReal && !track.isExternal && !track.isContainer
+private fun isDirectEmbeddedNative(track: NativeSubtitleTrack): Boolean = track.isReal && !track.isExternal
 
 /**
  * Whether the server's ordinary embedded rows have all arrived as player tracks: the same count, at least one. Sidecar
- * rows and container tracks arrive on their own schedule and never prove the catalog complete.
+ * rows arrive on their own schedule and never prove the catalog complete.
  */
 internal fun directEmbeddedCatalogComplete(sourceTracks: List<MediaSubtitleTrack>, nativeTracks: List<NativeSubtitleTrack>): Boolean {
     val sourceCount = sourceTracks.count(::isDirectEmbeddedSource)
@@ -74,7 +79,7 @@ private fun lowMetadataScore(native: NativeSubtitleTrack, source: MediaSubtitleT
     var score = 0
     if (hasFact(native.language) && hasFact(source.languageCode) && languagesMatch(native.language, source.languageCode)) {
         score += 10
-        if (languageCodesExactMatch(native.language, source.languageCode)) score++
+        if (sameRegion(native.language, source.languageCode)) score++
     }
     if (hasFact(native.codec) && hasFact(source.codec) && subtitleCodecsMatch(native.codec, source.codec)) score += 5
     if (hasFact(native.title) &&
@@ -112,10 +117,9 @@ private fun MediaSubtitleTrack.isKeyless(): Boolean = key.isNullOrEmpty()
  * The player track that is server row [source], or null while none can be told apart.
  *
  * A `source:<id>` track is the row by id. A row with a key (a sidecar) is only ever the external track whose URI
- * contains that key, never a lookalike. Otherwise the best scoring track of at least 10 wins (an embedded row never
- * pairs with a standalone external track), and so does a container track at the row's container position, its only
- * stable identity. When [allSourceTracks] shows the embedded catalog complete, a track with too little metadata to
- * score may still pair with the row on the strength of its facts alone, if exactly one fits best.
+ * contains that key, never a lookalike. Otherwise the best scoring track of at least [LEAST_SCORE] wins (an embedded row never
+ * pairs with an external track). When [allSourceTracks] shows the embedded catalog complete, a track with too little
+ * metadata to score may still pair with the row on the strength of its facts alone, if exactly one fits best.
  */
 fun findNativeTrackForSourceSubtitle(
     source: MediaSubtitleTrack,
@@ -128,26 +132,22 @@ fun findNativeTrackForSourceSubtitle(
     val key = source.key
     if (!key.isNullOrEmpty()) return nativeTracks.firstOrNull { it.isExternal && it.uri?.contains(key) == true }
 
-    val containerSources = allSourceTracks?.filter { it.isKeyless() }
-    val internalNatives = if (allSourceTracks == null) null else nativeTracks.filter { !it.isExternal || it.isContainer }
-    val sourceOrdinal = containerSources?.indexOf(source) ?: -1
+    val embeddedSources = allSourceTracks?.filter { it.isKeyless() }
+    val internalNatives = if (allSourceTracks == null) null else nativeTracks.filter { !it.isExternal }
+    val sourceOrdinal = embeddedSources?.indexOf(source) ?: -1
 
     var best: NativeSubtitleTrack? = null
     var bestScore = 0
-    var bestByContainerOrdinal = false
     for (native in nativeTracks) {
-        if (!source.isExternal && native.isExternal && !native.isContainer) continue
+        if (!source.isExternal && native.isExternal) continue
         val ordinalMatches = internalNatives != null && sourceOrdinal >= 0 && internalNatives.indexOf(native) == sourceOrdinal
-        // A container track has no stable id: its container position is authoritative.
-        if (native.isContainer && sourceOrdinal >= 0 && !ordinalMatches) continue
         val score = scoreSubtitleMatch(native, source, ordinalMatches)
         if (score > bestScore) {
             bestScore = score
             best = native
-            bestByContainerOrdinal = native.isContainer && ordinalMatches
         }
     }
-    if (bestScore >= 10 || bestByContainerOrdinal) return best
+    if (bestScore >= LEAST_SCORE) return best
 
     if (allSourceTracks == null || !isDirectEmbeddedSource(source) || !directEmbeddedCatalogComplete(allSourceTracks, nativeTracks)) {
         return null
@@ -160,9 +160,8 @@ fun findNativeTrackForSourceSubtitle(
 }
 
 /**
- * The server row that player track [native] is: [findNativeTrackForSourceSubtitle] the other way round. A standalone
- * external track maps back only by a row's key in its URI; a container track only at its own container position once
- * [allNativeTracks] gives one.
+ * The server row that player track [native] is: [findNativeTrackForSourceSubtitle] the other way round. An
+ * external track with a URI maps back only by a row's key in it.
  */
 fun findSourceTrackForNativeSubtitle(
     native: NativeSubtitleTrack,
@@ -174,29 +173,24 @@ fun findSourceTrackForNativeSubtitle(
 
     val uri = native.uri
     if (native.isExternal && uri != null) {
-        sourceTracks.firstOrNull { row -> !row.key.isNullOrEmpty() && uri.contains(row.key) }?.let { return it }
-        if (!native.isContainer) return null
+        return sourceTracks.firstOrNull { row -> !row.key.isNullOrEmpty() && uri.contains(row.key) }
     }
 
-    val nativeIsInternal = !native.isExternal || native.isContainer
-    val containerSources = if (allNativeTracks == null) null else sourceTracks.filter { it.isKeyless() }
-    val nativeOrdinal = allNativeTracks?.filter { !it.isExternal || it.isContainer }?.indexOf(native) ?: -1
+    val embeddedSources = if (allNativeTracks == null) null else sourceTracks.filter { it.isKeyless() }
+    val nativeOrdinal = allNativeTracks?.filter { !it.isExternal }?.indexOf(native) ?: -1
 
     var best: MediaSubtitleTrack? = null
     var bestScore = 0
-    var bestByContainerOrdinal = false
     for (source in sourceTracks) {
-        if (nativeIsInternal && source.isExternal) continue
-        val ordinalMatches = containerSources != null && nativeOrdinal >= 0 && containerSources.indexOf(source) == nativeOrdinal
-        if (native.isContainer && containerSources != null && !ordinalMatches) continue
+        if (!native.isExternal && source.isExternal) continue
+        val ordinalMatches = embeddedSources != null && nativeOrdinal >= 0 && embeddedSources.indexOf(source) == nativeOrdinal
         val score = scoreSubtitleMatch(native, source, ordinalMatches)
         if (score > bestScore) {
             bestScore = score
             best = source
-            bestByContainerOrdinal = native.isContainer && ordinalMatches
         }
     }
-    if (bestScore >= 10 || bestByContainerOrdinal) return best
+    if (bestScore >= LEAST_SCORE) return best
 
     if (allNativeTracks == null || !isDirectEmbeddedNative(native) || !directEmbeddedCatalogComplete(sourceTracks, allNativeTracks)) {
         return null
@@ -249,7 +243,7 @@ fun findNativeAudioTrackForIntent(carried: NativeAudioTrack, tracks: List<Native
  */
 const val CARRIED_AUDIO_TRACK_ID = "carried"
 
-/** The best scoring of [candidates] at 10 or more (a language match at least); the position bonus is cross-side. */
+/** The best scoring of [candidates] at [LEAST_SCORE] or more; the position bonus is cross-side. */
 private fun <T> bestScoredAudioMatch(candidates: List<T>, probeOrdinal: Int, score: (T, Boolean) -> Int): T? {
     var best: T? = null
     var bestScore = 0
@@ -260,7 +254,7 @@ private fun <T> bestScoredAudioMatch(candidates: List<T>, probeOrdinal: Int, sco
             best = candidate
         }
     }
-    return if (bestScore >= 10) best else null
+    return if (bestScore >= LEAST_SCORE) best else null
 }
 
 /** The player audio track that is server row [source]; [allSourceTracks] gives the row's position. */
@@ -303,6 +297,5 @@ fun playingSourceAudioTrack(
 internal fun languagesMatch(a: String?, b: String?): Boolean =
     a != null && b != null && com.edde746.plezy.model.languagesMatch(a, b)
 
-/** Whether two codes are the same code once case and regions are stripped. */
-private fun languageCodesExactMatch(a: String?, b: String?): Boolean =
-    a != null && b != null && a.lowercase().substringBefore('-') == b.lowercase().substringBefore('-')
+/** Whether two codes name the same language and region (`pob` and `pt-BR`, `en` and `eng`). */
+private fun sameRegion(a: String?, b: String?): Boolean = a != null && b != null && languageMatch(a, b) == 2

@@ -2,12 +2,11 @@ import UIKit
 import XCTest
 
 /// Where the playing video shows, read from the player's probe `player.surface` (`here`, `here external`, `elsewhere`)
-/// with the engine's `player.engine`. `PLEZY_MEDIA_URL` (TEST_ENV MEDIA_URL=…) is the video; else Apple's public HLS
-/// sample.
+/// with the engine's `player.engine`. `PLEZY_MEDIA_URL` (TEST_ENV MEDIA_URL=…) is the video; else the test Jellyfin's
+/// `testVideo`.
 final class VideoPlacementTests: PlezyUITestCase {
     private var mediaUrl: String {
-        ProcessInfo.processInfo.environment["PLEZY_MEDIA_URL"]
-            ?? "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8"
+        ProcessInfo.processInfo.environment["PLEZY_MEDIA_URL"] ?? Self.testVideo
     }
 
     /// iPad: a second window of the app (`plezy://dev-new-window`) shows the app, while the video and its engine stay
@@ -16,17 +15,24 @@ final class VideoPlacementTests: PlezyUITestCase {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "a second window needs an iPad")
         play()
         let before = position()
+        let window = require("player.surface", "the video's place").value as? String
+        let first = try XCTUnwrap(window, "the video's window has no id")
+        XCTAssertFalse(first.isEmpty, "the video's window has no id")
         openFromOutside(URL(string: "plezy://dev-new-window")!)
         // The new window opens and draws before the shot; nothing on this side signals it.
         sleep(6)
         shot("two windows")
         let surfaces = app.descendants(matching: .any).matching(identifier: "player.surface").allElementsBoundByIndex
         let labels = surfaces.map(\.label)
+        let windows = surfaces.map { $0.value as? String ?? "" }
         let report = XCTAttachment(string: "surfaces: \(labels)\nengine: \(reading(element("player.engine")))")
         report.name = "placement"
         report.lifetime = .keepAlways
         add(report)
-        XCTAssertEqual(labels.filter { $0.hasPrefix("here") }.count, 1, "one window has the video: \(labels)")
+        XCTAssertEqual(surfaces.count, 2, "both windows show the player: \(labels)")
+        XCTAssertFalse(windows.contains(""), "a window has no id: \(windows)")
+        XCTAssertEqual(Set(windows).count, 2, "the places are in two windows: \(windows)")
+        XCTAssertEqual(zip(labels, windows).filter { $0.0.hasPrefix("here") }.map(\.1), [first], "the first window keeps the video: \(labels)")
         // The position after 3 s more shows the video still advancing.
         sleep(3)
         XCTAssertGreaterThan(position(), before, "the video plays on")
@@ -45,10 +51,12 @@ final class VideoPlacementTests: PlezyUITestCase {
         if !waitUntil(150, { surface.label == "here external" }) {
             return fail("the video never moved to an external screen: \(surface.label)")
         }
-        _ = waitUntil(60) { self.position() >= 3 }
+        XCTAssertTrue(waitUntil(60) { self.position() >= 3 }, "the video plays on the external screen")
+        // Hidden by themselves first, so the tap always finds them hidden, never on their way out. It goes to the
+        // player: the app's first window may be the external screen's.
         let playPause = element("player.playPause")
-        if !(playPause.exists && playPause.isHittable) { app.windows.firstMatch.tap() }
-        _ = waitUntil(5) { playPause.isHittable }
+        if playPause.waitForNonExistence(timeout: 15) { element("player.video").tap() }
+        XCTAssertTrue(waitUntil(5) { playPause.isHittable }, "the controls stay on the device")
         shot("device with the video on the external screen")
         shot("external screen during playback", of: screen)
     }
@@ -74,7 +82,13 @@ final class VideoPlacementTests: PlezyUITestCase {
             return fail("the video never moved to an external screen: \(surface.label)")
         }
         _ = waitUntil(60) { self.position() >= 3 }
-        let open = watch(screen)
+        // Watched again while the stream still stops to buffer.
+        var open = watch(screen)
+        _ = waitUntil(60) {
+            if open.played >= 3 { return true }
+            open = self.watch(screen)
+            return open.played >= 3
+        }
         if open.first.pngRepresentation == open.later.pngRepresentation || open.played < 3 {
             return fail("the video doesn't play on the external screen with the device open either: \(open.played) s")
         }
@@ -216,9 +230,5 @@ final class VideoPlacementTests: PlezyUITestCase {
         let value = reading(element("player.engine"))
         guard let field = value.split(separator: " ").first(where: { $0.hasPrefix("position=") }) else { return -1 }
         return Double(field.dropFirst("position=".count)) ?? -1
-    }
-
-    private func reading(_ probe: XCUIElement) -> String {
-        probe.label.isEmpty ? (probe.value as? String ?? "") : probe.label
     }
 }

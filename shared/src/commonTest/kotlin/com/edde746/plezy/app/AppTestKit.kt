@@ -1,5 +1,6 @@
 package com.edde746.plezy.app
 
+import com.edde746.plezy.cast.CastDiscovery
 import com.edde746.plezy.data.LocalData
 import com.edde746.plezy.data.TestClock
 import com.edde746.plezy.data.inMemoryDatabase
@@ -12,6 +13,8 @@ import com.edde746.plezy.music.FakeAudioPlayer
 import com.edde746.plezy.music.FakeMusicSystem
 import com.edde746.plezy.music.MusicSystem
 import com.edde746.plezy.playback.output.DisplayInfo
+import com.edde746.plezy.playback.output.DisplayMode
+import com.edde746.plezy.playback.output.ExitRestoringOutputHost
 import com.edde746.plezy.playback.output.OutputPlan
 import com.edde746.plezy.playback.output.PlaybackOutputHost
 import com.edde746.plezy.playback.players.ExternalPlayerLauncher
@@ -34,6 +37,7 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -47,7 +51,9 @@ import kotlin.time.Clock
  * players.
  * [opensUrls] false is a device where nothing opens a link (an Apple TV): [opened] still records what was asked. With
  * [homeScreen], the device is a TV with a home screen. [formFactor]: a desktop unless a test says otherwise. With
- * [car], the device is a car (Android Automotive) whose car service that is.
+ * [car], the device is a car (Android Automotive) whose car service that is. With [castDiscovery], casting finds and
+ * announces receivers on it; [reclaimsSocketsInBackground] makes it an iPhone or Apple TV in that respect. With
+ * [hdrSubtitleBrightness], its playbacks dim subtitles over HDR video.
  */
 internal class FakeAppPlatform(
     override val externalPlayers: ExternalPlayerLauncher? = null,
@@ -56,6 +62,10 @@ internal class FakeAppPlatform(
     override val formFactor: FormFactor = FormFactor.DESKTOP,
     override val appleTv: Boolean = false,
     private val car: CarRestrictionsSource? = null,
+    private val exitRestore: CompletableDeferred<Unit>? = null,
+    override val castDiscovery: CastDiscovery? = null,
+    override val reclaimsSocketsInBackground: Boolean = false,
+    private val hdrSubtitleBrightness: Boolean = false,
 ) : AppPlatform {
     override val musicSystem: MusicSystem get() = car?.let(::FakeMusicSystem) ?: super.musicSystem
 
@@ -74,7 +84,7 @@ internal class FakeAppPlatform(
 
     override val playerConfig = PlayerConfig.defaults(InputProfile.DESKTOP, doubleClickIntervalMillis = 500)
 
-    override fun createPlayback(settings: DeviceSettings): PlatformPlayback = FakePlatformPlayback(playbacks.size + 1, log).also { playbacks += it }
+    override fun createPlayback(settings: DeviceSettings): PlatformPlayback = FakePlatformPlayback(playbacks.size + 1, log, exitRestore).also { playbacks += it }
 
     override fun createMusicAudioPlayer(): AudioPlayer = FakeAudioPlayer()
 
@@ -88,7 +98,7 @@ internal class FakeAppPlatform(
         windowFullscreen = fullscreen
     }
 
-    override fun openUrl(url: String): Boolean {
+    override suspend fun openUrl(url: String): Boolean {
         opened += url
         return opensUrls
     }
@@ -98,7 +108,7 @@ internal class FakeAppPlatform(
     }
 
     override fun deviceFeatures() =
-        DeviceFeatures(hardwareDecoding = true, hdr = false, matchFrameRate = false, audioPassthrough = false)
+        DeviceFeatures(hdr = false, audioPassthrough = false, hdrSubtitleBrightness = hdrSubtitleBrightness)
 
     /** The tests' app bundles no resources. */
     override fun bundledTexts(folder: String): List<BundledText> = emptyList()
@@ -121,11 +131,16 @@ internal class FakeHomeScreen(override val artwork: HomeScreenArtwork = HomeScre
  * One playback's engine (a [ScriptedEngine]), media controls and display output, logging what happens to them; [awake]
  * is every [keepDisplayAwake] it got, in order.
  */
-internal class FakePlatformPlayback(private val number: Int, private val log: MutableList<String>) : PlatformPlayback {
+internal class FakePlatformPlayback(
+    private val number: Int,
+    private val log: MutableList<String>,
+    private val exitRestore: CompletableDeferred<Unit>? = null,
+) : PlatformPlayback {
     val scripted = ScriptedEngine()
     var attached: PlayerStore? = null
         private set
     val awake = mutableListOf<Boolean>()
+    val subtitleBrightness = mutableListOf<Int>()
 
     override val engine: PlayerEngine = object : PlayerEngine by scripted {
         override fun release() {
@@ -136,21 +151,49 @@ internal class FakePlatformPlayback(private val number: Int, private val log: Mu
 
     override val hardwareDecoder = HardwareDecoder.WINDOWS
 
+    /** Where the OS's media controls send what is asked of them; null while hidden. */
+    var systemControls: MediaCommandHandler? = null
+        private set
+
     override val mediaControls = object : MediaControlsHost {
-        override fun show(nowPlaying: NowPlaying, commands: MediaCommandHandler) = Unit
+        override fun show(nowPlaying: NowPlaying, commands: MediaCommandHandler) {
+            systemControls = commands
+        }
 
         override fun hide() {
+            systemControls = null
             log += "$number: controls hidden"
         }
     }
 
-    override val output = object : PlaybackOutputHost {
-        override suspend fun display() = DisplayInfo(modes = emptyList(), current = null, hdrSupported = false, hdrEnabled = false)
+    override val output: PlaybackOutputHost = if (exitRestore == null) {
+        object : PlaybackOutputHost {
+            override suspend fun display() = DisplayInfo(modes = emptyList(), current = null, hdrSupported = false, hdrEnabled = false)
 
-        override suspend fun apply(plan: OutputPlan) = true
+            override suspend fun apply(plan: OutputPlan) = true
 
-        override fun restore() {
-            log += "$number: display restored"
+            override fun restore() {
+                log += "$number: display restored"
+            }
+        }
+    } else {
+        object : ExitRestoringOutputHost {
+            private val modes = listOf(DisplayMode(1, 1920, 1080, 60.0), DisplayMode(2, 1920, 1080, 23.976))
+
+            override val restoresBeforeExit = true
+
+            override suspend fun display() = DisplayInfo(modes = modes, current = modes.first(), hdrSupported = false, hdrEnabled = false)
+
+            override suspend fun apply(plan: OutputPlan) = true
+
+            override fun restore() {
+                log += "$number: display restored"
+            }
+
+            override suspend fun restoreBeforeExit() {
+                log += "$number: display restored before the exit"
+                exitRestore.await()
+            }
         }
     }
 
@@ -161,6 +204,10 @@ internal class FakePlatformPlayback(private val number: Int, private val log: Mu
 
     override fun keepDisplayAwake(awake: Boolean) {
         this.awake += awake
+    }
+
+    override fun setHdrSubtitleBrightness(percent: Int) {
+        subtitleBrightness += percent
     }
 
     override fun release() {
@@ -181,6 +228,7 @@ internal fun TestScope.testGraph(
     secrets: SecretStore = MemorySecretStore(),
     earlierRelease: EarlierReleaseLocations? = null,
     filesDirectory: String = SystemTemporaryDirectory.toString(),
+    downloadTempDirectory: String? = null,
 ): AppGraph {
     return AppGraph(
         data = data,
@@ -194,6 +242,7 @@ internal fun TestScope.testGraph(
         requestDispatcher = StandardTestDispatcher(testScheduler),
         timeSource = testScheduler.timeSource,
         earlierRelease = earlierRelease,
+        downloadTempDirectory = downloadTempDirectory,
     )
 }
 

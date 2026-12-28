@@ -8,6 +8,7 @@ import com.edde746.plezy.settings.AppSettings
 import com.edde746.plezy.settings.TrackerLibraryFilterMode
 import com.edde746.plezy.strings.T
 import com.edde746.plezy.trackers.SignInPrompt
+import com.edde746.plezy.trackers.TRACKER_ORDER
 import com.edde746.plezy.trackers.TrackerAccounts
 import dev.edde746.trackers.TrackerException
 import dev.edde746.trackers.TrackerService
@@ -106,14 +107,7 @@ class TrackerServicesStore internal constructor(
 
     /** Disconnects [service] (the view confirmed with [TrackerSettingsUi.disconnectConfirm]); its screen then closes. */
     fun disconnect(service: TrackerService) {
-        scope.launch {
-            try {
-                accounts.disconnect(profileId, service)
-            } catch (e: TrackerException.Credentials) {
-                // The connection is gone; the cleanup of unused sessions deletes the session later.
-                Log.w(TAG, e) { "${service.id} session not deleted on disconnect" }
-            }
-        }
+        scope.launch { accounts.disconnect(profileId, service) }
     }
 
     fun setToggle(service: TrackerService, toggle: TrackerToggle, on: Boolean) {
@@ -212,7 +206,7 @@ class TrackerServicesStore internal constructor(
     }
 
     private fun build(): ServicesUiState {
-        val available = HUB_ORDER.filter { it in accounts.services }
+        val available = TRACKER_ORDER.filter { it in accounts.services }
         val connected = data.accounts.associateBy { it.service }
         return ServicesUiState(
             title = T.services.title,
@@ -339,16 +333,12 @@ class TrackerServicesStore internal constructor(
     internal companion object {
         private const val TAG = "trackers"
 
-        /** The hub's order. */
-        val HUB_ORDER = listOf(TrackerService.TRAKT, TrackerService.MYANIMELIST, TrackerService.ANILIST, TrackerService.SIMKL, TrackerService.MDBLIST)
-
         fun name(service: TrackerService): String = when (service) {
             TrackerService.TRAKT -> T.trakt.title
             TrackerService.MYANIMELIST -> T.services.names.mal
             TrackerService.ANILIST -> T.services.names.anilist
             TrackerService.SIMKL -> T.services.names.simkl
             TrackerService.MDBLIST -> T.services.names.mdblist
-            else -> service.id
         }
 
         /** [url] as shown: without its scheme and trailing slashes. */

@@ -7,14 +7,9 @@ import XCTest
 /// position, as a bar coming with the title would push the page down by its height. A page that fits its window (iPad's
 /// wide layout) doesn't scroll. On a phone also on its side. Each state is kept as a screenshot.
 final class DetailTopBarTests: PlezyUITestCase {
-    private static var server: String {
-        let value = ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"] ?? ""
-        return value.isEmpty ? "jellyfin=maestro:maestro@http://192.168.0.15:28096" : value
-    }
-
     func testBarNamesThePageOnceItsTitleHasScrolledUnderIt() {
         for theme in ["dark", "light"] {
-            launchDev(settings: ["theme_mode=\(theme)"], arguments: ["--dev-server", Self.server, "--dev-open-item", "Maestro_Show"])
+            launchDev(settings: ["theme_mode=\(theme)"], arguments: ["--dev-server", Self.testServer, "--dev-open-item", "Maestro_Show"])
             let heading = require("detail.title", timeout: 60, "Maestro Show's title")
             // The backdrop loads over the network.
             sleep(3)
@@ -33,9 +28,7 @@ final class DetailTopBarTests: PlezyUITestCase {
             if column, barTitle.exists { fail("the bar names the page beside the vertical bar") }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 XCUIDevice.shared.orientation = .landscapeLeft
-                // The turn's layout settles before the shot; nothing on this side signals it.
-                sleep(3)
-                shot("\(theme) scrolled landscape")
+                shot("\(theme) scrolled landscape", settled: true)
                 XCUIDevice.shared.orientation = .portrait
                 sleep(2)
             }
@@ -45,13 +38,20 @@ final class DetailTopBarTests: PlezyUITestCase {
     /// Dragged a little at a time until the page's title has gone well under the bar, then back, the page moves with each
     /// drag alone: its title going under the bar, the bar naming the page or giving the name back, moves nothing on the
     /// page (beside iOS 27.1's vertical bar a bar coming with the title would push it down by its 58 points). Read from
-    /// the window's shots, as the page is drawn.
+    /// the window's shots, as the page is drawn. An iPad's page scrolls its details beside its episodes, each column on
+    /// its own: there the details' column, at the largest text size, which it fits at the default one.
     func testPageMovesOnlyWithTheDragPastItsTitle() {
-        launchDev(arguments: ["--dev-server", Self.server, "--dev-open-item", "Maestro_Show"])
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let largeText = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-open-item", "Maestro_Show"] + (pad ? largeText : []))
         let heading = require("detail.title", timeout: 60, "Maestro Show's title")
         // The backdrop loads over the network.
         sleep(3)
-        let area = besideVerticalBar
+        var area = besideVerticalBar
+        let title = CGPoint(x: heading.frame.midX, y: heading.frame.midY)
+        if pad, let column = app.scrollViews.allElementsBoundByIndex.map(\.frame).filter({ $0.contains(title) }).min(by: { $0.width < $1.width }) {
+            area = area.intersection(column)
+        }
         let strip = CGRect(x: area.minX, y: area.minY, width: area.width * 0.7, height: area.height).integral
         let step: CGFloat = 24
         var moves: [Int] = []
@@ -67,6 +67,7 @@ final class DetailTopBarTests: PlezyUITestCase {
         }
         while heading.frame.maxY > -step, moves.count < 40 { drag(step) }
         let down = moves.count
+        if heading.frame.maxY > -step { return fail("\(down) drags of \(step) pt left the title at \(heading.frame): \(moves)") }
         // One drag short of the top, where the page would stretch past its edge.
         for _ in 1..<down { drag(-step) }
         // A drag can lose a few points at its start to the touch's slack.

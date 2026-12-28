@@ -1,5 +1,6 @@
 package com.edde746.plezy.servers
 
+import com.edde746.plezy.data.TestClock
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
@@ -9,8 +10,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
-import kotlin.time.Clock
-import kotlin.time.Instant
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -38,11 +37,7 @@ class WatchStateStoreTest {
     private val notifier = WatchStateNotifier()
     private var sequence = 0L
 
-    private val fixedClock = object : Clock {
-        override fun now(): Instant = Instant.fromEpochMilliseconds(1_000)
-    }
-
-    private fun TestScope.store(): WatchStateStore = WatchStateStore(notifier, backgroundScope, fixedClock)
+    private fun TestScope.store(): WatchStateStore = WatchStateStore(notifier, backgroundScope, TestClock(1_000))
 
     private fun TestScope.emit(
         changeType: WatchStateChangeType,
@@ -241,6 +236,26 @@ class WatchStateStoreTest {
     }
 
     @Test
+    fun aReadLandsWithWhatTheServerTookMeanwhileEvenOnceANewerReadRetiredIt() = runTest {
+        val store = store()
+        val land = store.landing()
+        emitPausedEpisode()
+        store.observe(fresh)
+
+        assertEquals(1_800_000L, land.one(fresh).viewOffsetMs)
+        assertEquals(2_700_000L, store.landing().one(fresh).viewOffsetMs, "a read that went out after it is newer")
+    }
+
+    @Test
+    fun aReadLandsWithoutWhatIsStillOwedToTheServer() = runTest {
+        val store = store()
+        val land = store.landing()
+        emitPausedEpisode(acknowledged = false)
+
+        assertEquals(2_700_000L, land.one(fresh).viewOffsetMs)
+    }
+
+    @Test
     fun anUnacknowledgedPatchIsNeverSupersededByARead() = runTest {
         val store = store()
         emitPausedEpisode(acknowledged = false)
@@ -418,6 +433,29 @@ class WatchStateStoreTest {
         )
 
         assertEquals(3_000_000L, store.apply(serverRow).viewOffsetMs)
+    }
+
+    @Test
+    fun aDownloadsMarkShowsWhileItsServerIsDownAndAnotherComesOnline() = runTest {
+        val store = store()
+        store.setActiveProfileId("profile-1")
+        store.setActiveClientScopesByServer(mapOf(ServerId("plex-machine") to plexScope))
+        store.setActiveClientScopesByServer(mapOf(ServerId("jf-machine") to "jf-machine/user-a"))
+        emit(WatchStateChangeType.WATCHED, isNowWatched = true, serverId = "plex-machine", itemId = "episode-1", cacheServerId = plexScope)
+
+        assertTrue(store.apply(plexEpisode).isWatched)
+    }
+
+    @Test
+    fun aProfileSwitchForgetsTheScopes() = runTest {
+        val store = store()
+        store.setActiveProfileId("profile-1")
+        store.setActiveClientScopesByServer(mapOf(ServerId("plex-machine") to plexScope))
+        store.setActiveProfileId("profile-2")
+        emit(WatchStateChangeType.WATCHED, isNowWatched = true, serverId = "plex-machine", itemId = "episode-1", cacheServerId = "plex-machine/profile-2")
+        store.setActiveClientScopesByServer(mapOf(ServerId("plex-machine") to "plex-machine/profile-2"))
+
+        assertTrue(store.apply(plexEpisode).isWatched)
     }
 
     @Test

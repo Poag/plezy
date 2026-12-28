@@ -1,5 +1,7 @@
 package com.edde746.plezy.presentation.libraries
 
+import com.edde746.plezy.backend.MediaBackend
+import com.edde746.plezy.presentation.browse.PagedCards
 import com.edde746.plezy.presentation.browse.placeholderKind
 import com.edde746.plezy.presentation.browse.PlaceholderKind
 import com.edde746.plezy.backend.localizedLoadErrorText
@@ -13,8 +15,11 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.formatContentRating
 import com.edde746.plezy.model.formatEpisodeCode
+import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.LoadState
-import com.edde746.plezy.presentation.browse.formatRating
+import com.edde746.plezy.presentation.browse.showsWatched
+import com.edde746.plezy.presentation.ratings.formatRating
+import com.edde746.plezy.servers.WatchStateStore
 import com.edde746.plezy.strings.T
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -64,28 +69,39 @@ class FolderTree internal constructor(
     private val children = HashMap<String, List<MediaItem>>()
     private val expanded = LinkedHashSet<String>()
     private val loading = HashMap<String, Job>()
+    /** The rows as made of their items: a mark makes those of the items it changed. */
+    private val madeRows = PagedCards<MediaItem, FolderRowUi>()
     private var load = LoadState.LOADING
     private var error: String? = null
+
+    /** Marks changed since the rows were made. */
+    private var behind = false
 
     var state: FolderTreeUiState = FolderTreeUiState(LoadState.LOADING, emptyList(), null)
         private set
 
-    /** Loads the root listing (again); true once it landed. */
+    /**
+     * Loads the root listing (again); true once it landed. A first load shows its pages as they come, and none of them
+     * when it fails; a later one keeps the listing shown until the new one is whole.
+     */
     suspend fun loadRoot(): Boolean {
-        val client = context.client
+        val client = context.client()
         if (client == null) {
             load = LoadState.ERROR
             error = T.errors.noClientAvailable
             publish()
             return false
         }
+        val first = root.isEmpty()
+        val land = context.watchState?.landing()
         return try {
             val items = client.fetchLibraryFolders(library.id) { page ->
-                root = page
+                if (!first) return@fetchLibraryFolders
+                root = land?.invoke(page) ?: page
                 if (load == LoadState.LOADING) load = LoadState.CONTENT
                 publish()
             }
-            root = items
+            root = land?.invoke(items) ?: items
             load = if (items.isEmpty()) LoadState.EMPTY else LoadState.CONTENT
             error = null
             publish()
@@ -94,7 +110,8 @@ class FolderTree internal constructor(
             throw e
         } catch (e: Exception) {
             Log.w(TAG, e) { "Folders of ${library.globalKey} failed" }
-            if (root.isEmpty()) {
+            if (first) {
+                root = emptyList()
                 load = LoadState.ERROR
                 error = localizedLoadErrorText(e, T.libraries.content)
             }
@@ -133,14 +150,15 @@ class FolderTree internal constructor(
     }
 
     private fun loadChildren(id: String, item: MediaItem) {
-        val client = context.client ?: return
         loading[id] = scope.launch {
             try {
+                val client = checkNotNull(context.client()) { T.errors.noClientAvailable }
+                val land = context.watchState?.landing()
                 val list = client.fetchFolderChildren(item, library.id, library.title) { page ->
-                    children[id] = page
+                    children[id] = land?.invoke(page) ?: page
                     publish()
                 }
-                children[id] = list
+                children[id] = land?.invoke(list) ?: list
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -168,7 +186,7 @@ class FolderTree internal constructor(
     /** Whether a plain folder offers Play and Shuffle: always on Plex, outside music libraries on Jellyfin and Emby. */
     val canPlayFolders: Boolean get() = library.backend == BackendKind.PLEX || library.kind != MediaKind.ARTIST
 
-    fun item(id: String): MediaItem? = find(root, id)
+    fun item(id: String): MediaItem? = find(root, id)?.let(context::known)
 
     private fun find(items: List<MediaItem>, id: String): MediaItem? {
         for (item in items) {
@@ -181,41 +199,66 @@ class FolderTree internal constructor(
     fun close() {
         loading.values.forEach { it.cancel() }
         loading.clear()
+        children.clear()
+        expanded.clear()
+        root = emptyList()
     }
 
     /** The card settings changed: the rows are made anew under them. */
     fun refreshRows() = publish()
 
+    /**
+     * The marks the app knows changed: those the server took go into the listings, and the rows follow, out of view (the
+     * player over them) only once they show again ([onShown]).
+     */
+    fun onMarks(known: WatchStateStore, visible: Boolean) {
+        root = known.settled(root)
+        for (listing in children.entries) listing.setValue(known.settled(listing.value))
+        if (visible) publish() else behind = true
+    }
+
+    fun onShown() {
+        if (behind) publish()
+    }
+
     private fun publish() {
-        val rows = mutableListOf<FolderRowUi>()
-        val options = context.cardOptions()
+        behind = false
+        val listed = mutableListOf<MediaItem>()
+        val depths = mutableListOf<Int>()
         fun add(items: List<MediaItem>, depth: Int) {
             for (item in items) {
+                listed += context.known(item)
+                depths += depth
                 val id = item.globalKey
-                val open = id in expanded
-                rows += row(item, depth, open, id in loading, options.episodePosterMode, options.hideSpoilers)
-                if (open) children[id]?.let { add(it, depth + 1) }
+                if (id in expanded) children[id]?.let { add(it, depth + 1) }
             }
         }
         add(root, 0)
+        val options = context.cardOptions()
+        val client = context.client()
+        val rows = madeRows.cards(listed, options to client) { _, item -> row(item, options, client) }.mapIndexed { index, row ->
+            val open = row.id in expanded
+            val busy = row.id in loading
+            if (depths[index] == 0 && !open && !busy) row else row.copy(depth = depths[index], expanded = open, loading = busy)
+        }
         state = FolderTreeUiState(load, rows, error)
         onChanged()
     }
 
-    /** [item] as a tree row, titled by its own title (a season "Season 1" under its show, not the show's name). */
-    private fun row(item: MediaItem, depth: Int, open: Boolean, busy: Boolean, mode: EpisodePosterMode, hideSpoilers: Boolean): FolderRowUi {
+    /** [item] as a closed root row, titled by its own title (a season "Season 1" under its show, not the show's name). */
+    private fun row(item: MediaItem, options: CardOptions, client: MediaBackend?): FolderRowUi {
         val episode = item.kind == MediaKind.EPISODE
-        val wide = episode && mode == EpisodePosterMode.EPISODE_THUMBNAIL
+        val wide = episode && options.episodePosterMode == EpisodePosterMode.EPISODE_THUMBNAIL
         val thumb = if (episode && !wide) item.grandparentThumbPath ?: item.thumbPath else item.thumbPath
         val title = item.title?.trim()?.takeIf { it.isNotEmpty() } ?: item.displayTitle
         return FolderRowUi(
             id = item.globalKey,
-            depth = depth,
+            depth = 0,
             title = title,
             folder = item.kind == MediaKind.FOLDER,
             expandable = isExpandable(item),
-            expanded = open,
-            loading = busy,
+            expanded = false,
+            loading = false,
             subtitle = if (episode && item.parentIndex != null && item.index != null) {
                 formatEpisodeCode(item.parentIndex, item.index)
             } else {
@@ -227,11 +270,11 @@ class FolderTree internal constructor(
                 item.durationMs?.let(::formatDurationTextual),
                 item.rating?.let { "★${formatRating(it)}" },
             ).joinToString(" · ").ifEmpty { null },
-            thumb = if (item.kind == MediaKind.FOLDER) null else Artwork.of(context.client, thumb, if (wide) ImageKind.THUMB else ImageKind.POSTER),
+            thumb = if (item.kind == MediaKind.FOLDER) null else Artwork.of(client, thumb, if (wide) ImageKind.THUMB else ImageKind.POSTER),
             placeholder = placeholderKind(item.kind),
             wide = wide,
-            watched = item.isWatched,
-            blurred = hideSpoilers && wide && item.shouldHideSpoiler,
+            watched = item.showsWatched(options),
+            blurred = options.hideSpoilers && wide && item.shouldHideSpoiler,
         )
     }
 

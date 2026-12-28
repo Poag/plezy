@@ -18,22 +18,28 @@ import com.edde746.plezy.settings.json.RecentTags
 import com.edde746.plezy.strings.T
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The metadata editor of [route]'s item: its sections of field tiles, each opening the dialog of its type, Save for the
  * fields that wait for it, and the immediate fields (artwork, Plex's preferences) saved as they are picked. One commit
  * at a time: while one runs, every tile, Save and Back wait ([MetadataEditUiState.committing]). A successful Save
- * leaves the screen; a failure says so and keeps every edit.
+ * leaves the screen; a failure says so and keeps every edit. A commit goes on where the screen is left all the same (a
+ * swipe back), says how it went, and the item is refreshed once more after it. The recent tags are [profileId]'s, who
+ * opened the editor.
  */
 class MetadataEditStore(
     private val route: Route.MetadataEdit,
     private val deps: MetadataEditDeps,
+    private val profileId: String?,
     parentScope: CoroutineScope,
 ) {
     private val scope = parentScope.childScope()
@@ -67,7 +73,7 @@ class MetadataEditStore(
         } catch (e: Exception) {
             Log.e(TAG, e) { "Failed to load metadata editor" }
             load = EditorLoad.FAILED
-            deps.notify(T.metadataEdit.metadataUpdateFailed)
+            deps.notify(T.metadataEdit.metadataUpdateFailed, true)
         }
         render()
     }
@@ -100,14 +106,17 @@ class MetadataEditStore(
         render()
     }
 
-    /** The text dialog's value, untrimmed. */
-    fun submitText(value: String) = submit<EditorDialog.Text> { value }
+    /** The text dialog's value, untrimmed; an item keeps its title where it is left empty. */
+    fun submitText(value: String) = submit<EditorDialog.Text> { if (it.fieldId == TITLE && value.isBlank()) draft?.text(TITLE) else value }
 
     /** The date picker's day, stored `YYYY-MM-DD`. */
     fun submitDate(year: Int, month: Int, day: Int) = submit<EditorDialog.Date> { metadataDate(year, month, day) }
 
-    /** The tag dialog's Save: its list. */
-    fun submitTags() = submit<EditorDialog.Tags> { it.store.tags }
+    /** The tag dialog's Save: its list, with the tag still typed. */
+    fun submitTags() = submit<EditorDialog.Tags> {
+        it.store.add()
+        it.store.tags
+    }
 
     /** A choice's Select: a draft choice only changes; an immediate one saves now and rolls back if that fails. */
     fun choose(value: String) {
@@ -119,17 +128,16 @@ class MetadataEditStore(
         closeDialog()
         val previous = before.values[field.id]
         draft = before.with(field.id, value)
-        committing = true
-        render()
-        scope.launch {
+        commit {
             val saved = attempt("Failed to update metadata field") { adapter.saveImmediate(before, field, value) }
             committing = false
             val current = draft
             if (saved != null && current != null) {
                 draft = current.copy(originalValues = current.originalValues + (field.id to value))
+                if (!scope.isActive) deps.edited(route.serverId, route.itemId)
             } else {
                 if (current != null && current.values[field.id] == value) draft = current.with(field.id, previous)
-                deps.notify(T.metadataEdit.metadataUpdateFailed)
+                deps.notify(T.metadataEdit.metadataUpdateFailed, true)
             }
             render()
         }
@@ -148,24 +156,30 @@ class MetadataEditStore(
         val adapter = adapter ?: return
         val draft = draft ?: return
         if (committing || !adapter.hasChanges(draft)) return
-        committing = true
-        render()
         // What each tag field gained, before the save accepts it: recent tags only once the save succeeds.
         val added = draft.addedTags(fields())
-        scope.launch {
+        commit {
             val saved = attempt("Failed to update metadata") { adapter.save(draft) }
+            if (saved != null) for ((fieldId, tags) in added) deps.recordTags(tags, profileId, route.serverId, fieldId)
             committing = false
             if (saved != null) {
                 this@MetadataEditStore.draft = saved
-                for ((fieldId, tags) in added) scope.launch { deps.addRecentTags(tags, route.serverId.value, fieldId) }
                 render()
-                deps.notify(T.metadataEdit.metadataUpdated)
-                deps.close(route)
+                deps.notify(T.metadataEdit.metadataUpdated, false)
+                // Left already: the route on the stack may be an editor opened since.
+                if (scope.isActive) deps.close(route) else deps.edited(route.serverId, route.itemId)
             } else {
                 render()
-                deps.notify(T.metadataEdit.metadataUpdateFailed)
+                deps.notify(T.metadataEdit.metadataUpdateFailed, true)
             }
         }
+    }
+
+    /** Runs [block], the one commit, to its end, the screen left or not. */
+    private fun commit(block: suspend () -> Unit) {
+        committing = true
+        render()
+        scope.launch { withContext(NonCancellable) { block() } }
     }
 
     /** The route left: whoever showed the item refreshes it, whatever happened here. */
@@ -220,7 +234,7 @@ class MetadataEditStore(
 
     /** Recent tags, then the server's, without the item's; the recent ones alone when the server's fail. */
     private suspend fun tagSuggestions(adapter: MetadataEditAdapter, draft: MetadataDraft, field: MetadataField, existing: List<String>): List<String> {
-        val recent = deps.recentTags(route.serverId.value, field.id)
+        val recent = deps.recentTags(profileId, route.serverId, field.id)
         return try {
             RecentTags.mergeSuggestions(recent, adapter.tagSuggestions(draft, field), existing)
         } catch (e: CancellationException) {
@@ -289,14 +303,19 @@ class MetadataEditStore(
 
     private companion object {
         const val TAG = "MetadataEdit"
+        const val TITLE = "title"
     }
 }
 
-/** An image of [client]'s server at [path], sized; an absolute URL (an image provider's) through its proxy if any. */
+/**
+ * An image of [client]'s server at [path], sized; another host's absolute URL (an image provider's) through its proxy if
+ * any. Jellyfin and Emby name their own images absolute too, and size those.
+ */
 internal fun imageUrl(client: MediaBackend, path: String?, width: Int, height: Int, fit: ArtworkFit = ArtworkFit.COVER): String? {
     if (path.isNullOrEmpty()) return null
     val cover = fit == ArtworkFit.COVER
-    return if (path.startsWith("http://") || path.startsWith("https://")) {
+    val absolute = path.startsWith("http://") || path.startsWith("https://")
+    return if (absolute && !client.backend.usesMediaBrowserApi) {
         client.externalImageUrl(path, width, height, cover)
     } else {
         client.thumbnailUrl(path, width, height, cover)
@@ -378,7 +397,7 @@ class ArtworkPickerStore internal constructor(
     private val adapter: MetadataEditAdapter,
     private val draft: MetadataDraft,
     private val field: MetadataField,
-    private val notify: (String) -> Unit,
+    private val notify: (text: String, isError: Boolean) -> Unit,
     private val onApplied: () -> Unit,
     parentScope: CoroutineScope,
 ) {
@@ -451,10 +470,10 @@ class ArtworkPickerStore internal constructor(
             }
             mutableState.update { it.copy(applying = false) }
             if (success) {
-                notify(T.metadataEdit.artworkUpdated)
+                notify(T.metadataEdit.artworkUpdated, false)
                 onApplied()
             } else {
-                notify(T.metadataEdit.artworkUpdateFailed)
+                notify(T.metadataEdit.artworkUpdateFailed, true)
             }
         }
     }

@@ -23,11 +23,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DatePickerFormatter
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.DatePickerState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +55,7 @@ import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.presentation.metadata.QuickTagStore
 import com.edde746.plezy.presentation.metadata.TagEditStore
 import com.edde746.plezy.presentation.metadata.TagEditUiState
+import com.edde746.plezy.presentation.settings.civilDate
 import com.edde746.plezy.ui.adaptive.LocalWindowLayout
 import com.edde746.plezy.ui.components.ButtonStyle
 import com.edde746.plezy.ui.components.GroupRow
@@ -70,6 +72,8 @@ import com.edde746.plezy.ui.focus.rememberKeyboardOnSelect
 import dev.edde746.focus.remoteLeavesField
 import com.edde746.plezy.ui.icons.PlezyIcons
 import com.edde746.plezy.ui.probe.layoutProbe
+import com.edde746.plezy.strings.InterfaceLocale
+import java.util.Locale
 import kotlin.math.floor
 
 /**
@@ -85,7 +89,10 @@ internal fun DateDialog(dialog: EditorDialog.Date, onSave: (Int, Int, Int) -> Un
     } else {
         null
     }
-    val picker = rememberDatePickerState(initialSelectedDateMillis = initial, yearRange = 1800..2200)
+    // In the app's language, not the device's: the picker's headline takes the device's from the picker.
+    val locale = remember { Locale.forLanguageTag(InterfaceLocale.tag.value) }
+    val picker = remember { DatePickerState(locale, initial, yearRange = 1800..2200) }
+    val formatter = remember { FormatterIn(locale, DatePickerDefaults.dateFormatter()) }
     val saveFocus = remember { FocusRequester() }
     // TV's panel keeps its own margin. The remote can't leave the picker's month for the buttons under it (Down pages
     // to the next month): there the dialog opens on Save, the panel scrolled to it, and Up goes into the month.
@@ -97,6 +104,7 @@ internal fun DateDialog(dialog: EditorDialog.Date, onSave: (Int, Int, Int) -> Un
             DatePicker(
                 picker,
                 Modifier.layoutProbe("metadata.date.picker"),
+                dateFormatter = formatter,
                 title = { Text(dialog.title, Modifier.padding(start = 24.dp, top = 16.dp)) },
                 colors = DatePickerDefaults.colors(containerColor = Color.Transparent),
             )
@@ -107,7 +115,7 @@ internal fun DateDialog(dialog: EditorDialog.Date, onSave: (Int, Int, Int) -> Un
                 dialog.saveLabel,
                 {
                     picker.selectedDateMillis?.let { millis ->
-                        val (y, m, d) = civil(Math.floorDiv(millis, MILLIS_PER_DAY))
+                        val (y, m, d) = civilDate(Math.floorDiv(millis, MILLIS_PER_DAY))
                         onSave(y, m, d)
                     }
                 },
@@ -117,6 +125,15 @@ internal fun DateDialog(dialog: EditorDialog.Date, onSave: (Int, Int, Int) -> Un
             )
         }
     }
+}
+
+/** [formatter] in [locale], whichever one it is asked for. */
+@OptIn(ExperimentalMaterial3Api::class)
+private class FormatterIn(private val locale: Locale, private val formatter: DatePickerFormatter) : DatePickerFormatter {
+    override fun formatMonthYear(monthMillis: Long?, locale: Locale): String? = formatter.formatMonthYear(monthMillis, this.locale)
+
+    override fun formatDate(dateMillis: Long?, locale: Locale, forContentDescription: Boolean): String? =
+        formatter.formatDate(dateMillis, this.locale, forContentDescription)
 }
 
 /**
@@ -306,18 +323,4 @@ internal fun epochDay(year: Int, month: Int, day: Int): Long {
     val doy = (153 * mp + 2) / 5 + day - 1
     val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
     return era * 146_097 + doe - 719_468
-}
-
-/** The date of [epochDay] ([epochDay]'s inverse) as (year, month, day). */
-internal fun civil(epochDay: Long): Triple<Int, Int, Int> {
-    val z = epochDay + 719_468
-    val era = Math.floorDiv(z, 146_097L)
-    val doe = z - era * 146_097
-    val yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
-    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    val mp = (5 * doy + 2) / 153
-    val day = (doy - (153 * mp + 2) / 5 + 1).toInt()
-    val month = (if (mp < 10) mp + 3 else mp - 9).toInt()
-    val year = (yoe + era * 400 + if (month <= 2) 1 else 0).toInt()
-    return Triple(year, month, day)
 }

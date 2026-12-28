@@ -9,10 +9,9 @@ import com.edde746.plezy.catalog.CatalogRecommendationReason
 import com.edde746.plezy.catalog.CatalogRecommender
 import com.edde746.plezy.catalog.CatalogRowId
 import com.edde746.plezy.catalog.CatalogSourceId
-import com.edde746.plezy.catalog.catalogItem
+import com.edde746.plezy.catalog.weekdayFor
 import com.edde746.plezy.model.ExternalIds
 import com.edde746.plezy.model.MediaKind
-import com.edde746.plezy.model.isCatalogItem
 import dev.edde746.trackers.TrackerService
 import com.edde746.plezy.trackers.Answer
 import com.edde746.plezy.trackers.FakeCredentials
@@ -54,7 +53,7 @@ class TraktCatalogSourceTest {
             "title":"Severance","year":2022,"ids":{"trakt":2,"imdb":"tt11280740","tmdb":95396,"tvdb":371980},
             "status":"returning series","network":"Apple TV+","aired_episodes":19,"votes":7294,"rating":8.5,
             "comment_count":432,"tagline":"Your innie has a life of its own.","original_title":"Severance",
-            "first_aired":"2022-02-18T00:00:00.000Z","language":"en","languages":["en"],
+            "first_aired":"2022-02-18T02:00:00.000Z","language":"en","languages":["en"],
             "available_translations":["es","fr"],"country":"us",
             "airs":{"day":"Tuesday","time":"21:00","timezone":"America/New_York"},
             "images":{"logo":["walter-r2.trakt.tv/images/shows/logos/severance.webp"]}}},
@@ -109,8 +108,8 @@ class TraktCatalogSourceTest {
         assertEquals("America/New_York", show.broadcast?.timezone)
         assertEquals("Your innie has a life of its own.", show.tagline)
         assertEquals("Severance", show.originalTitle)
-        assertEquals(Instant.parse("2022-02-18T00:00:00Z"), show.releaseDate)
-        assertEquals(listOf("en", "es", "fr"), show.languages)
+        assertEquals(Instant.parse("2022-02-17T00:00:00Z"), show.releaseDate, "9 pm in New York, the 18th in UTC")
+        assertEquals(listOf("en"), show.languages, "a translated text is no language of the show")
         assertEquals("https://walter-r2.trakt.tv/images/shows/logos/severance.webp", show.logoUrl)
         assertEquals(listOf("US"), show.countries)
         assertNull(show.addedAt)
@@ -124,11 +123,7 @@ class TraktCatalogSourceTest {
         val rendered = movie.toMediaItem()
         assertNull(rendered.serverId)
         assertEquals("The Matrix", rendered.title)
-        assertTrue(rendered.isCatalogItem)
-        val roundTripped = rendered.catalogItem
-        assertEquals("The Matrix", roundTripped?.title)
-        assertEquals("tt0133093", roundTripped?.ids?.imdb)
-        assertEquals(MediaKind.MOVIE, roundTripped?.kind)
+        assertEquals(movie, rendered.catalogItem)
     }
 
     @Test
@@ -189,14 +184,15 @@ class TraktCatalogSourceTest {
     @Test
     fun aSuccessfulMutationNotifiesOnceTheServiceHasIt() = runTest {
         val h = harness()
-        // No snapshot loaded, so there is no optimistic flip to announce: the Watchlist row still hears of the change.
+        h.source.ensureWatchlistLoaded()
+        h.requests.clear()
         val changes = recordChanges(h) { h.requests.isNotEmpty() }
         h.handlers += { json("""{"added":{"shows":1}}""", 201) }
 
         h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(tmdb = 1396))
         runCurrent()
 
-        assertEquals(listOf(true), changes)
+        assertEquals(listOf(false, true), changes)
     }
 
     @Test
@@ -408,10 +404,10 @@ class TraktCatalogSourceTest {
     }
 
     @Test
-    fun weekdayMappingCoversEveryTraktDayNameAndRejectsUnknownValues() {
+    fun weekdayMappingCoversEveryDayNameAndRejectsUnknownValues() {
         val days = listOf("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-        assertEquals((1..7).toList(), days.map { TraktCatalogSource.weekdayFor(it) })
-        assertNull(TraktCatalogSource.weekdayFor("Someday"))
+        assertEquals((1..7).toList(), days.map { weekdayFor(it) })
+        assertNull(weekdayFor("Someday"))
     }
 
     @Test

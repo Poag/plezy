@@ -10,6 +10,7 @@ import com.edde746.plezy.crash.StartupPhase
 import com.edde746.plezy.crash.StartupPhaseException
 import com.edde746.plezy.crash.osDescription
 import com.edde746.plezy.crash.startupPhase
+import com.edde746.plezy.data.ClientIdentifierCopy
 import com.edde746.plezy.data.DataReset
 import com.edde746.plezy.data.DatabaseFactory
 import com.edde746.plezy.data.LocalData
@@ -79,11 +80,12 @@ class AppBootstrap private constructor(
 
     /**
      * The device's network changed ([AppGraph.network]): [online] when some network is up, [metered] when it costs per
-     * byte. The idle connections close, since they went out on the old network.
+     * byte, [network] the platform's name for the one it uses ([NetworkState.network]). The idle connections close, since
+     * they went out on the old network.
      */
-    fun onNetworkChanged(online: Boolean, metered: Boolean) {
+    fun onNetworkChanged(online: Boolean, metered: Boolean, network: String) {
         graph.http.closeIdleConnections()
-        graph.setNetwork(NetworkState(online, metered))
+        graph.setNetwork(NetworkState(online, metered, network))
     }
 
     /** Closes the graph (its HTTP client and database). */
@@ -131,6 +133,7 @@ class AppBootstrap private constructor(
         ): AppBootstrap = product(
             database.filesDirectory(), secrets, flavor, appVersion, development, earlierRelease, downloadTempDirectory, buildLabel,
             cloudBackupStore, restoreMarker,
+            database.clientIdentifierCopy(secrets),
         ) {
             val data = LocalData(database) { startup.begin(StartupStep.MIGRATION) }
             // Its schema is checked here too, before anything reads it; Android's opens in RootSession, off the main
@@ -149,12 +152,18 @@ class AppBootstrap private constructor(
         /**
          * Resets the app's saved data after the start failed for it ([StartupFailureRecord.dataFault]) and the user
          * confirmed: [DataReset] over the start's [database] and [secrets], the app's own download folders under
-         * [downloads]' base directory and [downloadTempDirectory]. Nothing may have the database open; the platform
+         * [downloads]' base directory and [downloadTempDirectory], and the sign-ins left at [earlierRelease]. Nothing may have the database open; the platform
          * starts again afterwards, as a first run.
          */
         @Throws(Exception::class)
-        suspend fun resetData(database: DatabaseFactory, secrets: SecretStore, downloads: DownloadStoragePlatform?, downloadTempDirectory: String?) {
-            DataReset(database, secrets, downloads, downloadTempDirectory).reset()
+        suspend fun resetData(
+            database: DatabaseFactory,
+            secrets: SecretStore,
+            downloads: DownloadStoragePlatform?,
+            downloadTempDirectory: String?,
+            earlierRelease: EarlierReleaseLocations?,
+        ) {
+            DataReset(database, secrets, downloads, downloadTempDirectory, earlierRelease).reset()
         }
 
         /**
@@ -174,6 +183,7 @@ class AppBootstrap private constructor(
             buildLabel: String = appVersion,
             cloudBackupStore: com.edde746.plezy.cloudbackup.CloudBackupStore? = null,
             restoreMarker: com.edde746.plezy.cloudbackup.RestoreMarker? = null,
+            clientIdentifierCopy: ClientIdentifierCopy? = null,
             openDatabase: suspend () -> LocalData,
         ): AppBootstrap {
             SystemInputs.requireReported()
@@ -197,6 +207,7 @@ class AppBootstrap private constructor(
                         data, secrets, flavor, appVersion, http, MainScope() + failures, Clock.System, filesDirectory,
                         earlierRelease = earlierRelease, downloadTempDirectory = downloadTempDirectory, development = development,
                         buildLabel = buildLabel, cloudBackupStore = cloudBackupStore, restoreMarker = restoreMarker,
+                        clientIdentifierCopy = clientIdentifierCopy,
                     )
                 }
                 return AppBootstrap(graph, failures)

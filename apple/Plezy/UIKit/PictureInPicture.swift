@@ -18,7 +18,7 @@ private let log = Logger(subsystem: "com.edde746.plezy", category: "player")
 /// -1003) with nothing to see, so the player's button stays disabled until the video is up, while a stream loads. It
 /// also stays disabled where AVKit doesn't support PiP at all (the iPhone simulators). The layer is read again when
 /// AVKit's answer changes, when the engine has shown a format (`videoShown`) and before a start; where the layer lags
-/// behind the video, a few times more, 100 ms apart. Nothing reads it while no video shows (a stream that loads, fails
+/// behind the video, a few times more, 50 ms apart. Nothing reads it while no video shows (a stream that loads, fails
 /// or has no video). AVKit's controller itself is set up once the video's first frame has shown (`setUp`, from
 /// `PlayerScreen`), not in the frames that bring the player up.
 ///
@@ -79,7 +79,7 @@ final class PictureInPicture: NSObject {
     /// The range last handed to AVKit (`timeRangeForPlayback`), on AVKit's threads and the main actor.
     @ObservationIgnored private let timeline = OSAllocatedUnfairLock(initialState: Timeline())
     /// Where the playback is: the engine's position (`readPosition`), read on AVKit's threads and the main actor.
-    @ObservationIgnored private let position = OSAllocatedUnfairLock<(@Sendable () -> Double)?>(initialState: nil)
+    @ObservationIgnored private let position = OSAllocatedUnfairLock<PositionSource?>(initialState: nil)
     /// The check of the window's progress against the position, every `timelineInterval` while PiP is up.
     @ObservationIgnored private var timelineCheck: Task<Void, Never>?
 
@@ -88,6 +88,13 @@ final class PictureInPicture: NSObject {
         var paused = true
         var duration = 0.0
         var live = false
+    }
+
+    /// The engine's position, in a struct: the lock holds its state generically, and a function held there bare is
+    /// converted on each `withLock` and stored back converted, one wrapper deeper per read, until a read overflows the
+    /// stack.
+    private struct PositionSource {
+        let read: @Sendable () -> Double
     }
 
     /// The range last handed to AVKit: where it starts on the display layer's clock (nil while there is none, or a
@@ -102,7 +109,7 @@ final class PictureInPicture: NSObject {
     /// range is handed again, and how long after the window's skip it is handed again.
     private static let timelineInterval = Duration.milliseconds(500)
     private static let timelineTolerance = 0.25
-    private static let skipSettle = Duration.milliseconds(100)
+    private static let skipSettle = Duration.milliseconds(400)
 
     /// Reads of the layer after a trigger while it lags behind the video, 50 ms apart (`PictureInPictureRules`).
     private static let rechecks = Int(PictureInPictureRules.shared.READY_RETRIES)
@@ -168,13 +175,13 @@ final class PictureInPicture: NSObject {
 
     /// Reads the playback's position from `source` (the engine's), on any thread.
     nonisolated func readPosition(from source: @escaping @Sendable () -> Double) {
-        position.withLock { $0 = source }
+        position.withLock { $0 = PositionSource(read: source) }
     }
 
     /// The playback's position within `duration`.
     private nonisolated func currentPosition(within duration: Double) -> Double {
-        let read = position.withLock { $0 }
-        return min(max(read?() ?? 0, 0), duration)
+        let source = position.withLock { $0 }
+        return min(max(source?.read() ?? 0, 0), duration)
     }
 
     /// Checks the window's progress every `timelineInterval` while `tracking` (from AVKit's will-start until PiP ends).
@@ -234,6 +241,8 @@ final class PictureInPicture: NSObject {
                 self.pendingStart = nil
                 if !self.active {
                     log.error("picture in picture: no start after \(Self.startTimeout, privacy: .public)")
+                    // Called off, so it doesn't open after its error.
+                    controller.stopPictureInPicture()
                     self.manualStart = false
                     self.starting = false
                     self.drawSubtitlesInPicture(false)
@@ -280,7 +289,7 @@ final class PictureInPicture: NSObject {
     }
 
     /// Reads again whether PiP can start; a change is logged with what made it. While AVKit says PiP is possible, the
-    /// engine has shown the video and the layer isn't ready yet, it reads again in 100 ms, while rechecks are left.
+    /// engine has shown the video and the layer isn't ready yet, it reads again in 50 ms, while rechecks are left.
     private func update() {
         guard let controller else { return }
         let system = controller.isPictureInPicturePossible
@@ -342,6 +351,8 @@ extension PictureInPicture: AVPictureInPictureControllerDelegate {
             self.restoring = false
             self.starting = false
             self.active = true
+            // Taken back by a start that timed out and came through all the same.
+            self.drawSubtitlesInPicture(true)
             self.startEnded()
             // Started from the button: the app goes to the background, leaving the window over the home screen.
             if self.manualStart {
@@ -425,7 +436,8 @@ extension PictureInPicture: AVPictureInPictureSampleBufferPlaybackDelegate {
         let completion = UncheckedBox(completionHandler)
         Task { @MainActor in
             self.perform(MediaCommandSeekBy(seconds: seconds))
-            // The seek lands on the engine's queue: the window reads the range once it has.
+            // The seek goes 300 ms after the last skip and lands on the engine's queue: the window reads the range once
+            // it has.
             try? await Task.sleep(for: Self.skipSettle)
             self.controller?.invalidatePlaybackState()
             completion.value()

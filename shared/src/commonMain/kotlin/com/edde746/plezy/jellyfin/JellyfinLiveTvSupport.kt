@@ -14,16 +14,19 @@ import com.edde746.plezy.livetv.LiveTvPlaybackSession
 import com.edde746.plezy.livetv.LiveTvProgram
 import com.edde746.plezy.livetv.LiveTvSupport
 import com.edde746.plezy.livetv.LiveTvWhatsOn
+import com.edde746.plezy.livetv.favoriteChannelOf
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.net.UriComponent
 import com.edde746.plezy.servers.OperationTimeoutException
-import com.edde746.plezy.servers.calledOn
-import com.edde746.plezy.servers.callerContext
 import com.edde746.plezy.servers.timeoutReleasingLate
 import com.edde746.plezy.strings.T
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -43,8 +46,9 @@ internal data class LiveStreamResolution(
  * Live TV on a MediaBrowser server, Jellyfin or Emby: one flat channel list, a guide, recordings through the timer
  * adapter ([JellyfinLiveTvDvr]), favourites flagged on the server and ordered locally, and tuning by `PlaybackInfo`.
  *
- * Favourites live in the local store per connection (`{machineId}/{userId}`), which keeps the order and the display
- * fields; the server's per-user `IsFavorite` flag mirrors them on every write. [scope] runs what outlives a call: a
+ * Favourites are the channels the server flags for the user (`IsFavorite`), so one starred in another app or on another
+ * device is one here. The local store per connection (`{machineId}/{userId}`) keeps their order and display fields, and
+ * the set as last read or written. [scope] runs what outlives a call: a
  * late tune's release and stream closes nobody waits for.
  */
 internal class JellyfinLiveTvSupport(
@@ -90,8 +94,8 @@ internal class JellyfinLiveTvSupport(
      * The window goes out as `minEndDate`/`maxStartDate`, the overlap filter: `minStartDate` would drop the program
      * airing at the window's start. `fields=Overview` because neither dialect sends descriptions unasked.
      */
-    override suspend fun fetchSchedule(from: Instant?, to: Instant?): List<LiveTvProgram> = core.onRequests {
-        val route = JellyfinLiveTvRoutes.programs(core.userId, minEndDate = from?.let(::isoUtc), maxStartDate = to?.let(::isoUtc))
+    override suspend fun fetchSchedule(from: Instant?, to: Instant?, channelKey: String?): List<LiveTvProgram> = core.onRequests {
+        val route = JellyfinLiveTvRoutes.programs(core.userId, listOfNotNull(channelKey), minEndDate = from?.let(::isoUtc), maxStartDate = to?.let(::isoUtc))
         programsFromJson(core.itemsArray(core.get(route.path, route.query).throwIfError().data))
     }
 
@@ -123,14 +127,27 @@ internal class JellyfinLiveTvSupport(
 
     override val favoritePersistenceMode: FavoriteChannelPersistenceMode get() = FavoriteChannelPersistenceMode.SERVER_SLICE
 
-    /** The local list; the first-launch import already moved an earlier release's favourites into it, so [migrate] has nothing to do. */
-    override suspend fun fetchFavoriteChannels(migrate: Boolean, checkCurrent: (() -> Unit)?): List<FavoriteChannel> {
-        val check = checkCurrent?.calledOn(callerContext())
-        return core.onRequests {
-            val favorites = readFavorites(core.connection.id)
-            check?.invoke()
-            favorites
+    /**
+     * The channels the server flags, in the local list's order, new ones after them; the local list alone when the
+     * server doesn't answer. What the server says is stored, for [setFavoriteChannels] to compare with.
+     */
+    override suspend fun fetchFavoriteChannels(): List<FavoriteChannel> = core.onRequests {
+        val connectionId = core.connection.id
+        val local = readFavorites(connectionId)
+        val flagged = try {
+            val route = JellyfinLiveTvRoutes.channels(core.userId, favorites = true)
+            core.itemsArray(core.get(route.path, route.query).throwIfError().data).map(::channelFromJson)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, e) { "Failed to read the $productName favorite channels" }
+            return@onRequests local
         }
+        val source = buildFavoriteChannelSource()
+        val added = flagged.associateByTo(LinkedHashMap()) { it.key }
+        val favorites = local.filter { added.remove(it.id) != null } + added.values.map { favoriteChannelOf(it, source) }
+        if (favorites != local) writeFavorites(connectionId, favorites)
+        favorites
     }
 
     /**
@@ -138,13 +155,7 @@ internal class JellyfinLiveTvSupport(
      * for every id the server holds as favourite, followed by earlier favourites whose removal failed. The first
      * server failure is rethrown after that store; a failed baseline read stops before any request.
      */
-    override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>, checkCurrent: (() -> Unit)?) {
-        val check = checkCurrent?.calledOn(callerContext())
-        core.onRequests { storeFavoriteChannels(channels, check) }
-    }
-
-    private suspend fun storeFavoriteChannels(channels: List<FavoriteChannel>, checkCurrent: (suspend () -> Unit)?) {
-        checkCurrent?.invoke()
+    override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>): Unit = core.onRequests {
         val connectionId = core.connection.id
         val previous = readFavorites(connectionId)
         val previousIds = previous.mapTo(LinkedHashSet()) { it.id }
@@ -153,7 +164,6 @@ internal class JellyfinLiveTvSupport(
         var firstError: Exception? = null
 
         suspend fun mutate(id: String, isFavorite: Boolean) {
-            checkCurrent?.invoke()
             try {
                 setItemFavorite(id, isFavorite)
                 if (isFavorite) confirmedIds += id else confirmedIds -= id
@@ -169,7 +179,6 @@ internal class JellyfinLiveTvSupport(
         for (id in previousIds - requestedIds) mutate(id, false)
 
         val confirmed = channels.filter { it.id in confirmedIds } + previous.filter { it.id !in requestedIds && it.id in confirmedIds }
-        checkCurrent?.invoke()
         writeFavorites(connectionId, confirmed)
         firstError?.let { throw it }
     }
@@ -180,13 +189,18 @@ internal class JellyfinLiveTvSupport(
      * will only remux, HDHomeRun among them). Direct ones play the server-proxied static stream. Neither: the live
      * stream the negotiation opened is closed and the result is null.
      *
-     * The caller waits [MediaServerTimeouts.TUNE]; the request runs on to its transport budget, and a late answer's
+     * The caller waits [timeLimit]; the request runs on to its transport budget, and a late answer's
      * live stream is closed, since the server opened the tuner whether or not anyone still listens.
      */
-    internal suspend fun resolveStream(channelKey: String, quality: TranscodeQualityPreset, forceTranscode: Boolean): LiveStreamResolution? {
+    internal suspend fun resolveStream(
+        channelKey: String,
+        quality: TranscodeQualityPreset,
+        forceTranscode: Boolean,
+        timeLimit: Duration = MediaServerTimeouts.TUNE,
+    ): LiveStreamResolution? {
         val wantsDirect = !forceTranscode
         val info = try {
-            timeoutReleasingLate(MediaServerTimeouts.TUNE, "$productName Live TV tune", scope, ::releaseLateNegotiation) {
+            timeoutReleasingLate(timeLimit, "$productName Live TV tune", scope, ::releaseLateNegotiation) {
                 playback.getPlaybackInfo(
                     channelKey,
                     // An omitted ceiling reads as 8 Mbps server-side; Original asks for the 100 Mbps negotiation ceiling.
@@ -255,19 +269,28 @@ internal class JellyfinLiveTvSupport(
         resolution.liveStreamId?.let { closeLiveStream(it) }
     }
 
-    internal fun closeLiveStreamLater(liveStreamId: String) {
-        scope.launch { closeLiveStream(liveStreamId) }
+    /** Whether the server closed it, once it answers. */
+    internal fun closeLiveStreamLater(liveStreamId: String): Deferred<Boolean> = scope.async { closeLiveStream(liveStreamId) }
+
+    /** Closes [liveStreamId] once more when [close] turns out to have failed. */
+    internal fun closeAgainIfFailed(liveStreamId: String, close: Deferred<Boolean>): Job = scope.launch {
+        if (!close.await()) closeLiveStream(liveStreamId)
     }
 
-    /** Best effort: a failure leaves the stream to the server's own reclaim. Queues behind opens, hence the tune budget. */
-    private suspend fun closeLiveStream(liveStreamId: String) {
-        try {
+    /**
+     * Best effort, whether it worked: a failure leaves the stream to the server's own reclaim. Queues behind opens,
+     * hence the tune budget.
+     */
+    private suspend fun closeLiveStream(liveStreamId: String): Boolean {
+        return try {
             val route = JellyfinLiveTvRoutes.closeLiveStream(liveStreamId)
             core.post(route.path, route.query, timeoutMillis = MediaServerTimeouts.TUNE_TRANSPORT.inWholeMilliseconds).throwIfError()
+            true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(TAG, e) { "Failed to close a $productName live stream" }
+            false
         }
     }
 
@@ -305,17 +328,20 @@ internal class JellyfinLiveTvSupport(
         val id = json.str("Id")
         val timerId = json.str("TimerId")?.takeIf { it.isNotEmpty() }
         val seriesTimerId = json.str("SeriesTimerId")?.takeIf { it.isNotEmpty() }
+        val name = json.str("Name")
+        val episodeTitle = json.str("EpisodeTitle")?.takeIf { it.isNotEmpty() }
         return LiveTvProgram(
             key = id,
             ratingKey = id,
             guid = id,
-            title = json.str("Name") ?: T.liveTv.unknownProgram,
+            title = episodeTitle ?: name ?: T.liveTv.unknownProgram,
             summary = json.str("Overview"),
             type = "episode",
             year = json.int("ProductionYear"),
             beginsAt = JellyfinTime.isoToEpochSeconds(json.str("StartDate")),
             endsAt = JellyfinTime.isoToEpochSeconds(json.str("EndDate")),
-            grandparentTitle = json.str("SeriesName"),
+            // An airing is named after its show, the episode apart from it.
+            grandparentTitle = if (episodeTitle != null) name else json.str("SeriesName"),
             parentTitle = json.str("SeasonName"),
             index = json.int("IndexNumber"),
             parentIndex = json.int("ParentIndexNumber"),

@@ -11,35 +11,44 @@ enum FocusRestore {
     private(set) static var userMoves = 0
 
     #if os(tvOS)
-    /// Counts the user's moves (`userMoves`) from now on: once, as the app starts.
+    /// Counts the user's moves (`userMoves`) and keeps focus in what is presented (`DialogFocus`) from now on: once,
+    /// as the app starts.
     static func countUserMoves() {
         _ = NotificationCenter.default.addObserver(forName: UIFocusSystem.didUpdateNotification, object: nil, queue: .main) { notification in
             // Delivered on the main queue, where it is read.
             nonisolated(unsafe) let notification = notification
             MainActor.assumeIsolated {
-                guard let context = notification.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
-                      !context.focusHeading.isEmpty else { return }
+                guard let context = notification.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext
+                else { return }
+                SidebarPickClaim.update(context)
+                DialogFocus.update(context)
+                guard !context.focusHeading.isEmpty else { return }
                 userMoves += 1
             }
         }
     }
 
-    /// Apple TV's tab bar holds focus the user put there (a move since launch): the user is moving across the tabs, each
-    /// tab's screen showing as its tab takes focus, and a screen's first focus would pull focus off the bar mid-way. At
-    /// launch, before any move, the system's own first focus on the bar doesn't count.
-    static var tabBarHasFocus: Bool {
-        userMoves > 0 && focusInTabBar
+    /// Apple TV's sidebar holds focus the user put there (a move since launch): a screen's first focus would pull focus
+    /// out of it mid-way. At launch, before any move, the system's own first focus there doesn't count.
+    static var chromeHasFocus: Bool {
+        userMoves > 0 && inSidebar(focusedItem)
     }
 
-    /// Apple TV's tab bar, shown, holds focus, whoever put it there. A hidden one (a pushed screen's) doesn't count: the
-    /// focus engine parks focus on its button when the screen that had focus goes and the one now on top has nothing to
-    /// focus yet (a detail still loading as its push ends), where no one chose to put it.
-    static var focusInTabBar: Bool {
+    /// Something holds focus: nothing does for a moment as a cover goes.
+    static var hasFocus: Bool { focusedItem != nil }
+
+    private static var focusedItem: (any UIFocusItem)? {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first,
-              var node: (any UIFocusEnvironment)? = UIFocusSystem.focusSystem(for: window)?.focusedItem else { return false }
+        guard let window = windows.first(where: \.isKeyWindow) ?? windows.first else { return nil }
+        return UIFocusSystem.focusSystem(for: window)?.focusedItem
+    }
+
+    /// `item` is a row of Apple TV's sidebar (`TabViewSidebar`).
+    static func inSidebar(_ item: (any UIFocusEnvironment)?) -> Bool {
+        guard let sidebar = TabViewSidebar.list else { return false }
+        var node = item
         while let current = node {
-            if let bar = current as? UITabBar { return !bar.isHidden }
+            if current === sidebar { return true }
             node = current.parentFocusEnvironment
         }
         return false
@@ -74,6 +83,14 @@ enum FocusRestore {
         _ focus: FocusState<Value?>.Binding, to target: Value?, hold: Double = 0.5, since: Int? = nil, replacing: Bool = false,
         afterCover: Bool = false
     ) async {
+        await restore(Binding(focus), to: target, hold: hold, since: since, replacing: replacing, afterCover: afterCover)
+    }
+
+    /// The same for a focus that isn't a `FocusState`'s: `focus` reads what has it and moves it (a collection view's
+    /// cards, `CardCollectionModel`).
+    static func restore<Value: Hashable>(
+        _ focus: Binding<Value?>, to target: Value?, hold: Double = 0.5, since: Int? = nil, replacing: Bool = false, afterCover: Bool = false
+    ) async {
         guard let target else { return }
         var since = since ?? userMoves
         if afterCover, coverShown() {
@@ -89,7 +106,7 @@ enum FocusRestore {
         while clock.now < giveUp {
             if Task.isCancelled || userMoves != since { return }
             #if os(tvOS)
-            if tabBarHasFocus { return }
+            if chromeHasFocus { return }
             #endif
             if replacing ? focus.wrappedValue != target : focus.wrappedValue == nil {
                 focus.wrappedValue = target
@@ -102,7 +119,159 @@ enum FocusRestore {
     }
 }
 
+extension Binding {
+    /// A focus state's value as a binding: reads what has focus, moves it as it is set.
+    @MainActor
+    init<Wrapped: Hashable>(_ focus: FocusState<Wrapped?>.Binding) where Value == Wrapped? {
+        self.init(get: { focus.wrappedValue }, set: { focus.wrappedValue = $0 })
+    }
+}
+
 #if os(tvOS)
+/// Focus back in what is presented (the system's dialog: a menu's entries, a question; a cover: a panel) that lost it: as
+/// it has shown, tvOS 26.5 now and then leaves focus on the page behind it, where the remote then moves instead. The
+/// window is asked for its focus again, which is the presented one's; asked of a dialog, which holds no focus, UIKit
+/// does nothing.
+@MainActor
+enum DialogFocus {
+    /// What was last helped: each is once, so an update that leaves focus on the page brings no other.
+    private static weak var helped: UIViewController?
+
+    static func update(_ context: UIFocusUpdateContext) {
+        guard let next = context.nextFocusedItem, let top = shown, top !== helped, isBehind(next, top) else { return }
+        helped = top
+        // Past the update that took it.
+        Task { @MainActor in
+            guard top === shown, let window = top.view.window,
+                  let focused = UIFocusSystem.focusSystem(for: window)?.focusedItem, isBehind(focused, top) else { return }
+            window.setNeedsFocusUpdate()
+            window.updateFocusIfNeeded()
+        }
+    }
+
+    /// What is on top, neither opening nor closing. Not a dialog with a field, whose keyboard takes focus out of it.
+    private static var shown: UIViewController? {
+        guard stack.count > 1, let top = stack.last, !top.isBeingPresented, !top.isBeingDismissed,
+              (top as? UIAlertController)?.textFields?.isEmpty ?? true else { return nil }
+        return top
+    }
+
+    /// `item` is on a page behind `top`: neither in it nor in something of the system's own (a field's keyboard, an open
+    /// context menu).
+    private static func isBehind(_ item: any UIFocusItem, _ top: UIViewController) -> Bool {
+        !holds(top, item) && !FocusRestore.inSystemMenu(item) && stack.dropLast().contains { holds($0, item) }
+    }
+
+    /// The dialog up, opening, closing or under its field's keyboard.
+    static var up: UIAlertController? { stack.lazy.compactMap { $0 as? UIAlertController }.first }
+
+    /// The key window's root and what is presented over it, bottom first.
+    private static var stack: [UIViewController] {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        guard let root = windows.first(where: \.isKeyWindow)?.rootViewController else { return [] }
+        return Array(sequence(first: root, next: \.presentedViewController))
+    }
+
+    private static func holds(_ controller: UIViewController, _ item: any UIFocusItem) -> Bool {
+        var node: (any UIFocusEnvironment)? = item
+        while let current = node {
+            if current === controller { return true }
+            node = current.parentFocusEnvironment
+        }
+        return false
+    }
+}
+
+/// A library picked in the sidebar: its page puts focus on its first item once that item exists. Dropped as the user
+/// moves focus on the page or back into the sidebar.
+@MainActor
+enum SidebarPickClaim {
+    /// The library whose pick's focus is still to give.
+    private(set) static var library: String?
+
+    static func pick(library key: String) {
+        library = key
+    }
+
+    static func given() {
+        library = nil
+    }
+
+    /// Drops the claim on a focus update that isn't the sidebar closing: a move of the user's on the page, or focus back
+    /// in the sidebar.
+    static func update(_ context: UIFocusUpdateContext) {
+        guard library != nil else { return }
+        let fromSidebar = FocusRestore.inSidebar(context.previouslyFocusedItem)
+        if FocusRestore.inSidebar(context.nextFocusedItem) || (!fromSidebar && !context.focusHeading.isEmpty) {
+            library = nil
+        }
+    }
+}
+
+extension View {
+    /// After a sidebar pick (`SidebarPickClaim`), focus onto `first`: on the pick, as `first` arrives, and on each focus
+    /// update until focus is on it (the sidebar closing moves focus after the pick).
+    func sidebarPickFocus<Value: Hashable>(_ focus: FocusState<Value?>.Binding, first: Value?, active: Bool) -> some View {
+        sidebarPickFocus(Binding(focus), first: first, active: active)
+    }
+
+    /// The same for a focus that isn't a `FocusState`'s (`FocusRestore.restore`).
+    func sidebarPickFocus<Value: Hashable>(_ focus: Binding<Value?>, first: Value?, active: Bool) -> some View {
+        modifier(SidebarPickFocus(focus: focus, first: first, active: active))
+    }
+}
+
+private struct SidebarPickFocus<Value: Hashable>: ViewModifier {
+    let focus: Binding<Value?>
+    let first: Value?
+    let active: Bool
+
+    @Environment(\.sidebarLibraryPicks) private var picks
+    @Environment(\.shownLibrary) private var shownLibrary
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: claim)
+            .onChange(of: picks) { claim() }
+            .onChange(of: first) { claim() }
+            .onChange(of: active) { claim() }
+            // After the app-wide observer has dropped a claim a move ended (`countUserMoves`).
+            .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { _ in claim() }
+    }
+
+    private func claim() {
+        guard let library = SidebarPickClaim.library, library == shownLibrary, active, let first else { return }
+        if focus.wrappedValue == first {
+            SidebarPickClaim.given()
+        } else {
+            focus.wrappedValue = first
+        }
+    }
+}
+
+extension View {
+    /// Focus moving into `self` from outside it (Down from the row on the collapsed sidebar label's line,
+    /// `collapsedLabelRow`) lands on the element of `focus` that had it last, not on the one nearest the control it left.
+    func returnsFocus<Value: Hashable>(_ focus: FocusState<Value?>.Binding) -> some View {
+        modifier(ReturnsFocus(focus: focus))
+    }
+}
+
+private struct ReturnsFocus<Value: Hashable>: ViewModifier {
+    let focus: FocusState<Value?>.Binding
+
+    /// The element of `focus` that had focus last.
+    @State private var last: Value?
+
+    func body(content: Content) -> some View {
+        content
+            .defaultFocus(focus, last, priority: .userInitiated)
+            .onChange(of: focus.wrappedValue) { _, now in
+                if let now { last = now }
+            }
+    }
+}
+
 extension View {
     /// A screen's or a sheet's first focus on `target`, decided as it first draws: the system's default focus
     /// (`defaultFocus`), which the system gives as the screen comes on top (its push or presentation done), and asked of

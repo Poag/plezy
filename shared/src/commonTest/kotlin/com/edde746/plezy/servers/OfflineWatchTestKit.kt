@@ -5,149 +5,86 @@ import com.edde746.plezy.backend.BackendCache
 import com.edde746.plezy.backend.FakeMediaBackend
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.PlaybackReportMetadata
+import com.edde746.plezy.data.LocalData
+import com.edde746.plezy.data.db.Offline_watch_progress
+import com.edde746.plezy.data.testData
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.model.SpecialsOrdering
 import com.edde746.plezy.model.WatchedRule
-import com.edde746.plezy.model.buildGlobalKey
 import kotlin.time.Duration
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
+import kotlinx.coroutines.test.TestScope
 
-/** The queue contract of [OfflineWatchQueue] in memory; every write is one clock millisecond later than the last. */
-internal class InMemoryOfflineWatchQueue : OfflineWatchQueue {
-    val rows = mutableListOf<OfflineWatchAction>()
-    private var nextRowId = 1L
-    private var clockMs = 1_000L
+/** The queue of offline watch actions, in an in-memory database whose work runs where it is called. */
+internal fun offlineWatchData(): LocalData = testData(dispatcher = Dispatchers.Unconfined)
 
-    private fun now(): Long = ++clockMs
+/** An [offlineWatchData] queue whose database closes as the test ends. */
+private fun TestScope.offlineWatchQueue(): OfflineWatchQueue {
+    val data = offlineWatchData()
+    backgroundScope.coroutineContext.job.invokeOnCompletion { data.close() }
+    return data.offlineWatch
+}
 
-    private fun OfflineWatchAction.isSameItem(profileId: String?, globalKey: String, clientScopeId: String?) =
-        this.globalKey == globalKey && this.profileId == profileId && this.clientScopeId == clientScopeId
+/** Every queued action's row, in queue order. */
+internal val LocalData.queuedWatchRows: List<Offline_watch_progress>
+    get() = db.database.offlineWatchQueries.selectPending().executeAsList()
 
-    fun latest(globalKey: String): OfflineWatchAction? =
-        rows.filter { it.globalKey == globalKey }.maxWithOrNull(compareBy<OfflineWatchAction> { it.updatedAt }.thenBy { it.rowId })
+/** The newest queued action of [globalKey], any profile's. */
+internal suspend fun OfflineWatchQueue.latest(globalKey: String): OfflineWatchAction? = actionsForKeys(setOf(globalKey), profileId = null)[globalKey]?.first()
 
-    override suspend fun upsertProgress(
-        profileId: String?,
-        serverId: ServerId,
-        clientScopeId: String?,
-        itemId: String,
-        viewOffsetMs: Long,
-        durationMs: Long?,
-        shouldMarkWatched: Boolean,
-    ): OfflineWatchRevision {
-        val globalKey = buildGlobalKey(serverId, itemId)
-        val now = now()
-        val existing = rows.filter { it.isSameItem(profileId, globalKey, clientScopeId) && it.type == OfflineWatchActionType.PROGRESS }.sortedBy { it.rowId }
-        val keep = existing.firstOrNull()
-        if (keep != null) {
-            val revision = maxOf(now, keep.updatedAt + 1)
-            rows.removeAll { row -> existing.any { it.rowId == row.rowId } }
-            rows += keep.copy(
-                viewOffsetMs = viewOffsetMs,
-                durationMs = durationMs,
-                shouldMarkWatched = shouldMarkWatched,
-                updatedAt = revision,
-                syncAttempts = 0,
-                lastError = null,
-            )
-            return OfflineWatchRevision(keep.rowId, revision)
-        }
-        val row = OfflineWatchAction(
-            rowId = nextRowId++,
-            profileId = profileId,
-            serverId = serverId,
-            clientScopeId = clientScopeId,
-            itemId = itemId,
-            type = OfflineWatchActionType.PROGRESS,
-            viewOffsetMs = viewOffsetMs,
-            durationMs = durationMs,
-            shouldMarkWatched = shouldMarkWatched,
-            createdAt = now,
-            updatedAt = now,
-        )
-        rows += row
-        return OfflineWatchRevision(row.rowId, now)
+/** The offline watch sync over fakes, on the test's scope and time, without a server's watched threshold. */
+internal fun TestScope.offlineWatchSync(
+    notifier: WatchStateNotifier,
+    clients: WatchClients = FakeWatchClients(),
+    offlineMode: OfflineModeSource = ToggleOfflineMode(),
+    trackers: ProfileTrackerWatchMarks = RecordingTrackers(),
+    queue: OfflineWatchQueue = offlineWatchQueue(),
+    downloads: OfflineWatchDownloads = FakeOfflineWatchDownloads(),
+    cachedThresholdPercent: () -> Int? = { null },
+    minSyncInterval: Duration = Duration.ZERO,
+    forceSyncOnResume: Boolean = false,
+    ownServers: OwnServers = FakeOwnServers(),
+    boundConnections: (suspend (String) -> Set<String>)? = null,
+) = OfflineWatchSyncService(
+    queue, downloads, clients, notifier, trackers,
+    thresholds = object : WatchedThresholdSource {
+        override fun reportsServerThreshold(client: MediaBackend): Boolean = false
+        override fun cachedPercent(serverId: ServerId): Int? = cachedThresholdPercent()
+    },
+    offlineMode = offlineMode,
+    ownServers = ownServers,
+    scope = backgroundScope,
+    minSyncInterval = minSyncInterval,
+    forceSyncOnResume = forceSyncOnResume,
+    // Unless given, every user a profile's rows name is a connection of its.
+    boundConnections = boundConnections ?: { profileId -> queue.pendingActions(profileId).mapNotNullTo(mutableSetOf()) { it.clientScopeId } },
+    timeSource = testScheduler.timeSource,
+)
+
+/** Watch marks through [clients], queued by [offlineWatchSync] while [offlineMode] is offline. */
+internal fun TestScope.watchActions(
+    notifier: WatchStateNotifier,
+    clients: WatchClients = FakeWatchClients(),
+    offlineMode: OfflineModeSource = ToggleOfflineMode(),
+    trackers: TrackerWatchMarks = RecordingTrackers(),
+    queue: OfflineWatchQueue = offlineWatchQueue(),
+): WatchActions {
+    val downloads = FakeOfflineWatchDownloads()
+    val everyProfile = object : ProfileTrackerWatchMarks {
+        override fun forProfile(profileId: String): TrackerWatchMarks = trackers
+
+        override fun forServerChanges(profileId: String): TrackerWatchMarks = trackers
     }
-
-    override suspend fun insertMark(
-        profileId: String?,
-        serverId: ServerId,
-        clientScopeId: String?,
-        itemId: String,
-        type: OfflineWatchActionType,
-    ): OfflineWatchRevision {
-        val globalKey = buildGlobalKey(serverId, itemId)
-        val now = now()
-        rows.removeAll { it.isSameItem(profileId, globalKey, clientScopeId) }
-        val row = OfflineWatchAction(
-            rowId = nextRowId++,
-            profileId = profileId,
-            serverId = serverId,
-            clientScopeId = clientScopeId,
-            itemId = itemId,
-            type = type,
-            createdAt = now,
-            updatedAt = now,
-        )
-        rows += row
-        return OfflineWatchRevision(row.rowId, now)
-    }
-
-    override suspend fun deleteProgress(profileId: String?, serverId: ServerId, clientScopeId: String?, itemId: String, beforeRevision: Long?): Int {
-        val globalKey = buildGlobalKey(serverId, itemId)
-        val before = rows.size
-        rows.removeAll {
-            it.isSameItem(profileId, globalKey, clientScopeId) && it.type == OfflineWatchActionType.PROGRESS &&
-                (beforeRevision == null || it.updatedAt < beforeRevision)
-        }
-        return before - rows.size
-    }
-
-    override suspend fun deleteActions(profileId: String?, serverId: ServerId, clientScopeId: String?, itemId: String): Int {
-        val globalKey = buildGlobalKey(serverId, itemId)
-        val before = rows.size
-        rows.removeAll { it.isSameItem(profileId, globalKey, clientScopeId) }
-        return before - rows.size
-    }
-
-    override suspend fun actionsForKeys(
-        globalKeys: Set<String>,
-        profileId: String?,
-        clientScopeIdsByGlobalKey: Map<String, String?>,
-    ): Map<String, List<OfflineWatchAction>> = rows
-        .filter { it.globalKey in globalKeys && (profileId == null || it.profileId == profileId) }
-        .filter { row ->
-            if (row.globalKey !in clientScopeIdsByGlobalKey) return@filter true
-            row.clientScopeId?.takeIf { it.isNotEmpty() } == clientScopeIdsByGlobalKey[row.globalKey]?.takeIf { it.isNotEmpty() }
-        }
-        .sortedWith(compareByDescending<OfflineWatchAction> { it.updatedAt }.thenByDescending { it.rowId })
-        .groupBy { it.globalKey }
-
-    override suspend fun pendingActions(profileId: String): List<OfflineWatchAction> =
-        rows.filter { it.profileId == profileId }.sortedWith(compareBy<OfflineWatchAction> { it.createdAt }.thenBy { it.rowId })
-
-    fun pendingCount(profileId: String?, maxSyncAttempts: Int): Int =
-        rows.count { (profileId == null || it.profileId == profileId) && it.syncAttempts < maxSyncAttempts }
-
-    override suspend fun deleteIfUnchanged(rowId: Long, revision: Long): Boolean = rows.removeAll { it.rowId == rowId && it.updatedAt == revision }
-
-    override suspend fun recordFailedAttemptIfUnchanged(rowId: Long, revision: Long, error: String?): Boolean {
-        val index = rows.indexOfFirst { it.rowId == rowId && it.updatedAt == revision }
-        if (index < 0) return false
-        rows[index] = rows[index].copy(syncAttempts = rows[index].syncAttempts + 1, lastError = error)
-        return true
-    }
-
-    override suspend fun adoptLegacyActions(profileId: String) {
-        for (i in rows.indices) if (rows[i].profileId == null) rows[i] = rows[i].copy(profileId = profileId)
-    }
-
-    override suspend fun clearAll() {
-        rows.clear()
-    }
+    val sync = offlineWatchSync(notifier, clients, offlineMode, everyProfile, queue, downloads)
+    val offlineWatch = OfflineWatchProvider(sync, downloads, notifier, backgroundScope, { SpecialsOrdering.SPECIALS_LAST }, { false })
+    return WatchActions(clients, offlineMode, offlineWatch, notifier, trackers, backgroundScope)
 }
 
 internal class FakeOfflineWatchDownloads : OfflineWatchDownloads {
@@ -162,11 +99,18 @@ internal class FakeOfflineWatchDownloads : OfflineWatchDownloads {
         owned.getOrPut(profileId) { mutableListOf() } += item
     }
 
-    override suspend fun downloadedClientScopeId(globalKey: String): String? = clientScopes[globalKey]
+    /** The scope a profile owns a download as, where it isn't the download's own ([clientScopes]). */
+    val ownerScopes = mutableMapOf<Pair<String?, String>, String>()
+
+    /** Downloads a profile owns no copy of any more, though their record remains. */
+    val notOwned = mutableSetOf<Pair<String?, String>>()
+
+    override suspend fun downloadedClientScopeId(profileId: String?, globalKey: String): String? =
+        if (profileId to globalKey in notOwned) null else ownerScopes[profileId to globalKey] ?: clientScopes[globalKey]
     override suspend fun ownedDownloads(profileId: String): List<DownloadedWatchItem> = owned[profileId].orEmpty()
     override suspend fun downloadedEpisodesForShow(showGlobalKey: String): List<MediaItem> = episodesByShow[showGlobalKey].orEmpty()
     override suspend fun metadata(globalKey: String): MediaItem? = metadataByKey[globalKey]
-    override suspend fun deleteWatchedDownload(globalKey: String) {
+    override suspend fun deleteWatchedDownload(globalKey: String, profileId: String?) {
         if (removable.remove(globalKey)) deleted += globalKey
     }
 }
@@ -182,6 +126,10 @@ internal class FakeWatchClients : WatchClients {
         if (online) offlineScopes.remove(client.cacheServerId) else offlineScopes += client.cacheServerId
     }
 
+    fun unregister(client: MediaBackend) {
+        registered.remove(client)
+    }
+
     override fun client(serverId: ServerId): MediaBackend? = registered.lastOrNull { it.serverId == serverId }
     override fun clientByScope(clientScopeId: String): MediaBackend? = registered.lastOrNull { it.cacheServerId == clientScopeId }
     override val onlineClients: Map<ServerId, MediaBackend>
@@ -193,6 +141,18 @@ internal class FakeWatchClients : WatchClients {
     }
 }
 
+/** Every profile's servers are its own, but while [binding] is held. */
+internal class FakeOwnServers : OwnServers {
+    var binding: CompletableDeferred<Unit>? = null
+
+    override fun areOf(profileId: String): Boolean = binding?.isCompleted != false
+
+    override suspend fun awaitOf(profileId: String): Boolean {
+        binding?.await()
+        return true
+    }
+}
+
 internal class ToggleOfflineMode(offline: Boolean = false) : OfflineModeSource {
     override val isOffline = MutableStateFlow(offline)
 }
@@ -200,11 +160,17 @@ internal class ToggleOfflineMode(offline: Boolean = false) : OfflineModeSource {
 /** Records every mark, the active profile's and each profile's ([forProfile]) alike. */
 internal class RecordingTrackers : TrackerWatchMarks, ProfileTrackerWatchMarks {
     val marks = mutableListOf<Pair<String, Boolean>>()
+
+    /** The marks made of changes seen on the server. */
+    val serverChanges = mutableListOf<Pair<String, Boolean>>()
+
     override suspend fun mark(item: MediaItem, client: MediaBackend, watched: Boolean) {
         marks += item.id to watched
     }
 
     override fun forProfile(profileId: String): TrackerWatchMarks = this
+
+    override fun forServerChanges(profileId: String) = TrackerWatchMarks { item, _, watched -> serverChanges += item.id to watched }
 }
 
 internal class FakeBackendCache : BackendCache {
@@ -220,10 +186,7 @@ internal class FakeBackendCache : BackendCache {
     override suspend fun getAllPinnedMetadata(cacheServerIds: Set<String>?): Map<String, MediaItem> = throw AssertionError("getAllPinnedMetadata")
 }
 
-/**
- * A client that records what replays write: started and stopped reports, explicit marks. Jellyfin marks played from
- * the stopped report; Plex needs the explicit mark.
- */
+/** A client that records what replays write: started and stopped reports, play states and marks. */
 internal class RecordingBackend(serverId: String, backend: BackendKind, scopeId: String? = null) : FakeMediaBackend(serverId, backend, scopeId = scopeId) {
     data class Report(val itemId: String, val positionMs: Long, val durationMs: Long?, val report: PlaybackReportMetadata? = null)
     data class PlayState(val itemId: String, val positionMs: Long, val played: Boolean, val lastPlayedAt: Instant)

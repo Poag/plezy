@@ -55,6 +55,26 @@ class TrackMatchingTest {
         assertEquals(61, findSourceTrackForNativeSubtitle(regular, rows, all)?.id)
     }
 
+    // The language's region.
+
+    @Test
+    fun `the region of the row wins over the place and never over another fact`() {
+        // Its region under another name, after a track of the bare language or of the other region.
+        for ((code, natives) in listOf("pt-BR" to listOf("pt", "pob"), "pob" to listOf("por", "pt-BR"))) {
+            val row = sourceAudio(1, languageCode = code, codec = "aac")
+            val tracks = natives.mapIndexed { index, lang -> audio("$index", lang = lang, codec = "aac") }
+            assertEquals("1", findNativeTrackForSourceAudio(row, tracks)?.id, code)
+            assertEquals("1", findNativeTrackForSourceAudio(row, tracks, listOf(row, sourceAudio(2, languageCode = "en")))?.id, code)
+            val subtitleRow = sourceSub(1, languageCode = code, codec = "srt")
+            val subtitles = natives.mapIndexed { index, lang -> sub("$index", lang = lang, codec = "srt") }
+            assertEquals("1", findNativeTrackForSourceSubtitle(subtitleRow, subtitles)?.id, code)
+            assertEquals("1", findNativeTrackForSourceSubtitle(subtitleRow, subtitles, listOf(subtitleRow, sourceSub(2, languageCode = "en")))?.id, code)
+        }
+        val forced = sourceSub(1, languageCode = "pob", codec = "srt", forced = true)
+        val subtitles = listOf(sub("0", lang = "pob", codec = "srt"), sub("1", lang = "por", codec = "srt", isForced = true))
+        assertEquals("1", findNativeTrackForSourceSubtitle(forced, subtitles, listOf(forced))?.id)
+    }
+
     // findNativeTrackForIntent
 
     private val forcedIntent = SubtitlePreference.Track(language = "fre", forced = true, title = "FR Forced [ASS]", codec = "ass")
@@ -151,33 +171,21 @@ class TrackMatchingTest {
         assertEquals("no", result.track.id)
     }
 
-    // Container sidecars
-
-    private val containerRows = listOf(sourceSub(40, index = 0), sourceSub(41, index = 1))
-    private val containerTracks = listOf(sub("2_0", isExternal = true, isContainer = true), sub("2_1", isExternal = true, isContainer = true))
-
     @Test
-    fun `a metadata free row maps to its container track`() {
-        assertEquals(containerTracks[1], findNativeTrackForSourceSubtitle(containerRows[1], containerTracks, containerRows))
-    }
-
-    @Test
-    fun `a metadata free container track maps back to its row`() {
-        assertEquals(40, findSourceTrackForNativeSubtitle(containerTracks[0], containerRows, containerTracks)?.id)
-    }
-
-    @Test
-    fun `server to player keeps metadata scoring when the row has no container position`() {
-        val probe = sourceSub(40, index = 0, languageCode = "eng")
-        val tracks = listOf(sub("2_0", lang = "eng", isExternal = true, isContainer = true))
-        assertEquals(tracks.first(), findNativeTrackForSourceSubtitle(probe, tracks, listOf(sourceSub(41, index = 1, languageCode = "eng"))))
-    }
-
-    @Test
-    fun `player to server refuses a container track without a position`() {
-        val probe = sub("2_0", lang = "eng", isExternal = true, isContainer = true)
-        val others = listOf(sub("2_1", lang = "eng", isExternal = true, isContainer = true))
-        assertNull(findSourceTrackForNativeSubtitle(probe, listOf(sourceSub(40, index = 0, languageCode = "eng")), others))
+    fun `the selected sidecar track stands for the current row only when its file is that rows sidecar`() {
+        val english = sourceSub(11, index = 11, languageCode = "eng", codec = "subrip")
+        val french = sub("1", lang = "fre", isExternal = true, uri = "https://srv/Subtitles/12/0/Stream.srt")
+        val unknown = sub("2", lang = "fre", isExternal = true)
+        fun match(selected: NativeSubtitleTrack) = PlaybackSubtitleResolver.nativeTrackForSource(
+            source = english,
+            nativeTracks = listOf(selected),
+            allSourceTracks = listOf(english),
+            sidecarUrl = "https://srv/Subtitles/11/0/Stream.srt",
+            currentSourceStreamId = 11,
+            selectedNativeTrack = selected,
+        )
+        assertNull(match(french), "another sidecar's file")
+        assertEquals(unknown, match(unknown), "a file not known to be another's")
     }
 
     // Same-language audio

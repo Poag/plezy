@@ -12,6 +12,7 @@ extension View {
     @ViewBuilder
     func appSheet<Content: View>(
         isPresented: Binding<Bool>,
+        turn: @escaping () -> Int = { 0 },
         id: String? = nil,
         size: SheetSize = .form,
         onDismiss: (() -> Void)? = nil,
@@ -19,16 +20,16 @@ extension View {
     ) -> some View {
         #if os(tvOS)
         if size.coversScreen {
-            statePresentation(isPresented) { base, shown in
+            statePresentation(isPresented, turn: turn) { base, shown in
                 base.fullScreenCover(isPresented: shown, onDismiss: onDismiss) {
                     content().background(Palette.background)
                 }
             }
         } else {
-            trailingPanel(isPresented: isPresented, id: id ?? "sheet.panel", onDismiss: onDismiss, content: content)
+            trailingPanel(isPresented: isPresented, turn: turn, id: id ?? "sheet.panel", onDismiss: onDismiss, content: content)
         }
         #else
-        statePresentation(isPresented) { base, shown in
+        statePresentation(isPresented, turn: turn) { base, shown in
             base.sheet(isPresented: shown, onDismiss: onDismiss) {
                 content().sheetFrame(size)
             }
@@ -86,6 +87,16 @@ extension View {
             .accessibilityIdentifier(id)
         }
     }
+
+    /// While a play queue loads (`title`: its own): a spinner and Cancel (`progressSheet`).
+    func launchingSheet(_ title: String?, onCancel: @escaping () -> Void) -> some View {
+        progressSheet(
+            title, isPresented: title != nil, id: "launching.dialog",
+            cancel: SheetAction(title: T.shared.common.cancel, id: "launching.cancel", action: onCancel)
+        ) {
+            ProgressView().largeSpinner()
+        }
+    }
 }
 
 private struct LastItemSheet<Item: Equatable, Sheet: View>: ViewModifier {
@@ -97,14 +108,25 @@ private struct LastItemSheet<Item: Equatable, Sheet: View>: ViewModifier {
 
     /// The item last shown, drawn while the sheet animates out after `item` went nil.
     @State private var shown: Item?
+    /// Whether `item` is set now. SwiftUI also reports the end of a closing `item` itself asked for, through the
+    /// binding of when the sheet was up: no close of the user's, and the next question may be up by then, which
+    /// `onDismiss` would cancel (a show's episodes, then once or kept synced).
+    @State private var asked = false
+    /// Counts the items: one that comes as the user closes the last (the choices again after a number swiped away)
+    /// opens the sheet anew.
+    @State private var turn = 0
 
     func body(content: Content) -> some View {
         content
-            .appSheet(isPresented: Binding(get: { item != nil }, set: { if !$0 { onDismiss() } }), id: id, size: size) {
+            .appSheet(isPresented: Binding(get: { item != nil }, set: { if !$0, asked { onDismiss() } }), turn: { turn }, id: id, size: size) {
                 if let drawn = item ?? shown { sheet(drawn) }
             }
             .onChange(of: item, initial: true) { _, item in
-                if let item { shown = item }
+                asked = item != nil
+                if let item {
+                    shown = item
+                    turn += 1
+                }
             }
     }
 }
@@ -118,6 +140,9 @@ private struct LastItemSheet<Item: Equatable, Sheet: View>: ViewModifier {
 /// row), and the form fills the sheet, the safe area with it.
 struct SheetHeightFromForm: ViewModifier {
     let active: Bool
+    /// About as tall as the content, the height until it has been read. A list needs it: its table lays its rows out,
+    /// and so tells their height, only once it has some height itself.
+    var estimate: CGFloat?
 
     /// The form's content with its insets, the safe area's among them: the height that shows it all.
     @State private var height: CGFloat?
@@ -126,7 +151,8 @@ struct SheetHeightFromForm: ViewModifier {
     func body(content: Content) -> some View {
         if active, #available(macOS 15, *) {
             let bars = safeArea.top + safeArea.bottom
-            let fit = height.map { min(($0 - bars).rounded(.up), SheetSize.formMaxHeight) }
+            let read = height.map { $0 - bars }.flatMap { $0 > 0 ? $0 : nil }
+            let fit = (read ?? estimate).map { min($0.rounded(.up), SheetSize.formMaxHeight) }
             content
                 .onScrollGeometryChange(for: CGFloat.self) { geometry in
                     geometry.contentSize.height + geometry.contentInsets.top + geometry.contentInsets.bottom
@@ -327,7 +353,7 @@ struct SheetPage<Content: View>: View {
             .toolbar {
                 if let onBack {
                     ToolbarItem(placement: .navigation) {
-                        Button(T.shared.nav.back, systemImage: "chevron.backward", action: onBack)
+                        Button(T.shared.common.back, systemImage: "chevron.backward", action: onBack)
                             .accessibilityIdentifier("sheet.back")
                     }
                 }

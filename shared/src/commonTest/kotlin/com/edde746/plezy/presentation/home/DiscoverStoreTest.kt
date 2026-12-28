@@ -14,7 +14,6 @@ import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.MediaLibrary
 import com.edde746.plezy.model.ServerId
-import com.edde746.plezy.model.SpecialsOrdering
 import com.edde746.plezy.presentation.browse.CardOptions
 import com.edde746.plezy.presentation.browse.LoadState
 import com.edde746.plezy.presentation.browse.MediaActions
@@ -29,25 +28,18 @@ import com.edde746.plezy.servers.DeletionEvent
 import com.edde746.plezy.servers.DeletionNotifier
 import com.edde746.plezy.servers.DeletionOrigin
 import com.edde746.plezy.servers.FakeLibraryPreferences
-import com.edde746.plezy.servers.FakeOfflineWatchDownloads
 import com.edde746.plezy.servers.FakeOnlineServers
 import com.edde746.plezy.servers.FakeWatchClients
 import com.edde746.plezy.servers.HiddenLibrariesStore
-import com.edde746.plezy.servers.InMemoryOfflineWatchQueue
 import com.edde746.plezy.servers.LibraryContentNotifier
 import com.edde746.plezy.servers.LibraryRefreshNotifier
-import com.edde746.plezy.servers.OfflineWatchProvider
-import com.edde746.plezy.servers.OfflineWatchSyncService
-import com.edde746.plezy.servers.RecordingTrackers
 import com.edde746.plezy.servers.RemovalNotifier
-import com.edde746.plezy.servers.ToggleOfflineMode
-import com.edde746.plezy.servers.WatchActions
 import com.edde746.plezy.servers.WatchPatchId
 import com.edde746.plezy.servers.WatchStateChangeType
 import com.edde746.plezy.servers.WatchStateEvent
 import com.edde746.plezy.servers.WatchStateNotifier
 import com.edde746.plezy.servers.WatchStateStore
-import com.edde746.plezy.servers.WatchedThresholdSource
+import com.edde746.plezy.servers.watchActions
 import com.edde746.plezy.settings.ContinueWatchingAction
 import com.edde746.plezy.settings.EpisodeAction
 import com.edde746.plezy.strings.T
@@ -63,6 +55,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -70,7 +63,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -158,6 +150,7 @@ private class Fixture(val test: TestScope, profileId: String? = "profile-a", wit
     val libraries = MutableStateFlow<List<MediaLibrary>>(emptyList())
     val onlineChanges = MutableSharedFlow<Set<ServerId>>()
     val watchStates = WatchStateNotifier()
+    val watchState = WatchStateStore(watchStates, scope)
     val deletions = DeletionNotifier()
     val libraryContent = LibraryContentNotifier()
     val removals = RemovalNotifier()
@@ -181,6 +174,7 @@ private class Fixture(val test: TestScope, profileId: String? = "profile-a", wit
             libraries = libraries,
             onlineServerChanges = onlineChanges,
             watchStates = watchStates,
+            watchState = watchState,
             deletions = deletions,
             libraryContent = libraryContent,
             profileId = profileId,
@@ -567,6 +561,49 @@ class DiscoverStoreTest {
     }
 
     @Test
+    fun aHiddenLibrarysTitlesLeaveAtOnceNotOnceTheServersAnswer() = runTest {
+        val f = Fixture(this)
+        f.server.onDeck = { listOf(item("shown", libraryId = "1"), item("hidden", libraryId = "2")) }
+        f.server.hubs = { listOf(hub("hub-1", items = listOf(item("film", libraryId = "1"))), hub("hub-2", items = listOf(item("other", libraryId = "2")))) }
+        f.store.load().await()
+        f.server.onDeckGate = CompletableDeferred()
+        f.server.hubGate = CompletableDeferred()
+
+        f.hidden.hideLibrary("server_1:2")
+        runCurrent()
+
+        assertEquals(listOf("shown"), f.onDeckIds)
+        assertEquals(listOf("hub-1"), f.hubIds)
+    }
+
+    @Test
+    fun anAnswerAskedForBeforeALibraryWasHiddenBringsNoneOfItBackWhenTheNextLoadFails() = runTest {
+        val f = Fixture(this)
+        val gate = CompletableDeferred<Unit>()
+        f.server.onDeck = { listOf(item("shown", libraryId = "1"), item("hidden", libraryId = "2")) }
+        f.server.hubs = { listOf(hub("hub-1", items = listOf(item("film", libraryId = "1"))), hub("hub-2", items = listOf(item("other", libraryId = "2")))) }
+        f.server.onDeckGate = gate
+        f.server.hubGate = gate
+        val load = f.store.load()
+        runCurrent()
+
+        f.hidden.hideLibrary("server_1:2")
+        runCurrent()
+        val onDeck = f.server.onDeck()
+        val hubs = f.server.hubs()
+        var asked = 0
+        f.server.onDeck = { if (asked++ == 0) onDeck else error("server down") }
+        var askedHubs = 0
+        f.server.hubs = { if (askedHubs++ == 0) hubs else error("server down") }
+        gate.complete(Unit)
+        load.await()
+        advanceUntilIdle()
+
+        assertEquals(listOf("shown"), f.onDeckIds)
+        assertEquals(listOf("hub-1"), f.hubIds)
+    }
+
+    @Test
     fun aBackgroundContinueWatchingRefreshNeverChangesStatesOrShowsErrors() = runTest {
         val f = Fixture(this)
         f.server.onDeck = { listOf(item("a")) }
@@ -923,6 +960,29 @@ class DiscoverStoreTest {
     }
 
     @Test
+    fun aServerWhosePromotedHubsKeepFailingShowsItsMusicRowOnceAcrossMerges() = runTest {
+        val f = Fixture(this)
+        f.server.hubs = { listOf(hub("hub-1")) }
+        f.store.load().await()
+
+        // Its promoted hubs fail every time while its music library's hubs answer: the server never counts as loaded,
+        // so each emission merges it again.
+        val second = f.add("server_2")
+        val music = "/library/sections/9/all?type=9&sort=addedAt:desc"
+        second.backend.libraries = { listOf(MediaLibrary(id = "9", backend = BackendKind.PLEX, title = "Music", kind = MediaKind.ARTIST, serverId = "server_2")) }
+        second.backend.globalHubs = { _, _, diagnostics ->
+            diagnostics?.recordFailure(MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "server error", statusCode = 500))
+            emptyList()
+        }
+        second.backend.libraryHubs = { _, _, _, _ -> listOf(hub(music, "server_2", libraryId = "9")) }
+        val both = setOf(ServerId("server_1"), ServerId("server_2"))
+        f.store.syncToOnlineServers(both)
+        f.store.syncToOnlineServers(both)
+
+        assertEquals(listOf("hub-1", music).sorted(), f.hubIds.sorted())
+    }
+
+    @Test
     fun aFailedMergeKeepsWhatShowsAndRetriesOnTheNextEmission() = runTest {
         val f = Fixture(this)
         f.server.onDeck = { listOf(item("a")) }
@@ -963,6 +1023,31 @@ class DiscoverStoreTest {
         f.store.onShown()
         runCurrent()
         assertEquals(listOf("d", "a", "b", "c"), f.onDeckIds)
+    }
+
+    /** A server back online is read at once, before it took what was watched offline. */
+    @Test
+    fun continueWatchingFollowsTheReplayedWatchStateAfterAReadUnderWay() = runTest {
+        val f = Fixture(this)
+        f.server.onDeck = { listOf(item("a").copy(lastViewedAt = 300), item("c").copy(lastViewedAt = 100)) }
+        f.server.hubs = { listOf(hub("hub-1")) }
+        f.store.load().await()
+
+        val back = f.add("server_2")
+        back.onDeck = { listOf(item("ep-1", "server_2").copy(lastViewedAt = 200)) }
+        back.hubGate = CompletableDeferred()
+        backgroundScope.launch { f.store.syncToOnlineServers(setOf(ServerId("server_1"), ServerId("server_2"))) }
+        runCurrent()
+        val reads = back.onDeckCalls
+
+        back.onDeck = { listOf(item("ep-2", "server_2").copy(lastViewedAt = 400)) }
+        f.store.onWatchStateReplayed()
+        runCurrent()
+        assertEquals(reads, back.onDeckCalls)
+
+        back.hubGate!!.complete(Unit)
+        runCurrent()
+        assertEquals(listOf("ep-2", "a", "c"), f.onDeckIds)
     }
 
     /** Returning to the app shows Home anew: Continue Watching takes the servers' order. */
@@ -1284,8 +1369,32 @@ class HomeStoreTest {
         advanceTimeBy(1.seconds)
         runCurrent()
         assertFalse(home.refreshing.value)
-        assertEquals(T.errors.unableToLoad(T.discover.title), home.state.value.message)
+        assertEquals(T.errors.unableToLoad(T.common.home), home.state.value.message)
         assertEquals(rows, home.state.value.rows)
+    }
+
+    /**
+     * Home closed with its refresh asked but not yet started (a profile switch in the same turn), or asked once closed,
+     * stops refreshing: a pull to refresh waiting on it ends.
+     */
+    @Test
+    fun aHomeClosedBeforeItsRefreshStartsStopsRefreshing() = runTest {
+        val f = Fixture(this)
+        f.server.onDeck = { listOf(item("a")) }
+        f.store.load().await()
+        // A dispatcher that queues the refresh's start, as the main thread's does.
+        val home = home(f, scope = backgroundScope)
+        runCurrent()
+
+        home.refresh()
+        assertTrue(home.refreshing.value)
+        home.close()
+        runCurrent()
+        assertFalse(home.refreshing.value)
+
+        home.refresh()
+        runCurrent()
+        assertFalse(home.refreshing.value)
     }
 
     /**
@@ -1334,7 +1443,7 @@ class HomeStoreTest {
         val home = home(f)
         runCurrent()
         assertEquals(LoadState.ERROR, home.state.value.load)
-        assertEquals(T.errors.unableToLoadSignInExpired(T.discover.title), home.state.value.error)
+        assertEquals(T.errors.unableToLoadSignInExpired(T.common.home), home.state.value.error)
     }
 
     @Test
@@ -1438,7 +1547,7 @@ class HomeStoreTest {
         val f = Fixture(this)
         f.server.hubs = { listOf(hub("hub-1")) }
         f.store.load().await()
-        val home = home(f, watchState = WatchStateStore(f.watchStates, backgroundScope))
+        val home = home(f, watchState = f.watchState)
         runCurrent()
         assertFalse(home.state.value.hubs.single().items.single().watched)
 
@@ -1455,6 +1564,23 @@ class HomeStoreTest {
         runCurrent()
 
         assertTrue(home.state.value.hubs.single().items.single().watched)
+        assertEquals(1, f.server.hubCalls)
+    }
+
+    @Test
+    fun aHubCardKeepsItsProgressOnceContinueWatchingReadTheItemAgain() = runTest {
+        val f = Fixture(this)
+        val film = item("film", kind = MediaKind.MOVIE, durationMs = 100_000)
+        f.server.hubs = { listOf(hub("hub-1", items = listOf(film))) }
+        f.store.load().await()
+        val home = home(f, watchState = f.watchState)
+        f.watchStates.notifyProgress(film, viewOffset = 25_000, isNowWatched = false, serverAcknowledged = true)
+        f.server.onDeck = { listOf(film.copy(viewOffsetMs = 25_000)) }
+
+        f.store.refreshContinueWatching().await()
+        runCurrent()
+
+        assertEquals(0.25, home.state.value.hubs.single().items.single().progress)
         assertEquals(1, f.server.hubCalls)
     }
 
@@ -1533,22 +1659,6 @@ class HomeStoreTest {
         scope: CoroutineScope = f.scope,
     ): HomeStore {
         val navigator = PlezyNavigator(Route.Home)
-        val offlineMode = ToggleOfflineMode()
-        val notifier = f.watchStates
-        val trackers = RecordingTrackers()
-        val sync = OfflineWatchSyncService(
-            InMemoryOfflineWatchQueue(), FakeOfflineWatchDownloads(), clients, notifier, trackers,
-            thresholds = object : WatchedThresholdSource {
-                override fun reportsServerThreshold(client: com.edde746.plezy.backend.MediaBackend): Boolean = false
-                override fun cachedPercent(serverId: ServerId): Int? = null
-            },
-            offlineMode = offlineMode,
-            scope = backgroundScope,
-            minSyncInterval = Duration.ZERO,
-            forceSyncOnResume = false,
-            timeSource = testScheduler.timeSource,
-        )
-        val offlineWatch = OfflineWatchProvider(sync, FakeOfflineWatchDownloads(), notifier, backgroundScope, { SpecialsOrdering.SPECIALS_LAST }, { false })
         val menu = MediaMenu(
             navigator = navigator,
             client = clients::client,
@@ -1559,7 +1669,7 @@ class HomeStoreTest {
             isOffline = { false },
             fresh = { it },
             watchStateChanges = emptyFlow(),
-            watchActions = WatchActions(clients, offlineMode, offlineWatch, notifier, trackers, backgroundScope),
+            watchActions = watchActions(f.watchStates, clients),
             deletions = DeletionNotifier(),
             libraryRefresh = LibraryRefreshNotifier(),
             removals = f.removals,

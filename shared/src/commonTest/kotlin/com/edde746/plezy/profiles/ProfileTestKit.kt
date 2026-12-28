@@ -16,7 +16,10 @@ import com.edde746.plezy.plex.tv.PlexAccountConnection
 import com.edde746.plezy.plex.tv.PlexAuthService
 import com.edde746.plezy.plex.tv.jsonResponse
 import com.edde746.plezy.secrets.MemorySecretStore
+import com.edde746.plezy.secrets.SecretDeletes
+import com.edde746.plezy.secrets.SecretStore
 import com.edde746.plezy.seerr.SeerrAccounts
+import com.edde746.plezy.servers.Connectivity
 import com.edde746.plezy.servers.FakeMediaBrowserClient
 import com.edde746.plezy.servers.FakePlexClient
 import com.edde746.plezy.servers.MediaBrowserClientEvents
@@ -40,16 +43,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.testTimeSource
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
-import kotlin.time.Clock
 import kotlin.time.Duration
-import kotlin.time.Instant
 
 /** A Plex server as plex.tv's resources list it, one LAN connection. */
 internal fun serverJson(id: String = "srv-1", accessToken: String = "server-token", owned: Boolean = true) =
@@ -110,8 +111,20 @@ internal class ProfilePlexConnector : PlexConnector {
         private set
     var offline: Set<ServerId> = emptySet()
 
-    override fun raceEndpoints(server: PlexServerEntry, preferredUrl: String?, clientIdentifier: String?): Flow<RacedEndpoint> =
-        if (server.serverId in offline) emptyFlow() else flowOf(RacedEndpoint((server as PlexServer).connections.first().uri, transcoderVideo = true))
+    /** How long a server takes to answer. */
+    val answersAfter = HashMap<ServerId, Duration>()
+
+    /** The servers raced, in order. */
+    val raced = mutableListOf<ServerId>()
+
+    override fun raceEndpoints(server: PlexServerEntry, preferredUrl: String?, clientIdentifier: String?): Flow<RacedEndpoint> {
+        raced += server.serverId
+        if (server.serverId in offline) return emptyFlow()
+        return flow {
+            answersAfter[server.serverId]?.let { delay(it) }
+            emit(RacedEndpoint((server as PlexServer).connections.first().uri, transcoderVideo = true))
+        }
+    }
 
     override suspend fun createClient(
         server: PlexServerEntry,
@@ -122,48 +135,57 @@ internal class ProfilePlexConnector : PlexConnector {
         events: PlexClientEvents,
     ): PlexServerClient {
         created++
-        return FakePlexClient(server.serverId.value, profileScopeId, endpoint.url, server.accessToken).also { clients[server.serverId] = it }
+        return FakePlexClient(server.serverId.value, profileScopeId, endpoint.url, server.accessToken, events, ::made).also(::made)
+    }
+
+    private fun made(client: FakePlexClient) {
+        clients[client.serverId] = client
     }
 
     override suspend fun refreshServerList(accountId: String) = Unit
 }
 
 /** Jellyfin/Emby clients whose health is [health] by connection id (online by default), answered after [healthDelay]. */
-internal class ProfileMediaBrowserConnector : MediaBrowserConnector {
+internal class ProfileMediaBrowserConnector(private val connections: ConnectionStore) : MediaBrowserConnector {
     val health = HashMap<String, HealthStatus>()
     val healthDelay = HashMap<String, Duration>()
+
+    /** What racing a connection's addresses makes of it. */
+    var race: suspend (JellyfinConnection) -> JellyfinConnection = { it }
 
     override fun canReuse(live: MediaBrowserConnection, incoming: MediaBrowserConnection): Boolean = live == incoming
 
     override suspend fun createClient(connection: MediaBrowserConnection, events: MediaBrowserClientEvents): MediaBrowserServerClient =
-        FakeMediaBrowserClient(connection, events).also { client ->
+        FakeMediaBrowserClient(race(connection as JellyfinConnection), events).also { client ->
             client.health = {
                 healthDelay[connection.id]?.let { delay(it) }
                 health[connection.id] ?: HealthStatus.ONLINE
             }
         }
 
-    override suspend fun persistConnection(connection: MediaBrowserConnection) = Unit
+    override suspend fun persistConnection(connection: MediaBrowserConnection, expected: MediaBrowserConnection): Boolean =
+        connections.updateMediaBrowser(connection as JellyfinConnection, expected as JellyfinConnection)
 }
 
 /**
  * The profile services over an in-memory database, a real server manager with fake connectors, and plex.tv answered
  * by [plexTv]. Everything runs on the test's scheduler.
  */
-internal class ProfileHarness(val test: TestScope) {
+internal class ProfileHarness(val test: TestScope, store: SecretStore? = null) {
     val clock = TestClock()
     val data = LocalData(inMemoryDatabase(), { clock.now }, StandardTestDispatcher(test.testScheduler))
     val secrets = MemorySecretStore()
-    val connections = ConnectionStore(data, secrets)
-    val bindings = ProfileConnectionRegistry(data, secrets)
+    val connections = ConnectionStore(data, store ?: secrets)
+    val bindings = ProfileConnectionRegistry(data, store ?: secrets)
     val identity = ProfileIdentity(data)
     val plex = ProfilePlexConnector()
-    val mediaBrowser = ProfileMediaBrowserConnector()
+    val mediaBrowser = ProfileMediaBrowserConnector(connections)
+    val connectivity = MutableSharedFlow<Connectivity>()
     val manager = MultiServerManager(
         plexConnector = plex,
         mediaBrowserConnector = mediaBrowser,
         preferredEndpoints = MemoryPreferredEndpoints(),
-        connectivityChanges = MutableSharedFlow(),
+        connectivityChanges = connectivity,
         scope = test.backgroundScope,
         resumeProbeCooldown = MultiServerManager.RESUME_PROBE_COOLDOWN_MOBILE,
         timeSource = test.testTimeSource,
@@ -196,10 +218,9 @@ internal class ProfileHarness(val test: TestScope) {
         servers,
         plexAuth = { PlexAuthService(http.client, "client-id", "1.0", "1", "Test") },
         jellyfinAuth = { dialect -> JellyfinAuthService(jellyfinHttp.client, JellyfinDeviceIdentity("Plezy Test", "Test", "1.0", "device-1"), dialect) },
+        connectivityChanges = connectivity,
         scope = test.backgroundScope,
-        clock = object : Clock {
-            override fun now(): Instant = Instant.fromEpochMilliseconds(clock.now)
-        },
+        clock = clock,
     )
 
     /** The downloads [removal] releases; a profile is present while it has a row or a binding. */
@@ -208,11 +229,12 @@ internal class ProfileHarness(val test: TestScope) {
     /** The active profile's Seerr account, never online. */
     val seerr = SeerrAccounts(
         FakeHttp(test) { error("unexpected Seerr request ${it.url}") }.client,
-        secrets,
+        store ?: secrets,
         test.backgroundScope,
         plexToken = { null },
         language = { "en" },
         dispatcher = StandardTestDispatcher(test.testScheduler),
+        deletes = SecretDeletes(store ?: secrets, data.deviceSettings),
     )
 
     val removal = ProfileRemoval(services, data, downloads, seerr)
@@ -252,8 +274,12 @@ internal fun MockRequestHandleScope.plexTvAnswer(request: HttpRequestData, switc
     }
 }
 
-internal fun profileTest(body: suspend TestScope.(ProfileHarness) -> Unit) = runTest {
-    val harness = ProfileHarness(this)
+/** [profileId]'s binding to [connectionId], or null. */
+internal suspend fun ProfileConnectionRegistry.get(profileId: String, connectionId: String): ProfileConnection? =
+    listForProfile(profileId).firstOrNull { it.connectionId == connectionId }
+
+internal fun profileTest(store: SecretStore? = null, body: suspend TestScope.(ProfileHarness) -> Unit) = runTest {
+    val harness = ProfileHarness(this, store)
     try {
         body(harness)
     } finally {

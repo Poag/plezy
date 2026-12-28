@@ -7,8 +7,8 @@ import com.edde746.plezy.catalog.flexibleInt
 import com.edde746.plezy.catalog.flexibleLong
 import com.edde746.plezy.catalog.obj
 import com.edde746.plezy.catalog.objects
-import com.edde746.plezy.catalog.putIfNotNull
 import com.edde746.plezy.catalog.string
+import com.edde746.plezy.model.putOpt
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -50,12 +50,12 @@ internal data class SimklIds(
 
     /** The mutation body's id block: present ids only, without [slug]. */
     fun toJson(): JsonObject = buildJsonObject {
-        putIfNotNull("simkl", simkl)
-        putIfNotNull("imdb", imdb)
-        putIfNotNull("tmdb", tmdb)
-        putIfNotNull("tvdb", tvdb)
-        putIfNotNull("mal", mal)
-        putIfNotNull("anilist", anilist)
+        putOpt("simkl", simkl)
+        putOpt("imdb", imdb)
+        putOpt("tmdb", tmdb)
+        putOpt("tvdb", tvdb)
+        putOpt("mal", mal)
+        putOpt("anilist", anilist)
     }
 
     companion object {
@@ -346,10 +346,6 @@ internal data class SimklAllItemsMedia(
     val title: String? = null,
     val year: Int? = null,
     val poster: String? = null,
-    val fanart: String? = null,
-    val runtime: Int? = null,
-    val overview: String? = null,
-    val genres: List<String>? = null,
     val network: String? = null,
     val status: String? = null,
     val ids: SimklIds = SimklIds(),
@@ -359,10 +355,6 @@ internal data class SimklAllItemsMedia(
             title = json["title"].string,
             year = json["year"].flexibleInt,
             poster = json["poster"].string,
-            fanart = json["fanart"].string,
-            runtime = json["runtime"].flexibleInt,
-            overview = json["overview"].string,
-            genres = stringList(json["genres"]),
             network = json["network"].string,
             status = json["status"].string,
             ids = SimklIds.parse(json["ids"]),
@@ -378,6 +370,8 @@ internal data class SimklAllItemsEntry(
     val animeType: String? = null,
     val totalEpisodes: Int? = null,
     val notAiredEpisodes: Int? = null,
+    val watchedEpisodes: Int? = null,
+    val lastWatchedAt: String? = null,
 ) {
     val media: SimklAllItemsMedia? get() = movie ?: show
 
@@ -390,6 +384,8 @@ internal data class SimklAllItemsEntry(
             animeType = json["anime_type"].string,
             totalEpisodes = json["total_episodes_count"].flexibleInt,
             notAiredEpisodes = json["not_aired_episodes_count"].flexibleInt,
+            watchedEpisodes = json["watched_episodes_count"].flexibleInt,
+            lastWatchedAt = json["last_watched_at"].string,
         )
     }
 }

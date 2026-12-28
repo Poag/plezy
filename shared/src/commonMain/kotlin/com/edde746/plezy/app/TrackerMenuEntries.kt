@@ -2,9 +2,12 @@ package com.edde746.plezy.app
 
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.localizedErrorReason
+import com.edde746.plezy.catalog.AlreadyOnListException
+import com.edde746.plezy.catalog.EntryInUseException
 import com.edde746.plezy.catalog.CatalogSource
 import com.edde746.plezy.catalog.matching.LibraryWatchlistCandidates
 import com.edde746.plezy.catalog.matching.WatchlistCandidate
+import com.edde746.plezy.catalog.watchlistFailureText
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.MediaItem
@@ -45,14 +48,17 @@ internal class RateMenuEntries(
     private val isOnline: (ServerId) -> Boolean,
     private val ratingTrackerConnected: () -> Boolean,
     private val onFavoriteChanged: (MediaItem) -> Unit,
+    private val profileId: () -> String?,
     private val open: suspend (MediaItem, MediaBackend?) -> Unit,
 ) : MenuEntryProvider {
     override val slot: MenuSlot get() = MenuSlot.RATE
 
-    /** Each item's favorite as this session's picks last set it, by server and item id. */
-    private val favorites = HashMap<Pair<String?, String>, Boolean>()
+    /** Each item's favorite as this session's picks last set it, by profile, server and item id. */
+    private val favorites = HashMap<Triple<String?, String?, String>, Boolean>()
 
-    private fun favorite(item: MediaItem): Boolean = favorites[item.serverId to item.id] ?: (item.isFavorite == true)
+    private fun key(item: MediaItem) = Triple(profileId(), item.serverId, item.id)
+
+    private fun favorite(item: MediaItem): Boolean = favorites[key(item)] ?: (item.isFavorite == true)
 
     override fun entries(target: MenuTarget, place: MenuPlace): List<MenuEntry> {
         val item = (target as? MenuTarget.Item)?.item?.takeIf { it.isVideoContent } ?: return emptyList()
@@ -72,9 +78,10 @@ internal class RateMenuEntries(
         return try {
             if (entryId == FAVORITE) {
                 if (backend == null) return MenuMessage(T.errors.failedToRate, isError = true)
+                val key = key(item)
                 val next = !favorite(item)
                 backend.setFavorite(item, next)
-                favorites[item.serverId to item.id] = next
+                favorites[key] = next
                 onFavoriteChanged(item)
             } else {
                 open(item, backend)
@@ -138,7 +145,7 @@ internal class WatchlistMenuEntries(
             throw e
         } catch (e: Exception) {
             Log.w(TAG, e) { "Watchlist candidates of ${item.id} failed" }
-            return failed()
+            return MenuMessage(T.explore.watchlistUpdateFailed, isError = true)
         }
         val (candidate, add) = when (found.size) {
             0 -> return MenuMessage(T.explore.watchlistNoMatch)
@@ -166,7 +173,7 @@ internal class WatchlistMenuEntries(
             throw e
         } catch (e: Exception) {
             Log.w(TAG, e) { "Watchlist ${if (add) "add" else "removal"} on ${candidate.source.id.id} failed" }
-            return failed()
+            return MenuMessage(watchlistFailureText(e), isError = e !is AlreadyOnListException && e !is EntryInUseException)
         }
         // The same change already running: nothing ran, nothing to say.
         if (!ran) return null
@@ -215,8 +222,6 @@ internal class WatchlistMenuEntries(
     }
 
     private fun WatchlistCandidate.isMember(kind: MediaKind): Boolean? = source.isOnWatchlist(kind, ids)
-
-    private fun failed() = MenuMessage(T.explore.watchlistUpdateFailed, isError = true)
 
     companion object {
         const val ADD = "watchlist_add"

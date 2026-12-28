@@ -11,9 +11,12 @@ import com.edde746.plezy.playback.report.ReportCall
 import com.edde746.plezy.playback.report.ReportKind
 import com.edde746.plezy.servers.WatchStateEvent
 import com.edde746.plezy.strings.T
+import dev.edde746.mpv.engine.Chapter
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -25,7 +28,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /** What the end of a video leads to, and what a play of the video playing now asks for. */
 class PlaybackSessionEndTest {
-    private fun TestScope.rig(backend: BackendKind = BackendKind.PLEX) = SessionRig(this, SessionBackend(backend = backend))
+    private fun TestScope.rig(backend: BackendKind = BackendKind.PLEX) = SessionRig(this, sessionBackend(backend))
 
     private fun SessionRig.end(at: Double) = engine.report { it.copy(positionSeconds = at, eof = true, paused = true) }
 
@@ -69,6 +72,32 @@ class PlaybackSessionEndTest {
             assertEquals("started m1 @300000 playing=true", trackers.events.last())
             elapse(10.seconds)
             assertEquals("playing", backend.states.last(), "the server hears of the video again after its stopped report")
+        }
+    }
+
+    @Test
+    fun `going back in a finished episode while the next one loads leaves the trackers to the next`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1)
+            backend.episodes = listOf(first, episode("e2", 2))
+            play(first)
+            open(1200.0)
+            idle()
+            end(1200.0)
+            idle()
+            val gate = CompletableDeferred<Unit>()
+            backend.initializationGate = gate
+            session.playNextEpisode()
+            runCurrent()
+            session.engine.seek(0.0, exact = true)
+            session.onSeek(0.0)
+            idle()
+            assertEquals("stopped @1200000", trackers.events.last())
+
+            gate.complete(Unit)
+            idle()
+            open(1200.0)
+            assertEquals("started e2 @0 playing=true", trackers.events.last())
         }
     }
 
@@ -179,6 +208,22 @@ class PlaybackSessionEndTest {
     }
 
     @Test
+    fun `without the servers markers the credits are the files own chapters`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            backend.extrasFail = true
+            play(episode("e2", 2, durationMs = 90_000))
+            open(90.0)
+            engine.report { it.copy(chapters = listOf(Chapter("Story", 0.0), Chapter("Credits", 75.0))) }
+            at(60.0)
+            idle()
+            assertFalse(session.finishesIfClosed())
+            at(76.0)
+            idle()
+            assertTrue(session.finishesIfClosed(), "where up next comes up")
+        }
+    }
+
+    @Test
     fun `an episode finishes if closed only from its credits`() = runTest {
         with(rig(BackendKind.JELLYFIN)) {
             val episode = episode("e2", 2, durationMs = 90_000)
@@ -260,6 +305,25 @@ class PlaybackSessionEndTest {
             session.playNextEpisode()
             idle()
             assertEquals("srv:e2", session.playingKey.value)
+        }
+    }
+
+    @Test
+    fun `a next episode the credits started that fails on a busy server is offered again`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1, durationMs = 90_000)
+            backend.episodes = listOf(first, episode("e2", 2))
+            backend.extras = PlaybackExtras(emptyList(), listOf(MediaMarker(1, MediaMarker.CREDITS, 75_000, 90_000)))
+            play(first)
+            open(90.0)
+            at(80.0)
+            idle()
+
+            backend.initialize = { throw busy() }
+            session.playNextEpisode()
+            idle()
+            assertEquals(1, session.info.value.nextFailures)
+            assertEquals("srv:e1", session.playingKey.value, "back in the credits")
         }
     }
 

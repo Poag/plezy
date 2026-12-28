@@ -33,8 +33,15 @@ class FakePlexServer(
     private val races: List<() -> Flow<RacedEndpoint>> = emptyList(),
     override val accessToken: String = "token-$id",
     override val owned: Boolean = true,
+    /** What tells it from another entry of its server; null: only itself is the same. */
+    private val listed: String? = null,
 ) : PlexServerEntry {
     override val serverId = ServerId(id)
+
+    override fun equals(other: Any?) = this === other || listed != null && other is FakePlexServer && other.serverId == serverId && other.listed == listed
+
+    override fun hashCode() = serverId.hashCode()
+
     override val name = id
     var raceCalls = 0
         private set
@@ -59,35 +66,43 @@ class FakePlexAccount(
     override val accountId: String,
     override val servers: List<PlexServerEntry>,
     override val clientIdentifier: String = "test-client",
-    override val accountToken: String = "account-token",
 ) : PlexAccountServers
+
+/** Binds [account]'s servers to [profileId] as the account itself. */
+suspend fun MultiServerManager.refreshTokensForProfile(account: FakePlexAccount, profileId: String): Set<ServerId> =
+    refreshTokensForProfile(account, profileId, PlexTvUser(account.accountId, "account-token"))
 
 class FakePlexClient(
     serverId: String,
-    var scope: PlexProfileScopeId,
+    val scope: PlexProfileScopeId,
     override var baseUrl: String,
     override var token: String = "token",
+    val events: PlexClientEvents,
+    /** Told each client [forProfile] makes. */
+    private val onAnother: (FakePlexClient) -> Unit,
 ) : FakeMediaBackend(serverId, BackendKind.PLEX),
     PlexServerClient {
     var endpoints: List<String> = emptyList()
     var language: String? = null
     var plexTvUser: PlexTvUser? = null
 
-    /** Commits by default: the new token and scope, a new authentication session. */
-    var profileUpdate: suspend (token: String, scope: PlexProfileScopeId) -> Boolean = { newToken, newScope -> commit(newToken, newScope) }
+    /** The probe under another token, before [applyToken] or [forProfile] takes it: confirms the server by default. */
+    var probe: suspend (token: String) -> Unit = {}
 
     override val cacheServerId: String get() = scope.value
 
-    fun commit(newToken: String, newScope: PlexProfileScopeId): Boolean {
-        token = newToken
-        scope = newScope
+    override suspend fun applyToken(token: String): Boolean {
+        calls += "applyToken"
+        probe(token)
+        this.token = token
         authenticationSessionId = Any()
         return true
     }
 
-    override suspend fun applyProfileUpdate(token: String, profileScopeId: PlexProfileScopeId): Boolean {
-        calls += "applyProfileUpdate"
-        return profileUpdate(token, profileScopeId)
+    override suspend fun forProfile(token: String, profileScopeId: PlexProfileScopeId, events: PlexClientEvents): PlexServerClient {
+        calls += "forProfile"
+        probe(token)
+        return FakePlexClient(serverId.value, profileScopeId, baseUrl, token, events, onAnother).also(onAnother)
     }
 
     override suspend fun updateEndpointPreferences(endpoints: List<String>, switchToFirst: Boolean) {
@@ -137,10 +152,12 @@ class FakePlexConnector : PlexConnector {
         calls += PlexCreateCall(server.serverId, endpoint, failoverEndpoints, profileScopeId, events)
         createGate?.await()
         if (server.serverId in failingServerIds) throw IllegalStateException("injected client creation failure")
-        val client = FakePlexClient(server.serverId.value, profileScopeId, endpoint.url, server.accessToken)
+        return FakePlexClient(server.serverId.value, profileScopeId, endpoint.url, server.accessToken, events, ::made).also(::made)
+    }
+
+    private fun made(client: FakePlexClient) {
         configure(client)
-        clients[server.serverId] = client
-        return client
+        clients[client.serverId] = client
     }
 
     override suspend fun refreshServerList(accountId: String) {
@@ -190,6 +207,7 @@ class FakeMediaBrowserConnector : MediaBrowserConnector {
     val clients = mutableListOf<FakeMediaBrowserClient>()
     val persisted = mutableListOf<MediaBrowserConnection>()
     var persist: suspend (MediaBrowserConnection) -> Unit = { persisted += it }
+    private val stored = HashMap<String, MediaBrowserConnection>()
 
     /** Applied to each client right after it is built. */
     var configure: (FakeMediaBrowserClient) -> Unit = {}
@@ -203,7 +221,12 @@ class FakeMediaBrowserConnector : MediaBrowserConnector {
             clients += it
         }
 
-    override suspend fun persistConnection(connection: MediaBrowserConnection) = persist(connection)
+    override suspend fun persistConnection(connection: MediaBrowserConnection, expected: MediaBrowserConnection): Boolean {
+        val row = stored[expected.id]?.takeIf { canReuse(it, expected) } ?: expected
+        if (connection != row) persist(connection)
+        stored[expected.id] = connection
+        return true
+    }
 
     fun client(connectionId: String): FakeMediaBrowserClient = clients.last { it.connection.id == connectionId }
 }

@@ -48,7 +48,7 @@ class PlexMatchStore(
     fun setName(name: String) = mutableState.update { it.copy(name = name) }
 
     /** Digits only, at most four. */
-    fun setYear(year: String) = mutableState.update { it.copy(year = year.filter(Char::isDigit).take(4)) }
+    fun setYear(year: String) = mutableState.update { it.copy(year = year.filter { it in '0'..'9' }.take(4)) }
 
     /** Searches with the trimmed name and year, empty ones left out; ignored while a search runs. */
     fun search() {
@@ -63,7 +63,7 @@ class PlexMatchStore(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, e) { "Failed to search for matches" }
-                deps.notify(T.errors.searchFailed(localizedErrorReason(e)))
+                deps.notify(T.errors.searchFailed(localizedErrorReason(e)), true)
                 null
             }
             results = found ?: results ?: emptyList()
@@ -89,10 +89,10 @@ class PlexMatchStore(
             mutableState.update { it.copy(applyingGuid = null) }
             render()
             if (success) {
-                deps.notify(T.matchScreen.matchApplied)
+                deps.notify(T.matchScreen.matchApplied, false)
                 deps.close(route)
             } else {
-                deps.notify(T.matchScreen.matchFailed)
+                deps.notify(T.matchScreen.matchFailed, true)
             }
         }
     }

@@ -14,6 +14,7 @@ import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.model.MediaItem
 import com.edde746.plezy.model.MediaKind
 import com.edde746.plezy.model.ServerId
+import com.edde746.plezy.music.FakeCarSource
 import com.edde746.plezy.playback.session.PlayRequest
 import com.edde746.plezy.presentation.navigation.Route
 import com.edde746.plezy.profiles.LocalProfile
@@ -21,8 +22,11 @@ import com.edde746.plezy.profiles.ProfileConnection
 import com.edde746.plezy.profiles.ProfileConnectionRegistry
 import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.secrets.MemorySecretStore
+import com.edde746.plezy.servers.OfflineWatchActionType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -30,12 +34,16 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * A server item's playback in the running app: its server hears it stopped where it was as the app ends, and the
  * player's pause key while the file reopens is how the new file opens.
  */
 class AppVideoReportsTest {
+    /** The movie's playback info answers once this completes. */
+    private var playbackInfo = CompletableDeferred(Unit)
+
     private val server = JellyfinTestServer(
         handler = { request ->
             when {
@@ -44,8 +52,12 @@ class AppVideoReportsTest {
                 request.path == "/UserViews" ->
                     FakeResponse(200, """{"Items":[{"Id":"lib-movies","Name":"Movies","CollectionType":"movies","Type":"CollectionFolder"}]}""")
                 request.path == "/Items/movie-1" -> FakeResponse(200, """{"Id":"movie-1","Type":"Movie","Name":"Heat","MediaSources":$SOURCES}""")
-                request.path == "/Items/movie-1/PlaybackInfo" -> FakeResponse(200, """{"PlaySessionId":"play-1","MediaSources":$SOURCES}""")
+                request.path == "/Items/movie-1/PlaybackInfo" -> {
+                    playbackInfo.await()
+                    FakeResponse(200, """{"PlaySessionId":"play-1","MediaSources":$SOURCES}""")
+                }
                 request.path.startsWith("/Sessions/Playing") -> FakeResponse(204, "")
+                request.path == "/UserPlayedItems/movie-1" -> FakeResponse(200, """{"Played":true,"PlaybackPositionTicks":0}""")
                 else -> FakeResponse(404)
             }
         },
@@ -96,6 +108,17 @@ class AppVideoReportsTest {
     }
 
     @Test
+    fun `continue watching is read again once the server took what was watched offline`() = runTest {
+        val app = appWithJellyfin(queuedWatched = "movie-1")
+        runCurrent()
+        val paths = server.requests.map { it.path }
+        val replayed = paths.indexOf("/UserPlayedItems/movie-1")
+        assertTrue(replayed >= 0, "$paths")
+        assertTrue(paths.drop(replayed).any { it == "/UserItems/Resume" }, "$paths")
+        app.close()
+    }
+
+    @Test
     fun `the pause key while the file reopens opens the new file paused`() = runTest {
         val app = appWithJellyfin()
         val movie = MediaItem("movie-1", BackendKind.JELLYFIN, MediaKind.MOVIE, title = "Heat", serverId = "machine-1", durationMs = 600_000)
@@ -115,12 +138,39 @@ class AppVideoReportsTest {
         app.close()
     }
 
+    /** The app comes to the front while the movie is still resolving. */
+    @Test
+    fun `a movie opened before the app is in front plays once it is but not in a car that never answered`() = runTest {
+        for (car in listOf(null, FakeCarSource().apply { neverAnswer = true })) {
+            playbackInfo = CompletableDeferred()
+            val handheld = FakeAppPlatform(formFactor = FormFactor.HANDHELD, car = car)
+            val app = appWithJellyfin(handheld)
+            val movie = MediaItem("movie-1", BackendKind.JELLYFIN, MediaKind.MOVIE, title = "Heat", serverId = "machine-1", durationMs = 600_000)
+            app.play(PlayRequest.Item(ServerId("machine-1"), "movie-1", item = movie))
+            advanceTimeBy(3.seconds)
+            runCurrent()
+            app.graph.setForeground(true)
+            runCurrent()
+            playbackInfo.complete(Unit)
+            runCurrent()
+            val engine = handheld.playbacks.single().scripted
+            engine.open(600.0)
+            runCurrent()
+            assertEquals(car != null, engine.state.paused, "car: ${car != null}, ${engine.pauses}")
+            app.close()
+            runCurrent()
+        }
+    }
+
     private val platform = FakeAppPlatform()
     private val tv = FakeAppPlatform(formFactor = FormFactor.TV)
 
     /** The app on [platform] with [server]'s Jellyfin connection bound to the active profile, its libraries loaded. */
-    private suspend fun TestScope.appWithJellyfin(platform: FakeAppPlatform = this@AppVideoReportsTest.platform): AppSession {
+    private suspend fun TestScope.appWithJellyfin(platform: FakeAppPlatform = this@AppVideoReportsTest.platform, queuedWatched: String? = null): AppSession {
         val data = testData()
+        if (queuedWatched != null) {
+            data.offlineWatch.insertMark("profile-1", ServerId("machine-1"), "machine-1/user-1", queuedWatched, OfflineWatchActionType.WATCHED)
+        }
         val secrets = MemorySecretStore()
         val connection = server.connection()
         ConnectionStore(data, secrets).upsert(StoredConnection(connection.id, connection.kind, connection.toConfigJson(), connection.createdAt))

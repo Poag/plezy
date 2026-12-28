@@ -40,6 +40,8 @@ private struct ThemePickerContent: View {
     @State private var supporterOpen = false
     #if !os(tvOS)
     @State private var editor: CustomThemeEditorItem?
+    /// The store asked for the editor.
+    @State private var editorAsked = false
     @Environment(\.colorScheme) private var colorScheme
     #endif
 
@@ -69,11 +71,7 @@ private struct ThemePickerContent: View {
                     #if os(tvOS)
                     app.navigator.navigate(route: RouteSettingsPage(page: .customTheme, arg: nil))
                     #else
-                    editor = CustomThemeEditorItem(model: .owned(
-                        create: { app.session.settings.customThemeEditor(systemDark: colorScheme == .dark) },
-                        flow: { $0.state },
-                        release: { $0.release() }
-                    ))
+                    editorAsked = true
                     #endif
                 case .openSupporter:
                     supporterOpen = true
@@ -87,6 +85,16 @@ private struct ThemePickerContent: View {
             }
         }
         #if !os(tvOS)
+        // Made here rather than as the store asks: the task that hears it keeps the colour scheme the picker opened in.
+        .onChange(of: editorAsked) { _, asked in
+            guard asked else { return }
+            editorAsked = false
+            editor = CustomThemeEditorItem(model: .owned(
+                create: { app.session.settings.customThemeEditor(systemDark: colorScheme == .dark) },
+                flow: { $0.state },
+                release: { $0.release() }
+            ))
+        }
         .appSheet(item: editor, size: .fullHeightForm, onDismiss: closeEditor) { item in
             NavigationStack {
                 CustomThemeEditorForm(model: item.model, onClose: closeEditor)
@@ -263,7 +271,7 @@ struct CustomThemeEditorForm: View {
     let onClose: () -> Void
 
     @State private var discarding = false
-    @State private var toast: String?
+    @State private var toast: SettingsEventMessage?
     #if os(tvOS)
     @State private var slotOpen = false
     #else
@@ -349,17 +357,18 @@ struct CustomThemeEditorForm: View {
                 : nil,
             onConfirm: {
                 discarding = false
+                store.reset()
                 onClose()
             },
             onCancel: { discarding = false }
         )
-        .toast(toast, id: "settings.toast") { toast = nil }
+        .toast(toast?.text, id: "settings.toast", isError: toast?.error == true) { toast = nil }
         .onChange(of: state.saved) { _, saved in
             if saved { onClose() }
         }
         .task { await model.state.observe() }
         .task {
-            for await message in store.messages { toast = message.text }
+            for await message in store.messages { toast = message }
         }
     }
 
@@ -467,10 +476,7 @@ private struct CustomThemeSlotPanel: View {
                 HsvValues(
                     hsv: Binding(
                         get: {
-                            SettingsHsv(
-                                hue: Double(state.hue), saturation: Double(state.saturation),
-                                brightness: Double(state.brightness), opacity: Double(state.opacity)
-                            )
+                            SettingsHsv(Hsv(hue: state.hue, saturation: state.saturation, value: state.brightness, alpha: state.opacity))
                         },
                         set: {
                             store.setHsv(

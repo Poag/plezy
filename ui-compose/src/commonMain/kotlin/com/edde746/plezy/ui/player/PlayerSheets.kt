@@ -8,11 +8,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -29,6 +31,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,16 +48,13 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.edde746.plezy.input.PlayerCommand
 import com.edde746.plezy.presentation.player.ChapterItem
 import com.edde746.plezy.presentation.player.FileInfoState
 import com.edde746.plezy.presentation.player.OptionChoice
 import com.edde746.plezy.presentation.player.PlayerOption
-import com.edde746.plezy.presentation.player.PlayerUiState
 import com.edde746.plezy.presentation.player.QueueItem
 import com.edde746.plezy.presentation.player.SleepTimerBanner
 import com.edde746.plezy.presentation.player.SubtitleSearchState
@@ -63,7 +63,7 @@ import com.edde746.plezy.strings.T
 import com.edde746.plezy.ui.components.ButtonStyle
 import com.edde746.plezy.ui.components.PlezyButton
 import com.edde746.plezy.ui.components.PlezyChip
-import com.edde746.plezy.ui.components.PlezySurface
+import com.edde746.plezy.ui.components.SheetOption
 import com.edde746.plezy.ui.icons.PlezyIcons
 import com.edde746.plezy.ui.image.RemoteImage
 import com.edde746.plezy.ui.music.EqualizerIcon
@@ -75,65 +75,8 @@ import dev.edde746.focus.remoteLeavesField
 import com.edde746.plezy.ui.probe.layoutProbe
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
 import com.edde746.plezy.ui.theme.PlezyColors
-import com.edde746.plezy.ui.theme.contentDirection
 import androidx.compose.foundation.border
 import kotlin.math.roundToInt
-
-/** Disabled rows (a quality the server can't reach) draw their content at this alpha. */
-private const val DisabledAlpha = 0.38f
-
-/**
- * One row of a player page: [leading] (a thumbnail), [label] (bold where it is the [current] one) over [detail], then
- * [trailing] (a check where [selected], by default). A disabled row draws at 38 %.
- */
-@Composable
-internal fun SheetRow(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    detail: String? = null,
-    selected: Boolean = false,
-    enabled: Boolean = true,
-    current: Boolean = false,
-    contentLabel: Boolean = false,
-    leading: (@Composable () -> Unit)? = null,
-    trailing: (@Composable () -> Unit)? = if (selected) ({ Icon(PlezyIcons.Check, contentDescription = null, Modifier.size(20.dp)) }) else null,
-) {
-    val content = MaterialTheme.colorScheme.onSurface
-    PlezySurface(
-        onClick = onClick,
-        modifier = modifier.fillMaxWidth().heightIn(min = LocalPlezyDimens.current.controlHeight),
-        shape = MaterialTheme.shapes.medium,
-        color = Color.Transparent,
-        contentColor = if (enabled) content else content.copy(alpha = DisabledAlpha),
-        enabled = enabled,
-        selected = selected,
-        contentAlignment = Alignment.CenterStart,
-        grows = false,
-    ) {
-        Row(
-            Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            leading?.invoke()
-            Column(Modifier.weight(1f)) {
-                val base = MaterialTheme.typography.bodyLarge.let { if (current) it.copy(fontWeight = FontWeight.SemiBold) else it }
-                Text(label, style = if (contentLabel) base.contentDirection() else base, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (detail != null) {
-                    Text(
-                        detail,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = PlezyColors.MutedContent,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            trailing?.invoke()
-        }
-    }
-}
 
 /** A section's heading in a one-list page (the versions above the qualities): muted, small. */
 @Composable
@@ -192,14 +135,13 @@ internal fun VersionsPage(menu: VersionsMenu?, initial: FocusRequester, onComman
 private fun ChoiceRows(section: String, choices: List<OptionChoice>, focus: Boolean, initial: FocusRequester, onCommand: (PlayerCommand) -> Unit) {
     val focused = choices.indexOfFirst { it.selected }.coerceAtLeast(0)
     choices.forEachIndexed { index, choice ->
-        SheetRow(
+        SheetOption(
             choice.label,
             onClick = { onCommand(choice.command) },
             modifier = Modifier.layoutProbe("player.versions.$section.$index")
                 .then(if (focus && index == focused) Modifier.focusRequester(initial) else Modifier),
             detail = choice.detail,
             selected = choice.selected,
-            enabled = choice.enabled,
             contentLabel = section == "version",
         )
     }
@@ -241,7 +183,37 @@ private fun Thumbnail(url: String?, kind: PlaceholderKind, nowPlaying: Boolean, 
 }
 
 /**
- * The entries of a long list, scrolling, then [footer] (a track list's More subtitles, search and delay) after them,
+ * The chapters' or the queue's entries, scrolling: hundreds of them, so only the rows in view are composed. The
+ * [current] one is brought to about the middle, the list starting on a whole row, as [CentredList] does; as it changes,
+ * only where the one before was in view: a viewer who scrolled away stays there.
+ */
+@Composable
+private fun LongList(count: Int, current: Int, modifier: Modifier, row: @Composable (index: Int) -> Unit) {
+    // Starts at the current row, which takes focus as the page opens.
+    val list = rememberLazyListState(initialFirstVisibleItemIndex = current)
+    val followed = remember { intArrayOf(current) }
+    LaunchedEffect(current, count) {
+        val before = followed[0]
+        followed[0] = current
+        val shown = list.layoutInfo.visibleItemsInfo
+        if (shown.isNotEmpty() && shown.none { it.index == before }) return@LaunchedEffect
+        // The rows are laid out by the next frame.
+        withFrameNanos { }
+        list.scrollToItem(current)
+        fun placed() = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == current }
+        val above = (list.layoutInfo.viewportSize.height - (placed() ?: return@LaunchedEffect).size) / 2
+        list.scrollToItem(current, -above)
+        // How far short of the middle the list's end stopped it, 0 away from the end.
+        val short = (placed() ?: return@LaunchedEffect).offset - above
+        list.layoutInfo.visibleItemsInfo.lastOrNull { it.offset <= short }?.let { list.scrollToItem(it.index) }
+    }
+    LazyColumn(modifier, list, contentPadding = PaddingValues(vertical = LocalPlezyDimens.current.focusReach)) {
+        items(count) { row(it) }
+    }
+}
+
+/**
+ * The entries of a list, scrolling, then [footer] (a track list's search and delay) after them,
  * with the [current] one brought to about the middle of the list as it opens (or [current] changes), so what comes
  * before and after it shows around it, whether or not it takes focus (a touch screen focuses nothing). The list then
  * starts on a whole row, never on the second half of one (a detail line under the header without its title). Nothing
@@ -253,7 +225,7 @@ internal fun CentredList(
     count: Int,
     current: Int,
     modifier: Modifier,
-    footer: @Composable () -> Unit = {},
+    footer: @Composable () -> Unit,
     row: @Composable (index: Int, Modifier) -> Unit,
 ) {
     val scroll = rememberScrollState()
@@ -292,20 +264,19 @@ internal fun CentredList(
 internal fun ChapterList(chapters: List<ChapterItem>, playing: Boolean, initial: FocusRequester, onCommand: (PlayerCommand) -> Unit, modifier: Modifier) {
     if (chapters.isEmpty()) return SheetMessage(T.videoControls.noChaptersAvailable, modifier)
     val current = chapters.indexOfFirst { it.current }.coerceAtLeast(0)
-    CentredList(chapters.size, current, modifier) { index, rowModifier ->
+    LongList(chapters.size, current, modifier) { index ->
         val chapter = chapters[index]
         val command = chapter.command
-        SheetRow(
+        SheetOption(
             chapter.title,
             onClick = { command?.let(onCommand) },
-            modifier = rowModifier.menuItem(index, index == current, initial),
+            modifier = Modifier.menuItem(index, index == current, initial),
             detail = chapter.start,
-            selected = chapter.current,
+            choice = false,
             enabled = command != null,
             current = chapter.current,
             contentLabel = true,
             leading = { Thumbnail(chapter.imageUrl, PlaceholderKind.MOVIE, nowPlaying = chapter.current, playing = playing) },
-            trailing = null,
         )
     }
 }
@@ -319,18 +290,17 @@ internal fun ChapterList(chapters: List<ChapterItem>, playing: Boolean, initial:
 internal fun QueueList(queue: List<QueueItem>, playing: Boolean, initial: FocusRequester, onCommand: (PlayerCommand) -> Unit, modifier: Modifier) {
     if (queue.isEmpty()) return SheetMessage(T.videoControls.noQueueItems, modifier)
     val current = queue.indexOfFirst { it.current }.coerceAtLeast(0)
-    CentredList(queue.size, current, modifier) { index, rowModifier ->
+    LongList(queue.size, current, modifier) { index ->
         val item = queue[index]
-        SheetRow(
+        SheetOption(
             item.title,
             onClick = { onCommand(PlayerCommand.PlayQueueItem(item.key)) },
-            modifier = rowModifier.menuItem(index, index == current, initial),
+            modifier = Modifier.menuItem(index, index == current, initial),
             detail = item.subtitle,
-            selected = item.current,
+            choice = false,
             current = item.current,
             contentLabel = true,
             leading = { Thumbnail(item.imageUrl, PlaceholderKind.EPISODE, nowPlaying = item.current, playing = playing, blurred = item.spoiler) },
-            trailing = null,
         )
     }
 }
@@ -360,7 +330,7 @@ internal fun SleepTimerPage(option: PlayerOption?, banner: SleepTimerBanner?, in
     MenuList(modifier) {
         banner?.let { SleepTimerActive(it, initial, onCommand) }
         choices.forEachIndexed { index, choice ->
-            SheetRow(
+            SheetOption(
                 choice.label,
                 onClick = { onCommand(choice.command) },
                 modifier = Modifier.menuItem(index, banner == null && index == focused, initial),
@@ -423,7 +393,7 @@ internal fun FileInfoSheet(info: FileInfoState?, initial: FocusRequester, modifi
 internal fun SubtitleSearchSheet(search: SubtitleSearchState?, initial: FocusRequester, onCommand: (PlayerCommand) -> Unit, modifier: Modifier) {
     search ?: return
     var picking by remember { mutableStateOf(false) }
-    val query = rememberTextFieldState(search.title)
+    val query = key(search.item) { rememberTextFieldState(search.title) }
     val keyboard = rememberKeyboardOnSelect()
     fun searchTitle(now: Boolean) = onCommand(PlayerCommand.SearchSubtitles(search.languageCode, query.text.toString().ifBlank { null }, now = now))
     OnTextChange(query) { searchTitle(now = false) }
@@ -436,7 +406,7 @@ internal fun SubtitleSearchSheet(search: SubtitleSearchState?, initial: FocusReq
         ) { picking = !picking }
         if (picking) {
             search.languages.forEachIndexed { index, choice ->
-                SheetRow(
+                SheetOption(
                     choice.label,
                     onClick = {
                         picking = false
@@ -463,14 +433,15 @@ internal fun SubtitleSearchSheet(search: SubtitleSearchState?, initial: FocusReq
             search.searching -> SheetSpinner()
             else -> search.results.forEachIndexed { index, result ->
                 val downloading = search.downloading == result.key
-                SheetRow(
+                SheetOption(
                     result.label,
                     onClick = { onCommand(result.command) },
                     modifier = Modifier.layoutProbe("player.search.result.$index"),
                     detail = result.detail,
+                    choice = false,
                     enabled = search.downloading == null,
                     contentLabel = true,
-                    trailing = if (downloading) {
+                    badge = if (downloading) {
                         { LoadingIndicator(Modifier.size(20.dp)) }
                     } else {
                         { Icon(PlezyIcons.Download, contentDescription = null, Modifier.size(20.dp)) }

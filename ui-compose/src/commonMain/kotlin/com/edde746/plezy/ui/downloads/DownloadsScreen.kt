@@ -38,9 +38,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +62,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.edde746.plezy.format.formatTimecode
 import com.edde746.plezy.image.Artwork
 import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.model.MediaFilter
@@ -78,6 +76,7 @@ import com.edde746.plezy.presentation.downloads.DownloadRowAction
 import com.edde746.plezy.presentation.downloads.DownloadTreeNode
 import com.edde746.plezy.presentation.downloads.DownloadsContent
 import com.edde746.plezy.presentation.downloads.DownloadsGrouping
+import com.edde746.plezy.presentation.downloads.DownloadsLibrarySection
 import com.edde746.plezy.presentation.downloads.DownloadsOptionsState
 import com.edde746.plezy.presentation.downloads.DownloadsTabOptions
 import com.edde746.plezy.presentation.downloads.DownloadsStore
@@ -199,7 +198,7 @@ fun DownloadsScreen(
             messageShown = store::messageShown,
         )
     }
-    DownloadsContentView(state, store::card, store::artworkOf, { tab -> store.options[tab] }, actions, modifier)
+    DownloadsContentView(state, store::card, { tab -> store.options[tab] }, actions, modifier)
 }
 
 /**
@@ -215,7 +214,6 @@ fun DownloadsScreen(
 fun DownloadsContentView(
     state: DownloadsUiState,
     card: (MediaItem) -> MediaCardUi,
-    artworkOf: (MediaItem) -> String?,
     optionsOf: (DownloadsTab) -> DownloadsTabOptions?,
     actions: DownloadsScreenActions,
     modifier: Modifier = Modifier,
@@ -233,21 +231,6 @@ fun DownloadsContentView(
         val key = tabFocusKey(tab)
         if (memory.focus(key)) memory.focus(key)
     }
-    // The bar control that opened the options gets focus back once they close (after the screen's own restore, which
-    // would put it on the selected tab).
-    var opener by remember { mutableStateOf<String?>(null) }
-    var refocus by remember { mutableStateOf<String?>(null) }
-    val inputMode = LocalInputModeManager.current
-    LaunchedEffect(refocus) {
-        val key = refocus ?: return@LaunchedEffect
-        repeat(3) { withFrameNanos { } }
-        if (inputMode.inputMode == InputMode.Keyboard) memory.focus(key)
-        refocus = null
-    }
-    val open = { page: OptionsPage ->
-        opener = memory.focusedKey
-        optionsPage = page
-    }
     Box(modifier.fillMaxSize()) {
         HeaderScaffold(
             filters = { padding, measuring ->
@@ -255,7 +238,7 @@ fun DownloadsContentView(
                     if (tabState != null) {
                         val tabOptions = optionsOf(tabState.tab)
                         val choices = OptionsChoices(tabOptions?.sortOptions.orEmpty(), tabOptions?.filterDefinitions.orEmpty(), state.libraryFilterValues)
-                        OptionChips(tabState.tab, tabState.options, sorts, choices, memory, measuring, actions) { open(OptionsPage.FILTERS) }
+                        OptionChips(tabState.tab, tabState.options, sorts, choices, memory, measuring, actions) { optionsPage = OptionsPage.FILTERS }
                     }
                 }
             },
@@ -272,7 +255,7 @@ fun DownloadsContentView(
                         PlezyChip(
                             "",
                             selected = tabState.options.hasActiveFilters,
-                            onClick = { open(OptionsPage.ROOT) },
+                            onClick = { optionsPage = OptionsPage.ROOT },
                             leadingIcon = PlezyIcons.Tune,
                             dropdown = true,
                             modifier = Modifier.semantics { contentDescription = state.optionsLabel }.barControl(memory, "options"),
@@ -288,9 +271,9 @@ fun DownloadsContentView(
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     if (tabState == null) {
-                        DownloadTreeView(state.tree, actions.toggle, actions.open, actions.rowAction)
+                        DownloadTreeView(state.tree, actions.toggle, actions.open, actions.rowAction, memory)
                     } else {
-                        TabContent(tabState.tab, tabState.content, card, artworkOf, actions)
+                        TabContent(tabState.tab, tabState.content, card, actions)
                     }
                 }
             }
@@ -306,10 +289,7 @@ fun DownloadsContentView(
             OptionsChoices(tabOptions?.sortOptions.orEmpty(), tabOptions?.filterDefinitions.orEmpty(), state.libraryFilterValues),
             start,
             actions,
-        ) {
-            optionsPage = null
-            refocus = opener
-        }
+        ) { optionsPage = null }
     }
 }
 
@@ -422,7 +402,7 @@ private fun FiltersMenu(tab: DownloadsTab, options: DownloadsOptionsState, choic
     Column(Modifier.width(380.dp).heightIn(max = 560.dp).verticalScroll(rememberScrollState())) {
         Row(Modifier.fillMaxWidth().padding(start = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (library != null) {
-                PlezyIconButton(PlezyIcons.ArrowBack, T.nav.back, { libraryPage = false }, Modifier.layoutProbe("downloads.filters.back"), style = IconButtonStyle.PLAIN)
+                PlezyIconButton(PlezyIcons.ArrowBack, T.common.back, { libraryPage = false }, Modifier.layoutProbe("downloads.filters.back"), style = IconButtonStyle.PLAIN)
             } else {
                 androidx.compose.material3.Icon(PlezyIcons.FilterAlt, contentDescription = null, Modifier.padding(horizontal = 12.dp).size(20.dp))
             }
@@ -486,7 +466,7 @@ private fun OptionsSheet(
         header = if (pageHeader) {
             {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    PlezyIconButton(PlezyIcons.ArrowBack, T.nav.back, { back?.let { page = it } }, style = IconButtonStyle.PLAIN)
+                    PlezyIconButton(PlezyIcons.ArrowBack, T.common.back, { back?.let { page = it } }, style = IconButtonStyle.PLAIN)
                     Text(title, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -660,7 +640,7 @@ private fun BackgroundBanner(text: String, actionLabel: String, blocked: Boolean
 }
 
 @Composable
-private fun TabContent(tab: DownloadsTab, content: DownloadsContent, card: (MediaItem) -> MediaCardUi, artworkOf: (MediaItem) -> String?, actions: DownloadsScreenActions) {
+private fun TabContent(tab: DownloadsTab, content: DownloadsContent, card: (MediaItem) -> MediaCardUi, actions: DownloadsScreenActions) {
     val side = sidePadding()
     val padding = PaddingValues(start = side, end = side, top = 4.dp, bottom = 24.dp)
     when (content) {
@@ -672,21 +652,11 @@ private fun TabContent(tab: DownloadsTab, content: DownloadsContent, card: (Medi
             action = content.actionLabel?.let { label -> { PlezyButton(label, onClick = { actions.resetFilters(tab) }) } },
         )
         is DownloadsContent.Grid -> DownloadsGrid(content.items, card, actions, padding)
-        is DownloadsContent.Sections -> DownloadsGrid(emptyList(), card, actions, padding) {
-            content.sections.forEach { section ->
-                item(key = "section.${section.key}", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(Modifier.padding(top = 12.dp, bottom = 4.dp)) {
-                        Text(section.title, style = MaterialTheme.typography.titleMedium)
-                        section.subtitle?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted) }
-                    }
-                }
-                section.items.forEach { item -> cardItem(item, card, actions, section.key) }
-            }
-        }
+        is DownloadsContent.Sections -> DownloadsGrid(emptyList(), card, actions, padding, content.sections)
         is DownloadsContent.Albums -> LazyColumn(Modifier.fillMaxSize().layoutProbe("downloads.items", reportsFocus = false), rememberHeaderListState(), contentPadding = padding) {
             items(content.rows, key = { row -> if (row is MusicRow.Album) "album.${row.album.globalKey}" else (row as MusicRow.Track).item.globalKey }) { row ->
                 when (row) {
-                    is MusicRow.Album -> AlbumHeader(row.album, row.artworkPath ?: artworkOf(row.album), actions)
+                    is MusicRow.Album -> AlbumHeader(row.album, row.artworkPath, actions)
                     is MusicRow.Track -> TrackRow(row.item, { actions.playTracks(row.tracks, row.index, true) })
                 }
             }
@@ -701,7 +671,7 @@ private fun TabContent(tab: DownloadsTab, content: DownloadsContent, card: (Medi
 
 /**
  * Titles as the grid (or the list, per the view setting), its cells sized for the first card's shape (an episode's
- * 16:9 still, else a poster); [extra] adds section headers and their cards.
+ * 16:9 still, else a poster); [sections] each under its title.
  */
 @Composable
 private fun DownloadsGrid(
@@ -709,13 +679,18 @@ private fun DownloadsGrid(
     card: (MediaItem) -> MediaCardUi,
     actions: DownloadsScreenActions,
     padding: PaddingValues,
-    extra: (LazyGridScope.() -> Unit)? = null,
+    sections: List<DownloadsLibrarySection> = emptyList(),
 ) {
     val appearance = LocalAppearance.current
-    if (appearance.viewMode == ViewMode.LIST && extra == null) {
+    if (appearance.viewMode == ViewMode.LIST) {
+        val row: @Composable (MediaItem) -> Unit = { item ->
+            MediaRow(card(item), onClick = { actions.open(item) }, modifier = Modifier.layoutProbe("downloads.item.${item.globalKey}"), density = appearance.libraryDensity)
+        }
         LazyColumn(Modifier.fillMaxSize().layoutProbe("downloads.items", reportsFocus = false), rememberHeaderListState(), contentPadding = padding) {
-            items(items, key = { it.globalKey }) { item ->
-                MediaRow(card(item), onClick = { actions.open(item) }, modifier = Modifier.layoutProbe("downloads.item.${item.globalKey}"), density = appearance.libraryDensity)
+            items(items, key = { it.globalKey }) { row(it) }
+            sections.forEach { section ->
+                item(key = "section.${section.key}") { SectionHeader(section) }
+                items(section.items, key = { "${section.key}/${it.globalKey}" }) { row(it) }
             }
         }
         return
@@ -729,7 +704,18 @@ private fun DownloadsGrid(
         modifier = Modifier.fillMaxSize().layoutProbe("downloads.items", reportsFocus = false),
     ) {
         items.forEach { item -> cardItem(item, card, actions) }
-        extra?.invoke(this)
+        sections.forEach { section ->
+            item(key = "section.${section.key}", span = { GridItemSpan(maxLineSpan) }) { SectionHeader(section) }
+            section.items.forEach { item -> cardItem(item, card, actions, section.key) }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(section: DownloadsLibrarySection) {
+    Column(Modifier.padding(top = 12.dp, bottom = 4.dp)) {
+        Text(section.title, style = MaterialTheme.typography.titleMedium)
+        section.subtitle?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted) }
     }
 }
 
@@ -791,8 +777,9 @@ private fun AlbumHeader(album: MediaItem, artworkPath: String?, actions: Downloa
 }
 
 /**
- * A downloaded track: its number, its title over its artist (and album), its length. At a large font scale it stays
- * one row, its texts wrapping whole.
+ * A downloaded track: its number, its title over its artist, its length. With [showAlbum] (the flat list) its album
+ * follows the artist, and the number, which counts within the album, stays out. At a large font scale it stays one row,
+ * its texts wrapping whole.
  */
 @Composable
 private fun TrackRow(track: MediaItem, onClick: () -> Unit, showAlbum: Boolean = false) {
@@ -805,20 +792,15 @@ private fun TrackRow(track: MediaItem, onClick: () -> Unit, showAlbum: Boolean =
     ) {
         val lines = if (largeFontScale()) Int.MAX_VALUE else 1
         Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text(track.trackNumber?.toString().orEmpty(), style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted, maxLines = 1, modifier = Modifier.widthIn(min = 24.dp))
+            Text(track.trackNumber?.toString().takeUnless { showAlbum }.orEmpty(), style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted, maxLines = 1, modifier = Modifier.widthIn(min = 24.dp))
             Column(Modifier.weight(1f)) {
                 Text(track.displayTitle, style = MaterialTheme.typography.bodyMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
                 val detail = if (showAlbum) listOfNotNull(track.trackArtistTitle, track.albumTitle).joinToString(" · ") else track.trackArtistTitle
                 detail?.takeIf { it.isNotEmpty() }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted, maxLines = lines) }
             }
-            track.durationMs?.let { Text(formatDuration(it), style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted) }
+            track.durationMs?.let { Text(formatTimecode(it / 1000.0), style = MaterialTheme.typography.bodySmall, color = PlezyColors.TextMuted) }
         }
     }
-}
-
-private fun formatDuration(ms: Long): String {
-    val seconds = ms / 1000
-    return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
 }
 
 @Composable

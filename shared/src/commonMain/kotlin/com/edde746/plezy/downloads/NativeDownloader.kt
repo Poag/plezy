@@ -85,11 +85,15 @@ sealed interface TaskException {
     data class HttpResponse(val httpResponseCode: Int, override val description: String) : TaskException
 }
 
-/** A task's status changed. [exception] is set for [TaskStatus.FAILED]. */
+/**
+ * A task's status changed. [exception] is set for [TaskStatus.FAILED]. [waitingForServer]: an [TaskStatus.ENQUEUED]
+ * task that doesn't start until its server answers ([NativeDownloader.retryUnreachable]).
+ */
 data class TaskStatusUpdate(
     val task: DownloadTask,
     val status: TaskStatus,
     val exception: TaskException? = null,
+    val waitingForServer: Boolean = false,
 )
 
 /**
@@ -175,8 +179,8 @@ interface NativeDownloader {
     /** Resumes a paused task where it stopped; false when it can't. */
     suspend fun resume(task: DownloadTask): Boolean
 
-    /** Cancels every task and deletes every record and partial file; returns how many tasks it cancelled. */
-    suspend fun reset(): Int
+    /** The tasks waiting for their server try again now. */
+    suspend fun retryUnreachable()
 
     /** Deletes temporary files no task owns; returns how many. */
     suspend fun cleanUpOrphanedTempFiles(): Int

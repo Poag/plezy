@@ -3,6 +3,7 @@ package com.edde746.plezy.presentation.ratings
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaItem
+import com.edde746.plezy.presentation.trackers.TrackerServicesStore
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.strings.T
 import com.edde746.plezy.trackers.ItemRatings
@@ -23,6 +24,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.roundToInt
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.SupervisorJob
 
 /** A row of the rating sheet. */
 sealed interface RatingRowKey {
@@ -76,9 +78,13 @@ data class RatingSheetUiState(
  * The rating sheet of one media item ("Rate" in its menu). Its rows are fixed when it opens: a tracker that can't rate
  * the item keeps its row and says so. The trackers' scores load at once, in parallel, after the item's ids resolve.
  *
+ * A row whose score couldn't be read shows none, which says nothing about the account's: until it is read or the user
+ * picks a score, [step] and [submit] only read it again.
+ *
  * A change ([change], [step]) saves after [AUTO_SAVE_DELAY] without another; [submit] saves now. A score of 0 removes
- * the rating. Saves still pending when the sheet closes ([release]) go out in [appScope]; one that fails says "Couldn't
- * update rating" over the app ([notifyError]), and the item's screens keep the rating they had.
+ * the rating. Saves run in [appScope]: one waiting or on its way when the sheet closes ([release]) still goes out; one
+ * that fails then says "Couldn't update rating" over the app ([notifyError]), and the item's screens keep the rating
+ * they had.
  * [onServerRatingChanged] (0–10, 0 for none) and [onServerFavoriteChanged] tell the item's screens to refresh it.
  * Main thread only.
  */
@@ -94,13 +100,20 @@ class RatingSheetStore internal constructor(
     private val scope = appScope.childScope()
     private val accounts: Map<TrackerService, RatingAccount> = ratings.accounts.associateBy { it.service }
     private val autoSaves = mutableMapOf<RatingRowKey, Job>()
+    private var released = false
+
+    /** The trackers whose score couldn't be read. */
+    private val unread = mutableSetOf<TrackerService>()
+
+    /** The saves under way, in [appScope]. */
+    private val saves = SupervisorJob(appScope.coroutineContext[Job])
 
     private val mutableState = MutableStateFlow(initialState())
 
     val state: StateFlow<RatingSheetUiState> = mutableState.asStateFlow()
 
     init {
-        if (accounts.isNotEmpty()) scope.launch { loadScores() }
+        if (accounts.isNotEmpty()) scope.launch { loadScores(accounts.values) }
     }
 
     /** The value of [key]'s control changed (a drag, a key press): saved after [AUTO_SAVE_DELAY] without another. */
@@ -110,12 +123,13 @@ class RatingSheetStore internal constructor(
         autoSaves[key] = scope.launch {
             delay(AUTO_SAVE_DELAY)
             autoSaves.remove(key)
-            save(key)
+            launchSave(key)
         }
     }
 
     /** Left (−1) or right (+1) on [key]'s row: a favorite row unsets or sets the favorite. */
     fun step(key: RatingRowKey, delta: Int) {
+        if (readAgain(key)) return
         val current = when (key) {
             RatingRowKey.Server -> mutableState.value.server?.let { if (it.favoriteOnly) (if (it.favorite) 1 else 0) else it.value }
             is RatingRowKey.Tracker -> row(key.service)?.value
@@ -129,50 +143,45 @@ class RatingSheetStore internal constructor(
      */
     fun submit(key: RatingRowKey, value: Int? = null) {
         if (loading(key)) return
+        if ((value ?: 0) == 0 && readAgain(key)) return
         val server = mutableState.value.server
         val next = value ?: if (key == RatingRowKey.Server && server?.favoriteOnly == true) (if (server.favorite) 0 else 1) else null
         if (next != null) update(key, next)
         autoSaves.remove(key)?.cancel()
-        scope.launch { save(key) }
+        launchSave(key)
     }
 
     fun messageShown() {
         mutableState.value = mutableState.value.copy(message = null)
     }
 
-    /** The sheet closed: changes still waiting to save are saved anyway; a failure is told over the app. */
+    /** The sheet closed: changes still waiting to save are saved now; a failure is told over the app. */
     fun release() {
-        val pending = autoSaves.keys.toList()
-        autoSaves.values.forEach { it.cancel() }
-        autoSaves.clear()
+        released = true
         scope.cancel()
-        val state = mutableState.value
-        for (key in pending) {
-            appScope.launch {
-                try {
-                    when (key) {
-                        RatingRowKey.Server -> state.server?.let { saveServer(it) }
-                        is RatingRowKey.Tracker -> {
-                            val account = accounts[key.service] ?: return@launch
-                            val target = ratings.target() ?: return@launch
-                            ratings.rate(account, target, row(state, key.service)?.value ?: 0)
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: TrackerException.Unsupported) {
-                    Log.d(TAG) { "rating not available after the sheet closed: ${e.message}" }
-                } catch (e: Exception) {
-                    Log.w(TAG, e) { "rating not saved after the sheet closed" }
-                    notifyError(T.errors.failedToRate)
-                }
-            }
-        }
+        for (key in autoSaves.keys) launchSave(key)
+        saves.complete()
+        autoSaves.clear()
         ratings.close()
     }
 
-    private suspend fun loadScores() {
-        val services = accounts.keys
+    /** Once every save of the [release]d sheet has ended. */
+    suspend fun awaitSaves() = saves.join()
+
+    private fun launchSave(key: RatingRowKey) {
+        appScope.launch(saves) { save(key) }
+    }
+
+    /** Reads [key]'s score again when it couldn't be read; `false` when it was. */
+    private fun readAgain(key: RatingRowKey): Boolean {
+        if (key !is RatingRowKey.Tracker || !unread.remove(key.service)) return false
+        setLoading(key, loading = true, status = null)
+        scope.launch { loadScores(listOfNotNull(accounts[key.service])) }
+        return true
+    }
+
+    private suspend fun loadScores(accounts: Collection<RatingAccount>) {
+        val services = accounts.map { it.service }.toSet()
         val target = try {
             ratings.target()
         } catch (e: CancellationException) {
@@ -180,6 +189,7 @@ class RatingSheetStore internal constructor(
         } catch (e: Exception) {
             // The server or the anime mapping didn't answer: settle the rows, or they spin forever.
             Log.w(TAG, e) { "the item's tracker ids didn't resolve" }
+            unread += services
             setTrackers(services) { it.copy(loading = false, status = failed()) }
             return
         }
@@ -187,7 +197,7 @@ class RatingSheetStore internal constructor(
             setTrackers(services) { it.copy(loading = false, status = notAvailable()) }
             return
         }
-        for (account in accounts.values) {
+        for (account in accounts) {
             scope.launch {
                 val service = account.service
                 val status = try {
@@ -201,6 +211,7 @@ class RatingSheetStore internal constructor(
                     notAvailable()
                 } catch (e: Exception) {
                     Log.w(TAG, e) { "${service.id} rating not read" }
+                    unread += service
                     failed()
                 }
                 setTrackers(setOf(service)) { it.copy(loading = false, status = status) }
@@ -226,7 +237,7 @@ class RatingSheetStore internal constructor(
             notAvailable()
         } catch (e: Exception) {
             Log.w(TAG, e) { "rating not saved" }
-            mutableState.value = mutableState.value.copy(message = T.errors.failedToRate)
+            if (released) notifyError(T.errors.failedToRate) else mutableState.value = mutableState.value.copy(message = T.errors.failedToRate)
             failed()
         }
         setLoading(key, loading = false, status = status)
@@ -273,6 +284,7 @@ class RatingSheetStore internal constructor(
             is RatingRowKey.Tracker -> {
                 val stars = value.coerceIn(0, 10)
                 if (row(key.service)?.value == stars) return false
+                unread -= key.service
                 setTrackers(setOf(key.service)) { it.copy(value = stars, status = null) }
             }
         }
@@ -324,7 +336,7 @@ class RatingSheetStore internal constructor(
             trackers = ratings.accounts.map { account ->
                 TrackerRatingRow(
                     service = account.service,
-                    title = serviceName(account.service),
+                    title = TrackerServicesStore.name(account.service),
                     subtitle = account.username?.let(T.services::connectedAs) ?: T.trakt.connected,
                     value = 0,
                     // Read at once.
@@ -373,14 +385,5 @@ class RatingSheetStore internal constructor(
         private fun notAvailable() = RatingRowStatus(T.rateSheet.notAvailable, isError = true)
 
         private fun failed() = RatingRowStatus(T.errors.failedToRate, isError = true)
-
-        private fun serviceName(service: TrackerService): String = when (service) {
-            TrackerService.TRAKT -> T.trakt.title
-            TrackerService.SIMKL -> T.services.names.simkl
-            TrackerService.MDBLIST -> T.services.names.mdblist
-            TrackerService.MYANIMELIST -> T.services.names.mal
-            TrackerService.ANILIST -> T.services.names.anilist
-            else -> service.id
-        }
     }
 }

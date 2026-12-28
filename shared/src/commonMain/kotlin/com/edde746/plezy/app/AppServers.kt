@@ -16,7 +16,9 @@ import com.edde746.plezy.jellyfin.VideoCodecSupport
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.model.MediaBrowserDialect
+import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.plex.PlexServer
+import com.edde746.plezy.playback.report.OfflineProgressQueue
 import com.edde746.plezy.playback.output.VideoCapabilities
 import com.edde746.plezy.playback.source.CachedPlaybackMetadata
 import com.edde746.plezy.playback.output.VideoCodec
@@ -29,7 +31,8 @@ import com.edde746.plezy.profiles.ProfileIdentity
 import com.edde746.plezy.profiles.Profile
 import com.edde746.plezy.profiles.ProfileServices
 import com.edde746.plezy.profiles.mediaBrowser
-import com.edde746.plezy.profiles.stored
+import com.edde746.plezy.profiles.plexAccount
+import com.edde746.plezy.profiles.updateMediaBrowser
 import com.edde746.plezy.servers.childScope
 import com.edde746.plezy.servers.ConnectivityProbe
 import com.edde746.plezy.servers.DataAggregationService
@@ -42,6 +45,7 @@ import com.edde746.plezy.servers.DeletionNotifier
 import com.edde746.plezy.servers.LibraryRefreshNotifier
 import com.edde746.plezy.servers.HiddenLibrariesStore
 import com.edde746.plezy.servers.LibrariesFetcher
+import com.edde746.plezy.servers.LibrariesLoadState
 import com.edde746.plezy.servers.LibrariesStore
 import com.edde746.plezy.servers.LibraryContentNotifier
 import com.edde746.plezy.servers.LibraryEventService
@@ -93,7 +97,7 @@ import kotlin.time.Duration
  * changes reach the manager through [AppGraph.network]; the interface language reaches the Plex clients' metadata.
  *
  * @param downloads what offline watch state reads of the downloads.
- * @param trackers where watched marks are mirrored to (Trakt, MyAnimeList, …): the active profile's trackers.
+ * @param trackerMarks where watched marks are mirrored to (Trakt, MyAnimeList, …): the active profile's trackers.
  * @param profileTrackers each profile's own trackers, for the offline watch sync's work that outlives a profile switch.
  * @param startupProfile / [settleStartupProfile] the profile a launch link names, which the profiles' start activates
  *   ([ProfileServices.start]).
@@ -102,7 +106,7 @@ class AppServers internal constructor(
     private val graph: AppGraph,
     platform: AppPlatform,
     downloads: OfflineWatchDownloads,
-    trackers: TrackerWatchMarks,
+    internal val trackerMarks: TrackerWatchMarks,
     profileTrackers: ProfileTrackerWatchMarks,
     private val startupProfile: (List<Profile>) -> Profile? = { null },
     private val settleStartupProfile: (applied: Boolean) -> Unit = {},
@@ -139,7 +143,7 @@ class AppServers internal constructor(
     /** What the Plex clients of this device's own servers run with; [handedOverPlexClient]'s records nothing. */
     private val plexEnvironment = PlexClientEnvironment(
         transcodeVideoCodecIds = { videoCodecSupport(videoCapabilities, refusedVideoCodecs.value).transcodeCodecs },
-        isVideoCodecRefused = { codec -> isRefusedVideoCodec(codec, refusedVideoCodecs.value) },
+        isVideoCodecRefused = { codec -> videoCodecSupport(videoCapabilities, refusedVideoCodecs.value).refuses(codec) },
         directPlayCoveredQuality = { directPlayCoveredQuality.value },
         onWatchedThresholdChanged = thresholds::record,
         specialsOrdering = { specialsOrdering.value },
@@ -196,6 +200,10 @@ class AppServers internal constructor(
     val hiddenLibraries: HiddenLibrariesStore
 
     val offlineWatchSync: OfflineWatchSyncService
+
+    /** Where playbacks leave the progress no server took: [offlineWatchSync]'s queue. */
+    internal val offlineProgress: OfflineProgressQueue
+
     val offlineWatch: OfflineWatchProvider
 
     /** The user's watched and unwatched marks. */
@@ -240,13 +248,14 @@ class AppServers internal constructor(
             servers = store,
             plexAuth = ::plexAuth,
             jellyfinAuth = ::jellyfinAuth,
+            connectivityChanges = connectivity.changes,
             scope = scope,
             clock = graph.clock,
         )
         offlineMode = OfflineModeStore(manager, store, connectivity, profiles.bindState.map { it.binding }, scope)
         aggregation = DataAggregationService(manager) { playbackHistory.snapshot() }
         libraryEvents = LibraryEventService(manager, libraryContent, deletions, scope)
-        hiddenLibraries = HiddenLibrariesStore(data.libraryPrefs, scope = scope)
+        hiddenLibraries = HiddenLibrariesStore(data.libraryPrefs, scope = scope, activeProfileId = { profiles.active.value?.id })
         offlineWatchSync = OfflineWatchSyncService(
             queue = data.offlineWatch,
             downloads = downloads,
@@ -255,11 +264,30 @@ class AppServers internal constructor(
             trackers = profileTrackers,
             thresholds = thresholds,
             offlineMode = offlineMode,
+            ownServers = profiles,
             scope = scope,
             minSyncInterval = if (formFactor == FormFactor.HANDHELD) Duration.ZERO else OfflineWatchSyncService.DESKTOP_MIN_SYNC_INTERVAL,
             forceSyncOnResume = formFactor == FormFactor.HANDHELD,
+            boundConnections = { profileId -> bindings.bindingsForProfile(profileId).mapTo(mutableSetOf()) { it.connectionId } },
             timeSource = graph.timeSource,
         )
+        offlineProgress = object : OfflineProgressQueue {
+            override suspend fun queueProgress(
+                serverId: ServerId,
+                itemId: String,
+                viewOffsetMs: Long,
+                durationMs: Long?,
+                watchRecorded: Boolean,
+                trackersTold: Boolean,
+            ): Boolean = offlineWatchSync.queueProgressUpdate(serverId, itemId, viewOffsetMs, durationMs, watchRecorded, trackersTold)
+
+            override fun ofPlayback(serverId: ServerId?): OfflineProgressQueue {
+                val owner = serverId?.let(offlineWatchSync::owner) ?: return this
+                return OfflineProgressQueue { server, itemId, viewOffsetMs, durationMs, watchRecorded, trackersTold ->
+                    offlineWatchSync.queueProgressUpdate(server, itemId, viewOffsetMs, durationMs, watchRecorded, trackersTold, owner)
+                }
+            }
+        }
         offlineWatch = OfflineWatchProvider(
             syncService = offlineWatchSync,
             downloads = downloads,
@@ -268,7 +296,7 @@ class AppServers internal constructor(
             specialsOrdering = { specialsOrdering.value },
             autoRemoveWatchedDownloads = { autoRemoveWatchedDownloads.value },
         )
-        watchActions = WatchActions(manager, offlineMode, offlineWatch, watchStates, trackers, scope)
+        watchActions = WatchActions(manager, offlineMode, offlineWatch, watchStates, trackerMarks, scope)
         libraries = LibrariesStore(
             preferences = data.libraryPrefs,
             scope = scope,
@@ -277,14 +305,17 @@ class AppServers internal constructor(
             isProfileBinding = { profiles.bindState.value.binding },
             serverOrder = { manager.serverOrder },
         )
-        libraries.initialize(LibrariesFetcher { aggregation.getMediaLibrariesFromAllServers(it) })
+        libraries.initialize(LibrariesFetcher(aggregation::getMediaLibrariesFromAllServers))
         start()
     }
 
     private fun start() {
         scope.launch {
             try {
-                clientIdentifier = identity.getOrCreateClientIdentifier()
+                clientIdentifier = identity.settleClientIdentifier(graph.clientIdentifierCopy) {
+                    val stored = connections.list()
+                    stored.isNotEmpty() && stored.all { (it.plexAccount()?.accountToken ?: it.mediaBrowser()?.accessToken).isNullOrEmpty() }
+                }
                 thresholds.load()
                 offlineMode.initialize()
             } finally {
@@ -311,28 +342,48 @@ class AppServers internal constructor(
             // The overlay is the active profile's, and keys a user-scoped server's marks (a Jellyfin or Emby user, a
             // Plex Home profile) by the scope its bound client signed in as: without the scopes, those marks never
             // resolve onto items.
-            combine(profiles.active.map { it?.id }.distinctUntilChanged(), manager.statusUpdates.onStart { emit(emptyMap()) }) { id, _ -> id }
+            combine(profiles.activeId, manager.statusUpdates.onStart { emit(emptyMap()) }) { id, _ -> id }
                 .collect { profileId ->
                     watchState.setActiveProfileId(profileId)
-                    watchState.setActiveClientScopesByServer(manager.serverIds.associateWith { manager.client(it)?.cacheServerId })
+                    watchState.setActiveClientScopesByServer(manager.serverIds.mapNotNull { manager.client(it) }.associate { it.serverId to it.cacheServerId })
                 }
         }
         scope.launch {
             // The first hydrated profile is the one the session starts with; each later one is a switch.
             profiles.hydrated.first { it }
-            profiles.active.map { it?.id }.distinctUntilChanged().drop(1).collect {
-                libraries.clear()
+            var first = true
+            profiles.activeId.collect {
+                if (!first) libraries.clear()
+                first = false
                 hiddenLibraries.refresh()
+            }
+        }
+        scope.launch {
+            // A settled bind leaves the profile's servers final: after a switch the list loads anew from them (loads during
+            // the bind may have asked the last profile's servers or users), and a list no online server loads settles. A
+            // bind that waits for the picker connected nothing yet.
+            var settledFor: String? = null
+            var first = true
+            profiles.bindState.collect { bind ->
+                if (bind.unsettled || bind.awaitsPick) return@collect
+                val switched = !first && bind.profileId != settledFor
+                first = false
+                settledFor = bind.profileId
+                if (switched) libraries.clear()
+                val state = libraries.loadState
+                val waiting = state == LibrariesLoadState.INITIAL || state == LibrariesLoadState.LOADING && !store.snapshot().hasConnectedServers
+                if (switched || waiting) launch { libraries.loadLibraries() }
             }
         }
         if (!graph.foreground.value) libraryEvents.suspend()
         // Subscribed before this returns: the app coming to the front right after the check above resumes the channels.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            graph.foreground.drop(1).collect { foreground ->
-                if (foreground) {
+            graph.foregroundVisit.drop(1).collect { visit ->
+                if (visit != null) {
                     libraryEvents.resume()
                     offlineWatchSync.onAppResumed()
-                    manager.probeAfterResume()
+                    // On its own: it takes seconds, and the app may leave and come back meanwhile.
+                    launch { manager.probeAfterResume() }
                 } else {
                     libraryEvents.suspend()
                 }
@@ -388,7 +439,7 @@ class AppServers internal constructor(
         identity = { connection -> jellyfinIdentity(connection.deviceId.ifEmpty { checkNotNull(clientIdentifier) }) },
         cache = cache,
         scope = scope,
-        persist = { connection -> connections.upsert(connection.stored()) },
+        persist = connections::updateMediaBrowser,
         codecs = { videoCodecSupport(videoCapabilities, refusedVideoCodecs.value) },
         specialsOrdering = { specialsOrdering.value },
         favorites = data.liveTvFavorites,
@@ -431,7 +482,7 @@ class AppServers internal constructor(
     private fun <T> Flow<T>.current(initial: T): StateFlow<T> = stateIn(scope, SharingStarted.Eagerly, initial)
 
     /**
-     * Stops everything: the profiles' work, the stores and the push channels at once; the servers' clients drain in the
+     * Stops everything: the profiles' work, the stores and the push channels at once; the servers' clients close in the
      * background. Later calls do nothing.
      */
     fun close() {
@@ -461,17 +512,10 @@ class AppServers internal constructor(
 internal fun videoCodecSupport(capabilities: VideoCapabilities, refused: List<String>): VideoCodecSupport {
     val known = capabilities.hardwareCodecs
     fun accepts(id: String, codec: VideoCodec) = id !in refused && (known.isEmpty() || codec in known)
-    return VideoCodecSupport(hevc = accepts("hevc", VideoCodec.HEVC), av1 = accepts("av1", VideoCodec.AV1))
+    return VideoCodecSupport(hevc = accepts("hevc", VideoCodec.HEVC), av1 = accepts("av1", VideoCodec.AV1), refused = refused)
 }
 
-/** Whether the user refused the source codec [codec] (a server's name for it, aliases included); H.264 never is. */
-internal fun isRefusedVideoCodec(codec: String?, refused: List<String>): Boolean = when (codec?.lowercase()) {
-    "av1" -> "av1" in refused
-    "hevc", "h265", "hev1" -> "hevc" in refused
-    else -> false
-}
-
-/** The language Plex metadata is asked in for the interface language [tag]: its language, Traditional Chinese as `zh-TW`. */
+/** The language Plex, Plex Discover and Seerr are asked in for the interface language [tag]: its language, Traditional Chinese as `zh-TW`. */
 internal fun plexLanguageCode(tag: String): String {
     val shown = Locales.resolve(tag)
     return if (shown == "zh-Hant") "zh-TW" else shown.substringBefore('-')

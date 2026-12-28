@@ -18,9 +18,13 @@ import com.edde746.plezy.strings.T
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -336,6 +340,109 @@ class DownloadManagerServiceQueueTest {
         assertNull(harness.library.getNextQueueItem())
     }
 
+    /** Deletes the download while its first subtitle is on its way; [start] gets it there. */
+    private suspend fun CoroutineScope.deleteDuringSubtitles(manager: DownloadManagerService, requestStarted: CompletableDeferred<Unit>, start: suspend () -> Unit) {
+        val log = manager.progressLog(this)
+        start()
+        requestStarted.await()
+        val video = harness.storage.ensureAbsolutePath(row()!!.video_file_path!!)
+
+        real { manager.deleteDownload(globalKey) }
+        harness.idle()
+
+        assertNull(row())
+        assertTrue(queueRows().isEmpty())
+        assertFalse(COMPLETED in log.events.map { it.status }, "nothing reports the deleted download again")
+        assertFalse(exists(harness.storage.sidecarSubtitlesDirectoryPath(video)))
+    }
+
+    @Test
+    fun `a download deleted while its subtitles download stays gone`() = runTest {
+        fixture()
+        val requestStarted = CompletableDeferred<Unit>()
+        val server = ScriptedSubtitleServer(gate = CompletableDeferred(), requestStarted = requestStarted)
+        val client = backend { DownloadResolution("https://example.test/video", externalSubtitles = twoSubtitles) }
+        seedCompleting(downloadSubtitles = true)
+        val downloader = FakeNativeDownloader()
+        val manager = harness.manager({ _, _ -> client }, downloader, http = server.client)
+        val task = downloadTask("current-task", globalKey)
+        downloader.holds(task)
+        harness.start(manager, downloader)
+
+        backgroundScope.deleteDuringSubtitles(manager, requestStarted) {
+            real { downloader.callbacks.onStatus(TaskStatusUpdate(task, TaskStatus.COMPLETE)) }
+        }
+    }
+
+    @Test
+    fun `a download deleted during its supplementary repair ends the repair for it alone`() = runTest {
+        fixture()
+        val requestStarted = CompletableDeferred<Unit>()
+        val server = ScriptedSubtitleServer(gate = CompletableDeferred(), requestStarted = requestStarted)
+        val client = backend { DownloadResolution("https://example.test/video", externalSubtitles = twoSubtitles) }
+        seedCompletedPending(downloadSubtitles = true)
+        val manager = harness.manager({ _, _ -> client }, http = server.client)
+        lateinit var repair: Deferred<Unit>
+
+        backgroundScope.deleteDuringSubtitles(manager, requestStarted) {
+            repair = async { real { manager.repairPendingSupplementaryDownloads() } }
+        }
+
+        repair.await()
+    }
+
+    @Test
+    fun `a download deleted while its completion looks its item up is never reported complete`() = runTest {
+        fixture()
+        seedCompleting(downloadSubtitles = false)
+        val downloader = FakeNativeDownloader()
+        lateinit var manager: DownloadManagerService
+        var completing = false
+        var deletion: Job? = null
+        manager = harness.manager({ _, _ ->
+            // No client for the server; the deletion runs from the lookup's next suspension on.
+            if (completing && deletion == null) deletion = harness.scope.launch { manager.deleteDownload(globalKey) }
+            null
+        }, downloader)
+        val task = downloadTask("current-task", globalKey)
+        downloader.holds(task)
+        harness.start(manager, downloader)
+        val log = manager.progressLog(backgroundScope)
+
+        completing = true
+        real { harness.report(downloader, TaskStatusUpdate(task, TaskStatus.COMPLETE)) }
+        assertNotNull(deletion).join()
+
+        assertNull(row())
+        assertTrue(queueRows().isEmpty())
+        assertFalse(COMPLETED in log.events.map { it.status })
+    }
+
+    @Test
+    fun `a download deleted while its artwork is repaired stays gone`() = runTest {
+        fixture(thumbPath = "/thumb.jpg")
+        val requestStarted = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        val http = DmsHarness.httpClient {
+            requestStarted.complete(Unit)
+            gate.await()
+            respond("artwork", HttpStatusCode.OK)
+        }
+        seedCompletedPending(downloadSubtitles = false)
+        val client = backend(::plainVideo)
+        val manager = harness.manager({ _, _ -> client }, http = http)
+        val log = manager.progressLog(backgroundScope)
+        val repair = harness.scope.launch { manager.repairMissingArtworkForDownloads() }
+        requestStarted.await()
+
+        real { manager.deleteDownload(globalKey) }
+        gate.complete(Unit)
+        repair.join()
+
+        assertNull(row())
+        assertEquals(emptyList(), log.events, "nothing reports the deleted download again")
+    }
+
     @Test
     fun `retains unresolved subtitle enrichment and settles a later authoritative empty list`() = runTest {
         fixture()
@@ -446,6 +553,42 @@ class DownloadManagerServiceQueueTest {
         // The unresolvable head is skipped, not consumed: it waits for its server.
         assertEquals("gone:stale-1", queueRows().single().media_global_key)
         assertEquals(QUEUED.code, row("gone:stale-1")?.status)
+    }
+
+    @Test
+    fun `a server that connects gives the queue a fresh start after its failures`() = runTest {
+        fixture()
+        val keys = (1..4).map { "srv:movie-$it" }
+        keys.forEach { seedQueued(it) }
+        val client = backend { denied() }
+        val manager = harness.manager({ _, _ -> client }, FakeNativeDownloader())
+        manager.resumeQueuedDownloads(client)
+        harness.idle()
+        assertEquals(1, queueRows().size, "three failures in a row stop the queue")
+
+        manager.resumeQueuedDownloads(client)
+        harness.idle()
+
+        assertTrue(queueRows().isEmpty())
+        assertEquals(List(4) { FAILED.code }, keys.map { row(it)?.status })
+    }
+
+    @Test
+    fun `a download paused while its preparation fails stays paused`() = runTest {
+        fixture()
+        seedQueued(globalKey)
+        lateinit var manager: DownloadManagerService
+        val client = backend {
+            manager.pauseDownload(globalKey)
+            denied()
+        }
+        manager = harness.manager({ _, _ -> client }, FakeNativeDownloader())
+
+        manager.resumeQueuedDownloads(client)
+        harness.idle()
+
+        assertEquals(PAUSED.code, row()?.status)
+        assertNull(row()?.error_message)
     }
 
     @Test
@@ -568,8 +711,9 @@ class DownloadManagerServiceQueueTest {
         completeTask(manager, downloader)
         harness.idle()
 
-        val steps = log.events.filter { it.status == DOWNLOADING }.map { it.currentFile }
-        assertTrue(steps.containsAll(listOf("artwork", "subtitles")), steps.toString())
+        val steps = log.events.filter { it.status == DOWNLOADING && it.currentFile in setOf("artwork", "subtitles") }
+        assertEquals(setOf<String?>("artwork", "subtitles"), steps.map { it.currentFile }.toSet())
+        assertEquals(setOf(100), steps.map { it.progress }.toSet(), "the video is all there")
         assertTrue(harness.library.getPendingSupplementaryQueueItems().isEmpty())
     }
 

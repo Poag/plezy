@@ -1,6 +1,7 @@
 package com.edde746.plezy.catalog.mal
 
 
+import com.edde746.plezy.catalog.AlreadyOnListException
 import com.edde746.plezy.catalog.CatalogAirStatus
 import com.edde746.plezy.catalog.CatalogItem
 import com.edde746.plezy.catalog.CatalogItemIds
@@ -11,6 +12,7 @@ import com.edde746.plezy.catalog.CatalogRowId
 import com.edde746.plezy.catalog.CatalogSeasonName
 import com.edde746.plezy.catalog.CatalogSourceId
 import com.edde746.plezy.catalog.CatalogSourceMaterial
+import com.edde746.plezy.catalog.EntryInUseException
 import com.edde746.plezy.catalog.FixedAnimeMappings
 import com.edde746.plezy.catalog.aotSeason1
 import com.edde746.plezy.catalog.aotSeason3
@@ -135,7 +137,7 @@ class MalCatalogSourceTest {
     }
 
     private fun listStatus(status: String) =
-        json("""{"id":16498,"my_list_status":{"status":"$status","num_watched_episodes":3}}""")
+        json("""{"id":16498,"my_list_status":{"status":"$status","score":0,"num_episodes_watched":0,"num_times_rewatched":0}}""")
 
     @Test
     fun watchlistRowRequestsPlanToWatchAndEnrichesIdsFromOneMappingRead() = runTest {
@@ -338,15 +340,23 @@ class MalCatalogSourceTest {
     }
 
     @Test
+    fun aLongSearchIsCutToWhatMyAnimeListTakes() = runTest {
+        val h = harness()
+        h.source.search("x".repeat(70))
+        assertEquals("x".repeat(64), h.requests.single().url.parameters["q"])
+    }
+
+    @Test
     fun addPutsPlanToWatchOptimistically() = runTest {
         val h = harness()
         h.source.ensureWatchlistLoaded()
         h.requests.clear()
+        h.handlers += { json("""{"id":40028}""") }
         h.handlers += { json("""{"status":"plan_to_watch"}""") }
 
         h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 40028))
 
-        val request = h.requests.single()
+        val request = h.requests.last()
         assertEquals("PUT", request.method)
         assertEquals("/v2/anime/40028/my_list_status", request.path)
         assertEquals(mapOf("status" to "plan_to_watch"), request.form())
@@ -354,15 +364,31 @@ class MalCatalogSourceTest {
     }
 
     @Test
+    fun addLeavesAnEntryWithAnotherStatusAlone() = runTest {
+        val h = harness()
+        h.source.ensureWatchlistLoaded()
+        h.requests.clear()
+        h.handlers += { listStatus("completed") }
+
+        assertFailsWith<AlreadyOnListException> { h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 40028)) }
+        h.handlers += { json("""{"id":40028,"my_list_status":{}}""") }
+        assertFailsWith<AlreadyOnListException> { h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 40028)) }
+
+        assertEquals(listOf("GET", "GET"), h.requests.map { it.method })
+        assertEquals(false, h.source.isOnWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 40028)))
+    }
+
+    @Test
     fun addResolvesAMalIdFromExternalIdsWhenMissing() = runTest {
         val h = harness()
         h.source.ensureWatchlistLoaded()
         h.requests.clear()
+        h.handlers += { listStatus("plan_to_watch") }
         h.handlers += { json("""{"status":"plan_to_watch"}""") }
 
         h.source.addToWatchlist(MediaKind.SHOW, CatalogItemIds(tvdb = 267440))
 
-        assertEquals("/v2/anime/16498/my_list_status", h.requests.single().path)
+        assertEquals("/v2/anime/16498/my_list_status", h.requests.last().path)
     }
 
     @Test
@@ -383,9 +409,24 @@ class MalCatalogSourceTest {
         h.source.removeFromWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 16498))
 
         assertEquals(listOf("GET", "DELETE"), h.requests.map { it.method })
-        assertEquals("my_list_status", h.requests.first().url.parameters["fields"])
+        assertEquals("my_list_status{status,score,num_episodes_watched,num_times_rewatched,is_rewatching}", h.requests.first().url.parameters["fields"])
         assertEquals("/v2/anime/16498/my_list_status", h.requests.last().path)
         assertEquals(false, h.source.isOnWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 16498)))
+    }
+
+    @Test
+    fun removeLeavesAnEntryWithProgressOrAScoreAlone() = runTest {
+        for (use in listOf("score" to 7, "num_episodes_watched" to 3, "num_times_rewatched" to 1, "is_rewatching" to true)) {
+            val h = harness()
+            h.source.ensureWatchlistLoaded()
+            h.requests.clear()
+            h.handlers += { json("""{"id":16498,"my_list_status":{"status":"plan_to_watch","${use.first}":${use.second}}}""") }
+
+            assertFailsWith<EntryInUseException> { h.source.removeFromWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 16498)) }
+
+            assertEquals(listOf("GET"), h.requests.map { it.method }, use.first)
+            assertEquals(true, h.source.isOnWatchlist(MediaKind.SHOW, CatalogItemIds(mal = 16498)), use.first)
+        }
     }
 
     @Test

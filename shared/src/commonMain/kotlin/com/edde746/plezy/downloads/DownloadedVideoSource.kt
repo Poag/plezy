@@ -4,7 +4,6 @@ import com.edde746.plezy.backend.BifScrubPreviewSource
 import com.edde746.plezy.backend.ScrubPreviewSource
 import com.edde746.plezy.backend.StackedScrubPreviewSource
 import com.edde746.plezy.backend.TranscodeQualityPreset
-import com.edde746.plezy.backend.artworkStorageKey
 import com.edde746.plezy.data.db.Downloaded_media
 import com.edde746.plezy.data.downloads.DownloadLibraryRepository
 import com.edde746.plezy.data.downloads.DownloadedMediaStatus
@@ -170,7 +169,7 @@ class LibraryDownloadedVideoSource internal constructor(
     }
 
     override suspend fun artworkUrl(serverId: ServerId, path: String): String? = withContext(io) {
-        storage.getArtworkPathFromThumb(serverId, artworkStorageKey(path)).takeIf { fileSystem.exists(Path(it)) }?.let(::fileUrl)
+        storage.artworkFiles(serverId, path).firstOrNull { fileSystem.exists(Path(it)) }?.let(::fileUrl)
     }
 
     override suspend fun scrubPreview(serverId: ServerId, itemId: String, mediaInfo: MediaSourceInfo?): ScrubPreviewSource? = withContext(io) {
@@ -212,16 +211,9 @@ class LibraryDownloadedVideoSource internal constructor(
     }
 
     private fun safSidecarDirectories(video: DownloadedVideo, metadata: MediaItem?): List<String> {
-        val downloads = storage.getDownloadsDirectory()
-        val item = LocalPath.join(downloads, video.serverId.value, video.itemId, "subtitles")
-        if (video.partIndex > 0) return listOf(LocalPath.join(item, "part${video.partIndex + 1}"))
-        val own = when {
-            metadata == null || metadata.title == null -> null
-            metadata.isEpisode -> LocalPath.join(downloads, *storage.getEpisodeSafPathComponents(metadata).toTypedArray(), "${storage.getEpisodeSafBaseName(metadata)}_subs")
-            metadata.isMovie -> LocalPath.join(downloads, *storage.getMovieSafPathComponents(metadata).toTypedArray(), "${storage.getMovieSafBaseName(metadata)}_subs")
-            else -> null
-        }
-        return listOfNotNull(own, item)
+        val item = storage.documentSubtitlesDirectory(video.serverId, video.itemId, video.partIndex)
+        if (video.partIndex > 0) return listOf(item)
+        return listOfNotNull(metadata?.let { storage.earlierDocumentSidecarBase(it) }?.let { "${it}_subs" }, item)
     }
 
     private companion object {

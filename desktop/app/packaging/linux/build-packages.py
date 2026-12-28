@@ -22,7 +22,7 @@ import sys
 import tarfile
 import tempfile
 
-from linux_image import APP_ID, ARCHITECTURES
+from linux_image import APP_ID, ARCHITECTURES, GLIBC_DEPENDS
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ROOT = SCRIPT_DIR.parents[3]
@@ -38,28 +38,30 @@ METADATA = {
     "description": "Watch and listen to your Plex, Jellyfin, and Emby libraries",
 }
 
-# What the app needs from the host, per package format: check-host-deps.py derives the libraries from the tree and
-# fails on one these lack, and on a package that provides none of them. Debian's names are those before the 64-bit
-# time_t rename, which the renamed packages (libasound2t64, …) Provide, so the deb installs on Debian 12 and 13 and
-# Ubuntu 22.04 and 24.04.
+# What the app needs from the host, per package format: the C library from GLIBC_DEPENDS (linux_image.py: glibc 2.38,
+# Ubuntu 24.04, Debian 13, Fedora 39 and later), then the libraries. check-host-deps.py derives both from the tree and
+# fails on a library these lack, on a package that provides none of them, and on a C library other than the one the
+# tree needs. Debian's names are those before the 64-bit time_t rename, which the renamed packages (libasound2t64, …)
+# Provide, so the deb installs on Debian 13 and Ubuntu 24.04 alike.
 DEPENDS = {
     "deb": [
-        "libasound2", "libdrm2", "libegl1", "libfontconfig1", "libfreetype6", "libfribidi0", "libgbm1", "libgl1",
-        "libglib2.0-0", "libgnutls30", "libharfbuzz0b", "liblcms2-2", "libpipewire-0.3-0", "libpulse0",
+        GLIBC_DEPENDS["deb"],
+        "libasound2", "libdbus-1-3", "libdrm2", "libegl1", "libfontconfig1", "libfreetype6", "libfribidi0", "libgbm1",
+        "libgcc-s1", "libgl1", "libgles2", "libglib2.0-0", "libgnutls30", "libharfbuzz0b", "liblcms2-2", "libpipewire-0.3-0", "libpulse0",
         "libsecret-1-0", "libstdc++6", "libva-drm2", "libva-wayland2", "libva-x11-2", "libva2", "libwayland-client0",
-        "libwayland-cursor0", "libwayland-egl1", "libx11-6", "libxext6", "libxi6", "libxkbcommon0", "libxrandr2",
-        "libxrender1", "libxtst6", "zlib1g",
+        "libwayland-cursor0", "libwayland-egl1", "libx11-6", "libxkbcommon0", "zlib1g",
     ],
     "rpm": [
-        "alsa-lib", "fontconfig", "freetype", "fribidi", "glib2", "gnutls", "harfbuzz", "lcms2", "libX11", "libXext",
-        "libXi", "libXrandr", "libXrender", "libXtst", "libdrm", "libglvnd-egl", "libglvnd-glx", "libsecret",
-        "libstdc++", "libva", "libwayland-client", "libwayland-cursor", "libwayland-egl", "libxkbcommon",
+        GLIBC_DEPENDS["rpm"],
+        "alsa-lib", "dbus-libs", "fontconfig", "freetype", "fribidi", "glib2", "gnutls", "harfbuzz", "lcms2", "libX11", "libdrm", "libgcc",
+        "libglvnd-egl", "libglvnd-gles", "libglvnd-glx", "libsecret", "libstdc++", "libva", "libwayland-client", "libwayland-cursor", "libwayland-egl", "libxkbcommon",
         "mesa-libgbm", "pipewire-libs", "pulseaudio-libs", "zlib",
     ],
     "pacman": [
-        "alsa-lib", "fontconfig", "freetype2", "fribidi", "gcc-libs", "glib2", "gnutls", "harfbuzz", "lcms2",
-        "libdrm", "libglvnd", "libpipewire", "libpulse", "libsecret", "libva", "libx11", "libxext", "libxi",
-        "libxkbcommon", "libxrandr", "libxrender", "libxtst", "mesa", "wayland", "zlib",
+        GLIBC_DEPENDS["pacman"],
+        "alsa-lib", "dbus", "fontconfig", "freetype2", "fribidi", "gcc-libs", "glib2", "gnutls", "harfbuzz", "lcms2",
+        "libdrm", "libglvnd", "libpipewire", "libpulse", "libsecret", "libva", "libx11",
+        "libxkbcommon", "mesa", "wayland", "zlib",
     ],
 }
 

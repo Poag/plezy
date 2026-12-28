@@ -3,6 +3,7 @@ package com.edde746.plezy.data.connections
 import com.edde746.plezy.data.LocalData
 import com.edde746.plezy.data.db.Connections
 import com.edde746.plezy.log.Log
+import kotlin.coroutines.cancellation.CancellationException
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.profiles.mediaBrowser
 import com.edde746.plezy.profiles.plexAccount
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 /**
@@ -35,9 +37,14 @@ data class StoredConnection(
 
 /**
  * What a stored connection says without its tokens: its [id], [kind] and the names of its servers by server id (a Plex
- * server's client identifier, a Jellyfin/Emby server's machine id).
+ * server's client identifier, a Jellyfin/Emby server's machine id), and a Jellyfin/Emby server's [addresses].
  */
-data class ConnectionSummary(val id: String, val kind: BackendKind, val serverNames: Map<String, String>)
+data class ConnectionSummary(
+    val id: String,
+    val kind: BackendKind,
+    val serverNames: Map<String, String>,
+    val addresses: List<String> = emptyList(),
+)
 
 /**
  * The connections (`connections`). Their tokens are taken out of the configuration into [secrets] as they're stored
@@ -51,6 +58,13 @@ class ConnectionStore(localData: LocalData, private val secrets: SecretStore) {
 
     /** The connections by creation; one whose row doesn't read is left out (and logged). */
     suspend fun list(): List<StoredConnection> = db.read { connectionQueries.selectAll().executeAsList() }.mapNotNull { it.toConnection() }
+
+    /**
+     * [list] for removals: a token the secret store can't read for now is left out of its connection (logged) instead
+     * of failing the read, so a sign-out goes on; signing out at a server then skips the connection.
+     */
+    internal suspend fun listForRemoval(): List<StoredConnection> =
+        db.read { connectionQueries.selectAll().executeAsList() }.mapNotNull { it.toConnection(skipUnreadable = true) }
 
     /** [list] now and after every change. */
     fun observe(): Flow<List<StoredConnection>> =
@@ -69,21 +83,23 @@ class ConnectionStore(localData: LocalData, private val secrets: SecretStore) {
      * Stores [connection]. A connection stored before keeps its creation time: it orders the connections list and picks
      * the connection a profile takes its picture from, and signing in again rebuilds the connection with a new one.
      *
-     * With [expected] (the connection as it was validated), throws IllegalStateException when the stored configuration,
-     * tokens included, is no longer [expected]'s.
+     * With [expected] (the connection as it was validated), throws [ConnectionChangedException] when the stored
+     * configuration, tokens included, is no longer [expected]'s.
      */
     suspend fun upsert(connection: StoredConnection, expected: StoredConnection? = null): Unit = mutations.withLock {
         val before = if (expected == null) null else db.read { connectionQueries.selectById(connection.id).executeAsOneOrNull() }
         if (expected != null) {
             val current = before?.toConnection()
-            check(current != null && current.config == expected.config) { CHANGED }
+            if (current == null || current.config != expected.config) throw ConnectionChangedException()
         }
         val staged = connection.staged()
         identity.write(staged.secrets) {
             if (expected != null) {
                 // The same secret version holds the same tokens: they never change under it.
                 val existing = tx.q.connectionQueries.selectById(connection.id).executeAsOneOrNull()
-                check(existing != null && existing.config_json == before?.config_json && existing.secret_version == before.secret_version) { CHANGED }
+                if (existing == null || existing.config_json != before?.config_json || existing.secret_version != before.secret_version) {
+                    throw ConnectionChangedException()
+                }
             }
             putConnection(staged)
         }
@@ -124,6 +140,7 @@ class ConnectionStore(localData: LocalData, private val secrets: SecretStore) {
 
     private fun Connections.toSummary(): ConnectionSummary? {
         val (kind, stored) = decode() ?: return null
+        val addresses = (stored["baseUrls"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
         val serverNames = when (kind) {
             BackendKind.PLEX -> (stored["servers"] as? JsonArray).orEmpty().mapNotNull { server ->
                 val obj = server as? JsonObject ?: return@mapNotNull null
@@ -136,11 +153,11 @@ class ConnectionStore(localData: LocalData, private val secrets: SecretStore) {
                 if (machineId == null || name == null) emptyMap() else mapOf(machineId to name)
             }
         }
-        return ConnectionSummary(id, kind, serverNames)
+        return ConnectionSummary(id, kind, serverNames, listOfNotNull(stored.stringOrNull("baseUrl")).union(addresses).toList())
     }
 
     /** This row's connection, its tokens put back, or null (logged) when its kind, JSON or backend model won't read. */
-    private suspend fun Connections.toConnection(): StoredConnection? {
+    private suspend fun Connections.toConnection(skipUnreadable: Boolean = false): StoredConnection? {
         val (kind, stored) = decode() ?: return null
         val config = when (kind) {
             BackendKind.PLEX -> {
@@ -149,14 +166,14 @@ class ConnectionStore(localData: LocalData, private val secrets: SecretStore) {
                     val revealed = servers.map { server ->
                         val obj = server as? JsonObject ?: return@map server
                         val clientId = obj.stringOrNull("clientIdentifier") ?: return@map server
-                        val token = secrets.get(serverTokenKey(id, secret_version, clientId))?.decodeToString() ?: return@map server
+                        val token = token(serverTokenKey(id, secret_version, clientId), skipUnreadable) ?: return@map server
                         JsonObject(obj + (ACCESS_TOKEN to JsonPrimitive(token)))
                     }
                     JsonObject(stored + ("servers" to JsonArray(revealed)))
                 }
-                withServers.withSecret(ACCOUNT_TOKEN, connectionTokenKey(id, secret_version))
+                withServers.withSecret(ACCOUNT_TOKEN, connectionTokenKey(id, secret_version), skipUnreadable)
             }
-            BackendKind.JELLYFIN, BackendKind.EMBY -> stored.withSecret(ACCESS_TOKEN, connectionTokenKey(id, secret_version))
+            BackendKind.JELLYFIN, BackendKind.EMBY -> stored.withSecret(ACCESS_TOKEN, connectionTokenKey(id, secret_version), skipUnreadable)
         }
         val connection = StoredConnection(id, kind, config, created_at, last_authenticated_at)
         try {
@@ -168,16 +185,29 @@ class ConnectionStore(localData: LocalData, private val secrets: SecretStore) {
         return connection
     }
 
-    private suspend fun JsonObject.withSecret(field: String, key: String): JsonObject {
-        val token = secrets.get(key)?.decodeToString() ?: return this
+    private suspend fun JsonObject.withSecret(field: String, key: String, skipUnreadable: Boolean): JsonObject {
+        val token = token(key, skipUnreadable) ?: return this
         return JsonObject(this + (field to JsonPrimitive(token)))
+    }
+
+    /** The token under [key]; with [skipUnreadable], null (logged) where the store can't read it for now. */
+    private suspend fun token(key: String, skipUnreadable: Boolean): String? = try {
+        secrets.get(key)?.decodeToString()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (!skipUnreadable) throw e
+        Log.w(TAG, e) { "a connection token not read for a removal; skipped" }
+        null
     }
 
     private companion object {
         const val TAG = "connections"
-        const val CHANGED = "The connection changed after validation."
     }
 }
+
+/** The stored connection isn't the one a change was made from: it was removed, edited or signed in again. */
+class ConnectionChangedException : IllegalStateException("The connection changed after validation.")
 
 /** A connection ready to store: its configuration without tokens, and the tokens under a new secret [version]. */
 internal class StagedConnection(val connection: StoredConnection, val version: String, val config: JsonObject, val secrets: Map<String, String>)
@@ -254,7 +284,7 @@ internal fun BackendKind.strip(id: String, version: String?, config: JsonObject)
 }
 
 /** The SecretStore keys this row's tokens are kept under. */
-private fun Connections.secretKeys(): Set<String> {
+internal fun Connections.secretKeys(): Set<String> {
     val keys = mutableSetOf(connectionTokenKey(id, secret_version))
     val config = try {
         Json.parseToJsonElement(config_json).jsonObject

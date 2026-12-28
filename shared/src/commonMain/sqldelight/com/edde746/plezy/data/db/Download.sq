@@ -50,12 +50,6 @@ CREATE TABLE download_task_config (
 selectAll:
 SELECT * FROM download_task ORDER BY sequence;
 
-select:
-SELECT * FROM download_task WHERE task_id = ?;
-
-nextSequence:
-SELECT coalesce(max(sequence), 0) + 1 FROM download_task;
-
 upsert:
 INSERT OR REPLACE INTO download_task(
     task_id, url, headers_json, filename, directory, base_directory, directory_uri, meta_data, display_name,
@@ -63,17 +57,14 @@ INSERT OR REPLACE INTO download_task(
     exception_description, exception_http_status, retries_remaining, validator, document_uri, sequence
 ) VALUES ?;
 
-setState:
-UPDATE download_task SET status = :status, progress = :progress, expected_file_size = :expectedFileSize,
-    exception_type = :exceptionType, exception_description = :exceptionDescription,
-    exception_http_status = :exceptionHttpStatus
-WHERE task_id = :taskId;
-
 delete:
 DELETE FROM download_task WHERE task_id = ?;
 
-deleteAll:
-DELETE FROM download_task;
+deleteOutside:
+DELETE FROM download_task WHERE base_directory != ?;
+
+setStatus:
+UPDATE download_task SET status = :status WHERE status IN :current;
 
 config:
 SELECT value FROM download_task_config WHERE name = ?;

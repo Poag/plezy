@@ -12,18 +12,22 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
-import androidx.navigationevent.NavigationEventDispatcher
-import androidx.navigationevent.NavigationEventDispatcherOwner
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import com.edde746.plezy.model.FormFactor
 import com.edde746.plezy.presentation.navigation.TopLevelDestination
 import com.edde746.plezy.presentation.theme.Appearance
 import com.edde746.plezy.presentation.theme.AppearanceSettings
 import com.edde746.plezy.ui.adaptive.AdaptiveLayout
+import com.edde746.plezy.ui.backOwner
 import com.edde746.plezy.ui.components.OverlayHostBox
 import com.edde746.plezy.ui.components.PlezyButton
 import dev.edde746.focus.LocalScreenFocus
@@ -39,7 +43,8 @@ import kotlin.test.Test
 
 /**
  * On TV, Home opens with focus on its first item, beside the navigation column, while the column changes under it as
- * the app starts (the highlight settling): the column never takes it.
+ * the app starts (the highlight settling): the column never takes it. Right from the column goes back to the item focus
+ * left the screen from, not to the screen's first.
  */
 @OptIn(ExperimentalTestApi::class)
 class TvChromeHomeFocusTest {
@@ -62,13 +67,26 @@ class TvChromeHomeFocusTest {
         }
     }
 
+    @Test
+    fun rightFromTheColumnGoesBackToTheItemFocusLeftFrom() = runComposeUiTest {
+        ready = true
+        highlighted = TopLevelDestination.HOME
+        app()
+        waitForIdle()
+        onNodeWithText(FIRST).assertIsFocused()
+        onRoot().performKeyInput { pressKey(Key.DirectionDown) }
+        onNodeWithText(SECOND).assertIsFocused()
+
+        onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+        onNodeWithText(SECOND).assertIsNotFocused()
+        onRoot().performKeyInput { pressKey(Key.DirectionRight) }
+        waitForIdle()
+        onNodeWithText(SECOND).assertIsFocused()
+    }
+
     /** The TV navigation column beside Home, whose items come once it is [ready]. */
     private fun ComposeUiTest.app() = setContent {
-        val owner = remember {
-            object : NavigationEventDispatcherOwner {
-                override val navigationEventDispatcher = NavigationEventDispatcher()
-            }
-        }
+        val owner = remember { backOwner() }
         CompositionLocalProvider(LocalNavigationEventDispatcherOwner provides owner) {
             PlezyTheme {
                 Box(Modifier.size(960.dp, 540.dp)) {

@@ -12,8 +12,6 @@ import com.edde746.plezy.livetv.SubscriptionSetting
 import com.edde746.plezy.livetv.SubscriptionTemplate
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.flexibleInt
-import com.edde746.plezy.servers.calledOn
-import com.edde746.plezy.servers.callerContext
 import com.edde746.plezy.strings.T
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.json.Json
@@ -106,25 +104,17 @@ internal class JellyfinLiveTvDvr(private val core: JellyfinCore) : LiveTvDvrSupp
     }
 
     /** Series rules only (`series:` keys): one-off timers have no settings the server honours beyond cancelling. */
-    override suspend fun updateRecordingRule(subscriptionId: String, prefs: Map<String, Any?>, checkCurrent: (() -> Unit)?): MediaSubscription? {
-        val check = checkCurrent?.calledOn(callerContext())
-        return core.onRequests { updateSeriesTimer(subscriptionId, prefs, check) }
-    }
-
-    private suspend fun updateSeriesTimer(subscriptionId: String, prefs: Map<String, Any?>, checkCurrent: (suspend () -> Unit)?): MediaSubscription? {
-        checkCurrent?.invoke()
+    override suspend fun updateRecordingRule(subscriptionId: String, prefs: Map<String, Any?>): MediaSubscription? = core.onRequests {
         val id = stripPrefix(subscriptionId, SERIES_RULE_PREFIX) ?: throw IllegalArgumentException("Expected a series rule key")
         val path = JellyfinLiveTvRoutes.seriesTimer(id)
         val current = core.get(path).throwIfError().obj
             ?: throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "Series timer not found", statusCode = 404)
         val validated = MediaSubscription(key = subscriptionId, settings = seriesTimerSettings(current)).validatePrefs(prefs)
-        checkCurrent?.invoke()
         core.post(path, body = current.withPrefs(validated)).throwIfError()
-        checkCurrent?.invoke()
         val refreshed = core.get(path).throwIfError()
         val updated = refreshed.obj
             ?: throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "Invalid recording rule response", statusCode = refreshed.status)
-        return MediaSubscription(key = subscriptionId, type = MediaSubscription.TYPE_SERIES, title = updated.str("Name"), settings = seriesTimerSettings(updated))
+        MediaSubscription(key = subscriptionId, type = MediaSubscription.TYPE_SERIES, title = updated.str("Name"), settings = seriesTimerSettings(updated))
     }
 
     /** A series rule's delete removes its child timers server-side. */
@@ -179,6 +169,10 @@ internal class JellyfinLiveTvDvr(private val core: JellyfinCore) : LiveTvDvrSupp
         val id = TIMER_RULE_PREFIX + dto.str("Id").orEmpty()
         val seriesTimerId = dto.str("SeriesTimerId")?.takeIf { it.isNotEmpty() }
         val programInfo = dto.obj("ProgramInfo")
+        val name = dto.str("Name")
+        // As the guide's airing: the timer is named after the show.
+        val episodeTitle = programInfo?.str("EpisodeTitle")?.takeIf { it.isNotEmpty() }
+        val show = if (episodeTitle != null) name else programInfo?.str("SeriesName")
         return MediaGrabOperation(
             id = id,
             status = when (dto.str("Status")) {
@@ -187,7 +181,7 @@ internal class JellyfinLiveTvDvr(private val core: JellyfinCore) : LiveTvDvrSupp
                 else -> "scheduled"
             },
             metadata = buildJsonObject {
-                dto.str("Name")?.let { put("title", it) }
+                (episodeTitle ?: name)?.let { put("title", it) }
                 dto.str("Overview")?.let { put("summary", it) }
                 dto.str("ProgramId")?.let {
                     put("ratingKey", it)
@@ -200,7 +194,7 @@ internal class JellyfinLiveTvDvr(private val core: JellyfinCore) : LiveTvDvrSupp
                 put("subscriptionID", id)
                 seriesTimerId?.let { put("grandparentSubscriptionID", SERIES_RULE_PREFIX + it) }
                 if (programInfo != null) {
-                    programInfo.str("SeriesName")?.let { put("grandparentTitle", it) }
+                    show?.let { put("grandparentTitle", it) }
                     programInfo["IndexNumber"]?.let { put("index", it) }
                     programInfo["ParentIndexNumber"]?.let { put("parentIndex", it) }
                 }
@@ -223,7 +217,7 @@ internal class JellyfinLiveTvDvr(private val core: JellyfinCore) : LiveTvDvrSupp
     )
 
     private fun intSetting(id: String, label: String, dto: JsonObject, summary: String? = null) =
-        SubscriptionSetting(id = id, label = label, summary = summary, type = "int", value = flexibleInt(dto[id]) ?: 0, minimum = 0)
+        SubscriptionSetting(id = id, label = label, summary = summary, type = "int", value = dto[id].flexibleInt() ?: 0, minimum = 0)
 
     private fun boolSetting(id: String, label: String, dto: JsonObject) =
         SubscriptionSetting(id = id, label = label, type = "bool", value = dto.bool(id) == true)

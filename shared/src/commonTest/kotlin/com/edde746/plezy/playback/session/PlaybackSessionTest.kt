@@ -1,6 +1,7 @@
 package com.edde746.plezy.playback.session
 
 import com.edde746.plezy.backend.HealthStatus
+import com.edde746.plezy.backend.InMemoryApiCacheStore
 import com.edde746.plezy.backend.MediaBackend
 import com.edde746.plezy.backend.MediaServerHttpErrorType
 import com.edde746.plezy.backend.MediaServerHttpException
@@ -17,6 +18,7 @@ import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.AccountPreferences
 import com.edde746.plezy.model.BackendKind
 import com.edde746.plezy.model.LocalPlayQueue
+import com.edde746.plezy.model.MediaAudioTrack
 import com.edde746.plezy.model.MediaBrowserDialect
 import com.edde746.plezy.model.MediaChapter
 import com.edde746.plezy.model.MediaDisplayCriteria
@@ -24,6 +26,7 @@ import com.edde746.plezy.model.MediaMarker
 import com.edde746.plezy.model.MediaPart
 import com.edde746.plezy.model.MediaPartTimeline
 import com.edde746.plezy.model.MediaSourceInfo
+import com.edde746.plezy.model.MediaSubtitleTrack
 import com.edde746.plezy.model.MediaVersionPreference
 import com.edde746.plezy.model.PlaybackExtras
 import com.edde746.plezy.model.ServerId
@@ -32,21 +35,30 @@ import com.edde746.plezy.model.SubtitlePlaybackMode
 import com.edde746.plezy.playback.PlaybackFailure
 import com.edde746.plezy.playback.queue.maestroEpisodes
 import com.edde746.plezy.playback.queue.maestroServer
+import com.edde746.plezy.playback.report.ReportKind
 import com.edde746.plezy.playback.source.FakeDownloads
+import com.edde746.plezy.playback.source.PlaybackServers
+import com.edde746.plezy.playback.source.PlaybackSourceResolver
+import com.edde746.plezy.playback.source.cachedMetadata
 import com.edde746.plezy.playback.tracks.TrackType
 import com.edde746.plezy.plex.PlexClientEnvironment
 import com.edde746.plezy.plex.TEST_SERVER_ID
 import com.edde746.plezy.plex.jsonResponse
 import com.edde746.plezy.plex.testPlexClient
+import com.edde746.plezy.servers.ServerPlayQueue
 import com.edde746.plezy.settings.AppSettings
+import com.edde746.plezy.settings.PlayerSettingScope
 import com.edde746.plezy.settings.ScopedPlayerPrefs
 import com.edde746.plezy.settings.json.MediaVersionPreferences
 import com.edde746.plezy.strings.T
 import dev.edde746.mpv.engine.EngineError
+import dev.edde746.mpv.engine.Chapter
 import dev.edde746.mpv.engine.EngineErrorKind
+import dev.edde746.mpv.engine.HardwareDecoder
 import dev.edde746.mpv.engine.SkipKind
 import dev.edde746.mpv.engine.TrackKind
 import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.Url
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -73,7 +85,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /** The playback session end to end over a fake server and a scripted engine. */
 class PlaybackSessionTest {
-    private fun TestScope.rig(backend: BackendKind = BackendKind.PLEX) = SessionRig(this, SessionBackend(backend = backend))
+    private fun TestScope.rig(backend: BackendKind = BackendKind.PLEX) = SessionRig(this, sessionBackend(backend))
 
     @Test
     fun aLaunchedPlayResolvesBeforeItsEngineIsUsedAndOpensWhatItResolved() = runTest {
@@ -135,14 +147,27 @@ class PlaybackSessionTest {
     }
 
     @Test
-    fun nothingIsReportedBeforeTheFirstFrame() = runTest {
-        with(rig()) {
-            play(movie())
+    fun `before the first frame only the close is reported and only for an item of known length`() = runTest {
+        for (durationMs in listOf(600_000L, null)) with(rig()) {
+            play(movie(durationMs = durationMs))
             elapse(30.seconds)
+            assertEquals(emptyList(), backend.states)
             session.close()
             idle()
-            assertEquals(emptyList(), backend.states, "a stop without a frame ends nothing on the server")
+            assertEquals(if (durationMs == null) emptyList() else listOf("stopped"), backend.states)
             assertEquals(emptyList(), trackers.events)
+        }
+    }
+
+    @Test
+    fun `a Jellyfin video closed before its first frame ends its transcode alone`() = runTest {
+        for (transcoding in listOf(false, true)) with(rig(BackendKind.JELLYFIN)) {
+            backend.initialize = { SessionBackend.streamOf(it).copy(isTranscoding = transcoding, playSessionId = "ps-1") }
+            play(movie(backend = BackendKind.JELLYFIN, viewOffsetMs = 60_000))
+            session.close()
+            idle()
+            assertEquals(emptyList(), backend.states, "a stop would write its resume point and end what plays next")
+            assertEquals(if (transcoding) listOf("ps-1") else emptyList(), (backend as JellyfinSessionBackend).stoppedTranscodes)
         }
     }
 
@@ -299,6 +324,88 @@ class PlaybackSessionTest {
             open(1200.0)
             assertEquals("started e2 @0 playing=true", trackers.events.last())
             assertTrue(session.info.value.hasPreviousEpisode)
+        }
+    }
+
+    @Test
+    fun `an episode left in this player resumes where it was left`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1).copy(viewOffsetMs = 60_000)
+            backend.episodes = listOf(first, episode("e2", 2))
+            play(first)
+            open(1200.0)
+            at(300.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            session.playPreviousEpisode()
+            idle()
+            assertEquals("https://srv/e1/v1080", engine.loads.last().url)
+            assertEquals(300.0, engine.loads.last().startSeconds, "not the queue's older place")
+        }
+    }
+
+    @Test
+    fun `an episode whose stop never reached the server resumes where it was left`() = runTest {
+        // A stream whose stop failed; a download whose stop is still on its way.
+        for (downloaded in listOf(false, true)) with(rig(BackendKind.JELLYFIN)) {
+            val first = episode("e1", 1).copy(viewOffsetMs = 60_000)
+            val second = episode("e2", 2)
+            backend.episodes = listOf(first, second)
+            if (downloaded) {
+                for (e in listOf(first, second)) downloads.add(FakeDownloads.Copy("srv", e.id, listOf("file:///dl/${e.id}.mkv")))
+                backend.stoppedGate = CompletableDeferred()
+            } else {
+                backend.refuseReports = { if (it == ReportKind.STOPPED) IllegalStateException("gone") else null }
+            }
+            play(first)
+            open(1200.0)
+            at(300.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            session.playPreviousEpisode()
+            idle()
+            assertEquals(if (downloaded) "file:///dl/e1.mkv" else "https://srv/e1/v1080", engine.loads.last().url)
+            assertEquals(300.0, engine.loads.last().startSeconds, "downloaded $downloaded")
+
+            open(1200.0)
+            at(1190.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            session.playPreviousEpisode()
+            idle()
+            assertEquals(0.0, engine.loads.last().startSeconds ?: 0.0, "finished, downloaded $downloaded")
+            backend.stoppedGate?.complete(Unit)
+            idle()
+        }
+    }
+
+    /** Opening the next episode pauses the one it leaves. */
+    @Test
+    fun offlineAnEpisodeLeftForTheNextFromItsEndIsLastQueuedAsFinished() = runTest {
+        with(rig(BackendKind.PLEX)) {
+            servers.online.clear()
+            val episodes = listOf(episode("e1", 1), episode("e2", 2))
+            for (e in episodes) downloads.add(FakeDownloads.Copy("srv", e.id, listOf("file:///dl/${e.id}.mkv")))
+            downloadedEpisodes = episodes
+            play(episodes[0]) { it.copy(offline = true) }
+            open(1200.0)
+            at(1190.0)
+            idle()
+            session.playNextEpisode()
+            idle()
+            open(1200.0)
+            idle()
+            assertEquals("file:///dl/e2.mkv", engine.loads.last().url)
+            assertEquals("e1 @1200000", queued.last { it.startsWith("e1") }, "$queued")
         }
     }
 
@@ -476,6 +583,49 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `a stream that dies in an early part of a stacked item opens that part again where it was`() = runTest {
+        with(rig()) {
+            stackParts()
+            play(movie(durationMs = 5_400_000))
+            open(3000.0)
+            at(1500.0)
+            engine.report { it.copy(eof = true) }
+            idle()
+            assertEquals("https://srv/m1/part0", engine.loads.last().url)
+            assertEquals(1500.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun `a next part that does not open says so and retry opens it`() = runTest {
+        for (refused in listOf(false, true)) {
+            with(rig()) {
+                stackParts()
+                val answers = backend.initialize
+                play(movie(durationMs = 5_400_000))
+                open(3000.0)
+                if (!refused) backend.initialize = { throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "busy", statusCode = 503) }
+                engine.report { it.copy(positionSeconds = 2999.5, eof = true, paused = true) }
+                idle()
+                if (refused) engine.refuse("Failed to open stream")
+                idle()
+                assertNotNull(session.info.value.failure, "refused $refused")
+                val stops = backend.states.count { it == "stopped" }
+
+                backend.initialize = answers
+                session.retry()
+                idle()
+                assertEquals(stops, backend.states.count { it == "stopped" }, "the ended part is stopped once, refused $refused")
+                assertEquals(1, trackers.events.count { it.startsWith("started") }, "refused $refused")
+                assertEquals("https://srv/m1/part1", engine.loads.last().url, "refused $refused")
+                assertEquals(0.0, engine.loads.last().startSeconds)
+                open(2400.0)
+                assertNull(session.info.value.failure)
+            }
+        }
+    }
+
+    @Test
     fun aSeekPastTheOpenPartOpensThePartHoldingItAndOneInsideSeeksNatively() = runTest {
         with(rig()) {
             stackParts()
@@ -501,6 +651,178 @@ class PlaybackSessionTest {
             idle()
             assertEquals("https://srv/m1/part0", engine.loads.last().url)
             assertEquals(600.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun aSeekIntoAnotherPartWhileASwitchResolvesKeepsTheSwitchAndPlays() = runTest {
+        with(rig()) {
+            stackParts()
+            play(movie(durationMs = 5_400_000))
+            open(3000.0)
+            at(60.0)
+            val gate = CompletableDeferred<Unit>()
+            backend.initializationGate = gate
+            session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+            runCurrent()
+            session.engine.seek(4200.0, exact = false)
+            gate.complete(Unit)
+            idle()
+            assertEquals(4200.seconds, backend.initializations.last().startPosition)
+            assertEquals(TranscodeQualityPreset.P720_2MBPS, backend.initializations.last().qualityPreset)
+            assertEquals("https://srv/m1/part1", engine.loads.last().url)
+            assertEquals(1200.0, engine.loads.last().startSeconds)
+            assertEquals(false, engine.pauses.last(), "playing before, playing after")
+        }
+    }
+
+    @Test
+    fun aSeekInsideThePartWhileTheDisplaySwitchesIsWhereItsOneLoadOpens() = runTest {
+        with(rig()) {
+            stackParts()
+            play(movie(durationMs = 5_400_000))
+            open(3000.0)
+            at(60.0)
+            val settled = CompletableDeferred<Unit>()
+            session.beforeOpen = { settled.await() }
+            session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+            idle()
+            session.engine.seek(120.0, exact = true)
+            settled.complete(Unit)
+            idle()
+            assertEquals(2, engine.loads.size, "the switch loads once")
+            assertEquals(120.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun aSeekIntoAnotherPartWhileTheDisplaySwitchesLoadsOnlyThatPart() = runTest {
+        with(rig()) {
+            stackParts()
+            play(movie(durationMs = 5_400_000))
+            open(3000.0)
+            at(60.0)
+            val settled = CompletableDeferred<Unit>()
+            session.beforeOpen = { settled.await() }
+            session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+            idle()
+            session.engine.seek(4200.0, exact = true)
+            settled.complete(Unit)
+            idle()
+            assertEquals(listOf("https://srv/m1/part0", "https://srv/m1/part1"), engine.loads.map { it.url })
+            assertEquals(1200.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun aSeekWhileAVersionInPartsResolvesOpensThePartHoldingIt() = runTest {
+        with(rig()) {
+            stackParts()
+            val stacked = backend.initialize
+            backend.initialize = { if (it.selectedMediaIndex == 1) stacked(it) else SessionBackend.streamOf(it) }
+            play(movie(durationMs = 5_400_000))
+            open(5400.0)
+            at(60.0)
+            val gate = CompletableDeferred<Unit>()
+            backend.initializationGate = gate
+            session.selectVersion(1)
+            runCurrent()
+            session.engine.seek(600.0, exact = true)
+            session.engine.seek(4200.0, exact = true)
+            gate.complete(Unit)
+            idle()
+            assertEquals(listOf("https://srv/m1/v1080", "https://srv/m1/part1"), engine.loads.map { it.url })
+            assertEquals(1200.0, engine.loads.last().startSeconds)
+            open(2400.0)
+
+            val back = CompletableDeferred<Unit>()
+            backend.initializationGate = back
+            session.selectVersion(0)
+            runCurrent()
+            session.engine.seek(30.0, exact = true)
+            back.complete(Unit)
+            idle()
+            assertEquals("https://srv/m1/v1080", engine.loads.last().url)
+            assertEquals(30.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun aSeekInsideThePartKeepsTheAudioPickedWhileItResolves() = runTest {
+        with(rig()) {
+            stackParts()
+            play(movie(durationMs = 5_400_000)) { it.copy(qualityPreset = TranscodeQualityPreset.P720_2MBPS) }
+            open(3000.0)
+            at(60.0)
+            val gate = CompletableDeferred<Unit>()
+            backend.initializationGate = gate
+            session.selectSourceTrack(TrackKind.AUDIO, 2)
+            runCurrent()
+            session.engine.seek(120.0, exact = true)
+            gate.complete(Unit)
+            idle()
+            assertEquals(2, backend.initializations.last().selectedAudioStreamId)
+            assertEquals(120.0, engine.loads.last().startSeconds)
+        }
+    }
+
+    @Test
+    fun aSeekIntoAnotherPartWhileTheNextEpisodeResolvesLeavesTheNextEpisodeComing() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            stackParts()
+            val stacked = backend.initialize
+            backend.initialize = { if (it.metadata.id == "e1") stacked(it) else SessionBackend.streamOf(it) }
+            val first = episode("e1", 1, durationMs = 5_400_000)
+            backend.episodes = listOf(first, episode("e2", 2))
+            play(first)
+            open(3000.0)
+            at(60.0)
+            idle()
+            val gate = CompletableDeferred<Unit>()
+            backend.initializationGate = gate
+            session.playNextEpisode()
+            runCurrent()
+            session.engine.seek(4200.0, exact = true)
+            gate.complete(Unit)
+            idle()
+            assertEquals("https://srv/e2/v1080", engine.loads.last().url)
+        }
+    }
+
+    @Test
+    fun theCreditsOfAPartBeforeTheLastDontFinishTheItem() = runTest {
+        with(rig()) {
+            stackParts()
+            backend.extrasFail = true
+            play(movie(durationMs = 5_400_000))
+            open(3000.0)
+            engine.report { it.copy(chapters = listOf(Chapter("Story", 0.0), Chapter("Credits", 2900.0))) }
+            at(2910.0)
+            idle()
+            assertFalse(session.finishesIfClosed())
+            session.close()
+            idle()
+            assertEquals(2_910_000L, backend.reports.last { it.kind == ReportKind.STOPPED }.positionMs)
+        }
+    }
+
+    @Test
+    fun theLastPartsCreditsFinishTheItemWhereTheyStartInIt() = runTest {
+        with(rig()) {
+            stackParts()
+            backend.extrasFail = true
+            play(movie(durationMs = 5_400_000, viewOffsetMs = 3_100_000))
+            open(2400.0)
+            engine.report { it.copy(chapters = listOf(Chapter("Story", 0.0), Chapter("Credits", 1500.0))) }
+            at(1490.0)
+            idle()
+            assertFalse(session.finishesIfClosed())
+            at(1510.0)
+            idle()
+            assertTrue(session.finishesIfClosed())
+            session.close()
+            idle()
+            assertEquals(5_400_000L, backend.reports.last { it.kind == ReportKind.STOPPED }.positionMs)
         }
     }
 
@@ -1051,13 +1373,13 @@ class PlaybackSessionTest {
     }
 
     @Test
-    fun closingHandsTheLastStoppedReportToTheVideoRegistry() = runTest {
+    fun aStopWaitsForTheLastStoppedReportOfAClosedPlayer() = runTest {
         with(rig()) {
             play(movie())
             open(600.0)
             backend.reports.clear()
             session.close()
-            val stop = async(start = CoroutineStart.UNDISPATCHED) { videoSessions.shutdownVideo() }
+            val stop = async(start = CoroutineStart.UNDISPATCHED) { videoSessions.awaitRetirements() }
             assertFalse(stop.isCompleted, "a stop waits for the stopped report")
             idle()
             assertTrue(stop.isCompleted)
@@ -1232,6 +1554,17 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun aPlayerWithoutScrubPreviewsNeverAsksForThem() = runTest {
+        with(SessionRig(this, scrubPreviews = false)) {
+            backend.scrubPreviews = { FakeScrubPreview() }
+            play(movie())
+            open(600.0)
+            idle()
+            assertEquals(0, backend.scrubPreviewRequests)
+        }
+    }
+
+    @Test
     fun aDownloadedCopyPreviewsFromWhatItsDownloadSavedWithoutAskingTheServer() = runTest {
         with(rig()) {
             downloads.add(FakeDownloads.Copy("srv", "m1", listOf("content://sdcard/m1.mkv")))
@@ -1394,13 +1727,286 @@ class PlaybackSessionTest {
                 subtitleServer = { respond(subtitle) }
                 backend.initialize = withSidecar("https://srv/library/streams/9.srt")
                 play(movie())
+                assertEquals(1, subtitleRequests.size, "fetched in parallel with the load")
+                assertEquals(emptyList(), engine.addedSubtitles, "never sent to mpv before the file loads")
+                open(600.0)
                 val (path, title, language) = engine.addedSubtitles.single()
                 assertTrue(path.startsWith(subtitleDirectory.toString()) && path.endsWith(".srt"), path)
                 assertEquals(subtitle, SystemFileSystem.source(Path(path)).buffered().use { it.readString() })
                 assertEquals("English" to "en", title to language)
             } finally {
-                SystemFileSystem.list(subtitleDirectory).forEach { SystemFileSystem.delete(it) }
-                SystemFileSystem.delete(subtitleDirectory)
+                if (SystemFileSystem.exists(subtitleDirectory)) {
+                    SystemFileSystem.list(subtitleDirectory).forEach { SystemFileSystem.delete(it) }
+                    SystemFileSystem.delete(subtitleDirectory)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun switchingFromDirectPlayToJellyfinTranscodeSelectsTheExternalSubtitleOnTheNewStream() = runTest {
+        val assUrl = "https://srv/Videos/m1/src-1/Subtitles/5/0/Stream.ass?api_key=t0ken"
+        val assTrack = MediaSubtitleTrack(
+            id = 5, index = 5, codec = "ass", language = "Chinese", languageCode = "chi",
+            title = "Chinese & English", selected = true, forced = false,
+            key = "/Videos/m1/src-1/Subtitles/5/0/Stream.ass", external = true, usesExternalDelivery = true,
+        )
+        val embeddedSrt = MediaSubtitleTrack(
+            id = 3, index = 3, codec = "subrip", language = "English", languageCode = "eng",
+            title = "English", selected = false, forced = false,
+        )
+        with(rig(BackendKind.JELLYFIN)) {
+            try {
+                subtitleServer = { respond("[Script Info]\nTitle: Test\n") }
+                backend.initialize = { options ->
+                    val transcode = !options.qualityPreset.isOriginal
+                    val srt = if (transcode) {
+                        embeddedSrt.copy(key = "/Videos/m1/src-1/Subtitles/3/0/Stream.srt", usesExternalDelivery = true)
+                    } else {
+                        embeddedSrt
+                    }
+                    val sidecars = buildList {
+                        add(PlaybackSubtitleSidecar(5, SubtitleSidecar(assUrl, "Chinese & English", "chi", "ass", isDefault = true), preload = true))
+                        if (transcode) {
+                            add(
+                                PlaybackSubtitleSidecar(
+                                    3,
+                                    SubtitleSidecar("https://srv/Videos/m1/src-1/Subtitles/3/0/Stream.srt?api_key=t0ken", "English", "eng", "subrip"),
+                                    preload = false,
+                                ),
+                            )
+                        }
+                    }
+                    SessionBackend.streamOf(options).copy(
+                        isTranscoding = transcode,
+                        mediaInfo = MediaSourceInfo(
+                            videoUrl = if (transcode) "https://srv/videos/m1/master.m3u8" else "https://srv/Videos/m1/stream",
+                            audioTracks = listOf(MediaAudioTrack(1, 1, "ac3", "English", "eng", selected = true, isDefault = true)),
+                            subtitleTracks = listOf(srt, assTrack),
+                            chapters = emptyList(),
+                            mediaSourceId = "src-1",
+                            defaultAudioStreamIndex = 1,
+                            defaultSubtitleStreamIndex = 5,
+                        ),
+                        subtitleSidecars = sidecars,
+                    )
+                }
+                // Direct play MKV has embedded SRTs as tracks 1 and 2; external ASS lands as track 3.
+                engine.fileTracks = listOf(
+                    track(1, TrackKind.AUDIO, "eng", "English", selected = true),
+                    track(1, TrackKind.SUBTITLE, "eng", "English", codec = "subrip"),
+                    track(2, TrackKind.SUBTITLE, "jpn", "Japanese", codec = "subrip"),
+                )
+                play(movie(backend = BackendKind.JELLYFIN))
+                open(600.0)
+                idle()
+                assertEquals(TrackKind.SUBTITLE to 3L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+
+                // Switch to 1080p HLS transcode: -map -0:s strips embedded tracks, so the external ASS lands as track 1.
+                engine.fileTracks = listOf(track(1, TrackKind.AUDIO, "eng", "English", selected = true))
+                val selectionsBefore = engine.selections.size
+                val addedBefore = engine.addedSubtitles.size
+                session.selectQuality(TranscodeQualityPreset.P1080_20MBPS)
+                runCurrent()
+                assertEquals(addedBefore, engine.addedSubtitles.size, "sidecar waits for the new HLS file to load")
+                assertEquals(
+                    emptyList(),
+                    engine.selections.drop(selectionsBefore).filter { it.first == TrackKind.SUBTITLE },
+                    "stale direct-play track 3 is never selected on the new transcode",
+                )
+
+                open(600.0)
+                idle()
+                assertEquals(addedBefore + 1, engine.addedSubtitles.size, "sidecar added once the HLS stream loaded")
+                assertEquals(TrackKind.SUBTITLE to 1L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+                assertEquals(1L, engine.state.tracks.single { it.kind == TrackKind.SUBTITLE && it.selected }.id)
+            } finally {
+                if (SystemFileSystem.exists(subtitleDirectory)) {
+                    SystemFileSystem.list(subtitleDirectory).forEach { SystemFileSystem.delete(it) }
+                    SystemFileSystem.delete(subtitleDirectory)
+                }
+            }
+        }
+    }
+
+    /**
+     * A Jellyfin 1080p transcode whose selected English subtitle (stream 3) the server extracts from the file: its fetch
+     * answers once [extracted] completes.
+     */
+    private fun TestScope.extractionRig(extracted: CompletableDeferred<Unit>) = rig(BackendKind.JELLYFIN).apply {
+        val english = MediaSubtitleTrack(
+            id = 3, index = 3, codec = "subrip", language = "English", languageCode = "eng", title = "English", selected = true,
+            forced = false, key = "/Videos/m1/src-1/Subtitles/3/0/Stream.srt", external = false, usesExternalDelivery = true,
+        )
+        subtitleServer = {
+            extracted.await()
+            respond("1\n00:00:01,000 --> 00:00:05,000\nHello\n")
+        }
+        backend.initialize = { options ->
+            SessionBackend.streamOf(options).copy(
+                isTranscoding = true,
+                mediaInfo = MediaSourceInfo(
+                    videoUrl = "https://srv/videos/m1/master.m3u8",
+                    audioTracks = listOf(MediaAudioTrack(1, 1, "ac3", "English", "eng", selected = true, isDefault = true)),
+                    subtitleTracks = listOf(english),
+                    chapters = emptyList(),
+                    mediaSourceId = "src-1",
+                    defaultAudioStreamIndex = 1,
+                    defaultSubtitleStreamIndex = 3,
+                ),
+                subtitleSidecars = listOf(
+                    PlaybackSubtitleSidecar(
+                        3,
+                        SubtitleSidecar("https://srv/Videos/m1/src-1/Subtitles/3/0/Stream.srt?api_key=t0ken", "English", "eng", "subrip", isDefault = true),
+                        preload = false,
+                    ),
+                ),
+            )
+        }
+        engine.fileTracks = listOf(track(1, TrackKind.AUDIO, "eng", "English", selected = true))
+    }
+
+    private fun SessionRig.removeSubtitleDirectory() {
+        if (!SystemFileSystem.exists(subtitleDirectory)) return
+        SystemFileSystem.list(subtitleDirectory).forEach { SystemFileSystem.delete(it) }
+        SystemFileSystem.delete(subtitleDirectory)
+    }
+
+    @Test
+    fun aSlowlyExtractedJellyfinSubtitleIsStillAddedAndSelectedAfterTheTrackManagerDeadline() = runTest {
+        val extracted = CompletableDeferred<Unit>()
+        with(extractionRig(extracted)) {
+            try {
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                // Extraction takes 60 s (past both the 10 s external timeout and TrackManager's 30 s deadline).
+                elapse(60.seconds)
+                assertEquals(emptyList(), engine.addedSubtitles)
+
+                extracted.complete(Unit)
+                idle()
+                assertEquals(1, engine.addedSubtitles.size)
+                assertEquals(TrackKind.SUBTITLE to 1L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+            } finally {
+                removeSubtitleDirectory()
+            }
+        }
+    }
+
+    @Test
+    fun anExtractedSubtitleTheEngineListsOnlyAfterTheDeadlineIsStillSelected() = runTest {
+        val extracted = CompletableDeferred<Unit>()
+        with(extractionRig(extracted)) {
+            try {
+                engine.listsSubtitlesLater = true
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                elapse(28.seconds)
+                extracted.complete(Unit)
+                idle()
+                val (file, title, language) = engine.addedSubtitles.single()
+
+                elapse(5.seconds)
+                engine.report { s ->
+                    s.copy(tracks = s.tracks + track(1, TrackKind.SUBTITLE, language, title, external = true, codec = "subrip").copy(externalFilename = file))
+                }
+                runCurrent()
+                assertEquals(TrackKind.SUBTITLE to 1L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+            } finally {
+                removeSubtitleDirectory()
+            }
+        }
+    }
+
+    @Test
+    fun aLateExtractedSubtitleDoesNotOverrideTheViewersOffPick() = runTest {
+        val extracted = CompletableDeferred<Unit>()
+        with(extractionRig(extracted)) {
+            try {
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                elapse(35.seconds)
+
+                session.selectSourceTrack(TrackKind.SUBTITLE, null)
+                idle()
+                extracted.complete(Unit)
+                idle()
+                assertEquals(1, engine.addedSubtitles.size)
+                assertEquals(TrackKind.SUBTITLE to null, engine.selections.last { it.first == TrackKind.SUBTITLE })
+            } finally {
+                removeSubtitleDirectory()
+            }
+        }
+    }
+
+    @Test
+    fun aFailedExtractionIsFetchedAgainWhenItsSubtitleIsPickedAgain() = runTest {
+        with(extractionRig(CompletableDeferred(Unit))) {
+            try {
+                var failures = 1
+                subtitleServer = {
+                    if (failures-- > 0) respond("", HttpStatusCode.InternalServerError) else respond("1\n00:00:01,000 --> 00:00:05,000\nHello\n")
+                }
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                idle()
+                assertEquals(emptyList(), engine.addedSubtitles)
+
+                session.selectSourceTrack(TrackKind.SUBTITLE, 3)
+                idle()
+                assertEquals(2, subtitleRequests.size)
+                assertEquals(1, engine.addedSubtitles.size)
+                assertEquals(TrackKind.SUBTITLE to 1L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+            } finally {
+                removeSubtitleDirectory()
+            }
+        }
+    }
+
+    @Test
+    fun aQualitySwitchTheEngineRefusesFetchesTheExtractionItCancelledAgainAndSelectsIt() = runTest {
+        val extracted = CompletableDeferred<Unit>()
+        with(extractionRig(extracted)) {
+            try {
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                idle()
+                session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+                idle()
+                assertEquals(2, engine.loads.size)
+
+                engine.refuse("loadfile failed")
+                idle()
+                assertEquals(1L, session.opened.value?.loadId)
+                extracted.complete(Unit)
+                idle()
+                assertEquals(1, engine.addedSubtitles.size)
+                assertEquals(TrackKind.SUBTITLE to 1L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+            } finally {
+                removeSubtitleDirectory()
+            }
+        }
+    }
+
+    @Test
+    fun aQualitySwitchThatFailsBeforeItsFileOpensStillSelectsTheExtractionOnItsWay() = runTest {
+        val extracted = CompletableDeferred<Unit>()
+        with(extractionRig(extracted)) {
+            try {
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                idle()
+                backend.initialize = { throw MediaServerHttpException(MediaServerHttpErrorType.UNKNOWN, "refused", statusCode = 503) }
+                session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+                idle()
+                assertEquals(1, engine.loads.size)
+
+                extracted.complete(Unit)
+                idle()
+                assertEquals(1, engine.addedSubtitles.size)
+                assertEquals(TrackKind.SUBTITLE to 1L, engine.selections.last { it.first == TrackKind.SUBTITLE })
+            } finally {
+                removeSubtitleDirectory()
             }
         }
     }
@@ -1429,6 +2035,20 @@ class PlaybackSessionTest {
             metered = true
             play(movie()) { it.copy(qualityPreset = TranscodeQualityPreset.ORIGINAL) }
             assertEquals(TranscodeQualityPreset.ORIGINAL, backend.initializations.single().qualityPreset)
+        }
+    }
+
+    @Test
+    fun everyReportCarriesTheStreamsPlaySession() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            backend.initialize = { SessionBackend.streamOf(it).copy(playSessionId = "ps-1") }
+            play(movie(backend = BackendKind.JELLYFIN))
+            open(600.0)
+            elapse(10.seconds)
+            session.close()
+            idle()
+            assertEquals(listOf(ReportKind.STARTED, ReportKind.PROGRESS, ReportKind.STOPPED), backend.reports.map { it.kind }.distinct())
+            assertEquals(setOf<String?>("ps-1"), backend.reports.map { it.playSessionId }.toSet())
         }
     }
 
@@ -1472,6 +2092,25 @@ class PlaybackSessionTest {
             open(1200.0)
             idle()
             assertEquals(TrackKind.AUDIO to 2L, engine.selections.last { it.first == TrackKind.AUDIO }, "the account's German")
+        }
+    }
+
+    @Test
+    fun subtitlesHiddenByTheShortcutAreNotReportedOff() {
+        for (hidden in listOf(true, false)) runTest {
+            with(rig(BackendKind.JELLYFIN)) {
+                engine.fileTracks = EPISODE_1_TRACKS
+                play(movie(backend = BackendKind.JELLYFIN))
+                open(600.0)
+                idle()
+                session.onSubtitlesHidden(true)
+                if (!hidden) session.onSubtitlesHidden(false)
+                session.engine.selectTrack(TrackKind.SUBTITLE, null)
+                idle()
+                session.close()
+                idle()
+                assertEquals(if (hidden) null else -1, backend.reports.last { it.kind == ReportKind.STOPPED }.subtitleStreamIndex, "hidden $hidden")
+            }
         }
     }
 
@@ -1522,6 +2161,28 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun aSpeedChangedBeforeALateSubtitleArrivesStays() = runTest {
+        val extracted = CompletableDeferred<Unit>()
+        with(extractionRig(extracted)) {
+            try {
+                settings.set(AppSettings.playbackSpeedScope, PlayerSettingScope.OFF)
+                play(movie(backend = BackendKind.JELLYFIN)) { it.copy(qualityPreset = TranscodeQualityPreset.P1080_20MBPS) }
+                open(600.0)
+                idle()
+                session.engine.setSpeed(2.0)
+                session.onSpeedChanged(2.0)
+                elapse(60.seconds)
+                extracted.complete(Unit)
+                idle()
+                assertEquals(1, engine.addedSubtitles.size)
+                assertEquals(2.0, engine.state.speed)
+            } finally {
+                removeSubtitleDirectory()
+            }
+        }
+    }
+
+    @Test
     fun aFileOutsideARoomTakesItsSavedSpeed() = runTest {
         with(rig()) {
             val item = movie()
@@ -1538,7 +2199,6 @@ class PlaybackSessionTest {
     fun closingAnOpenThatShowedNoFrameStillEndsItsServerSessionWithoutAScrobble() = runTest {
         with(rig()) {
             play(movie(viewOffsetMs = 120_000))
-            engine.report { it.copy(durationSeconds = 600.0) }
             idle()
             session.close()
             idle()
@@ -1549,10 +2209,25 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `closing a switch that showed no frame keeps the place it was made at`() = runTest {
+        with(rig()) {
+            play(movie(viewOffsetMs = 60_000))
+            open(600.0)
+            at(300.0)
+            session.selectQuality(TranscodeQualityPreset.P720_2MBPS)
+            idle()
+            session.selectVersion(1)
+            idle()
+            session.close()
+            idle()
+            assertEquals(listOf(300_000L, 300_000L, 300_000L), backend.reports.filter { it.state == "stopped" }.map { it.positionMs })
+        }
+    }
+
+    @Test
     fun switchingAwayFromAnOpenThatShowedNoFrameReportsItStoppedBeforeTheNextResolve() = runTest {
         with(rig()) {
             play(movie(viewOffsetMs = 60_000))
-            engine.report { it.copy(durationSeconds = 600.0) }
             idle()
             val gate = CompletableDeferred<Unit>()
             backend.initializationGate = gate
@@ -1676,6 +2351,26 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `a pick of the same video further down the playlist goes on from there`() = runTest {
+        with(rig()) {
+            val items = listOf(movie(), movie(), movie("m2")).mapIndexed { i, item -> item.copy(playQueueItemId = 900 + i) }
+            playbackState.setPlaybackFromPlayQueue(ServerPlayQueue(id = 7, selectedItemId = 900, totalCount = 3, items = items), "playlist-9")
+            play(items.first())
+            open(600.0)
+            idle()
+            assertFalse(session.info.value.hasPreviousEpisode)
+
+            session.playQueueItem(session.info.value.queue[1].key)
+            idle()
+            open(600.0)
+            val info = session.info.value
+            assertEquals(listOf(false, true, false), info.queue.map { it.current })
+            assertEquals("Movie m2", info.nextEpisode?.title)
+            assertTrue(info.hasPreviousEpisode)
+        }
+    }
+
+    @Test
     fun anEpisodeOpenedOnItsOwnKeepsTheSeriesQueueItsLookupBuilt() = runTest {
         with(rig(BackendKind.EMBY)) {
             val series = listOf(episode("e1", 1, BackendKind.EMBY), episode("e2", 2, BackendKind.EMBY), episode("e3", 3, BackendKind.EMBY))
@@ -1716,8 +2411,145 @@ class PlaybackSessionTest {
                 }
             },
             environment = PlexClientEnvironment(specialsOrdering = { SpecialsOrdering.AIR_DATE }),
-            machineIdentifier = "machine-1",
         )
+    }
+
+    @Test
+    fun `the last of two quick audio picks on a Plex transcode plays`() = runTest {
+        for (slow in listOf("302", "303")) withPlexAudioPicks { session, held, picks ->
+            val stored = CompletableDeferred<Unit>()
+            held[slow] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            stored.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(303, session.pickedAudio(), "slow $slow")
+            assertEquals(2, engine.loads.size, "slow $slow")
+            assertEquals(listOf("302", "303"), picks, "the server keeps the last one, slow $slow")
+        }
+    }
+
+    @Test
+    fun `an audio pick stored while the one before it opens plays after it`() = runTest {
+        withPlexAudioPicks { session, held, _ ->
+            val decided = CompletableDeferred<Unit>()
+            val stored = CompletableDeferred<Unit>()
+            held["decision"] = decided
+            held["303"] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            idle()
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            decided.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(302, session.pickedAudio())
+            stored.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(303, session.pickedAudio())
+            assertEquals(3, engine.loads.size)
+        }
+    }
+
+    @Test
+    fun `an audio pick that waits to be stored is stored after a quality switch opened the video again`() = runTest {
+        withPlexAudioPicks { session, held, picks ->
+            val stored = CompletableDeferred<Unit>()
+            held["302"] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            session.selectQuality(TranscodeQualityPreset.P1080_8MBPS)
+            idle()
+            open(600.0)
+            stored.complete(Unit)
+            idle()
+            open(600.0)
+            assertEquals(303, session.pickedAudio())
+            assertEquals(listOf("302", "303"), picks)
+        }
+    }
+
+    @Test
+    fun `an audio pick taken back while it is stored leaves the track before it`() = runTest {
+        withPlexAudioPicks { session, held, picks ->
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            idle()
+            open(600.0)
+            val stored = CompletableDeferred<Unit>()
+            held["303"] = stored
+            session.selectSourceTrack(TrackKind.AUDIO, 303)
+            idle()
+            session.selectSourceTrack(TrackKind.AUDIO, 302)
+            idle()
+            stored.complete(Unit)
+            idle()
+            assertEquals(302, session.pickedAudio())
+            assertEquals(2, engine.loads.size, "it plays already")
+            assertEquals(listOf("302", "303", "302"), picks)
+        }
+    }
+
+    private fun PlaybackSession.pickedAudio() = info.value.sourceAudio.singleOrNull { it.selected }?.id
+
+    /**
+     * A Plex transcode with the audio streams 301 to 303 playing. The server holds what `held` names, the storing of a
+     * stream's pick or the next `decision`; `picks` are the picks stored, in their order.
+     */
+    private suspend fun TestScope.withPlexAudioPicks(
+        test: suspend SessionRig.(session: PlaybackSession, held: MutableMap<String, CompletableDeferred<Unit>>, picks: List<String>) -> Unit,
+    ) {
+        val held = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val picks = mutableListOf<String>()
+        val streams = (301..303).joinToString(",") { """{"streamType":2,"id":$it,"index":${it - 300},"codec":"aac","title":"Track $it","selected":${it == 301}}""" }
+        val plex = testPlexClient({ request ->
+            when {
+                request.url.encodedPath == "/library/metadata/m1" -> jsonResponse(
+                    """{"MediaContainer":{"Metadata":[{"ratingKey":"m1","type":"movie","title":"Movie","Media":[{"id":1,"bitrate":20000,""" +
+                        """"videoResolution":"1080","Part":[{"id":9,"key":"/library/parts/9/file.mkv","Stream":[$streams]}]}]}]}}""",
+                )
+                request.url.encodedPath == "/video/:/transcode/universal/decision" -> {
+                    held["decision"]?.await()
+                    jsonResponse(
+                        """{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001,""" +
+                            """"Metadata":[{"Media":[{"container":"mp4","protocol":"hls","selected":true}]}]}}""",
+                    )
+                }
+                else -> {
+                    val pick = request.url.parameters["audioStreamID"]
+                    held[pick]?.await()
+                    if (pick != null && "/parts/" in request.url.encodedPath) picks += pick
+                    jsonResponse("{}")
+                }
+            }
+        })
+        val servers = object : PlaybackServers {
+            override fun client(serverId: ServerId) = plex
+            override fun isServerVisible(serverId: ServerId) = true
+            override val refusedServerIds = emptySet<ServerId>()
+            override fun isClientOnline(serverId: ServerId) = true
+        }
+        with(rig()) {
+            val session = PlaybackSession(
+                engine, HardwareDecoder.APPLE,
+                PlaybackEnvironment(
+                    servers = servers, serverStatus = serverStatus,
+                    resolver = PlaybackSourceResolver(servers, downloads, cachedMetadata(InMemoryApiCacheStore())),
+                    queue = env.queue, playbackState = playbackState, settings = settings, notifier = env.notifier, offlineQueue = null,
+                    history = env.history, trackers = null, trackerMarks = { null }, videoSessions = videoSessions, reportScope = env.reportScope,
+                    sidecars = env.sidecars, scrubPreviews = false,
+                ),
+                backgroundScope,
+            )
+            val item = movie().copy(serverId = TEST_SERVER_ID)
+            session.start(PlayRequest.Item(ServerId(TEST_SERVER_ID), "m1", item = item, qualityPreset = TranscodeQualityPreset.P720_2MBPS))
+            idle()
+            open(600.0)
+            test(session, held, picks)
+        }
     }
 
     @Test
@@ -1897,6 +2729,19 @@ class PlaybackSessionTest {
             play(movie()) { it.copy(audioStreamId = 42) }
             assertEquals(TranscodeQualityPreset.ORIGINAL, backend.initializations.last().qualityPreset)
             assertNull(backend.initializations.last().selectedAudioStreamId)
+        }
+    }
+
+    @Test
+    fun `an audio pick on a file the server transcodes at Original goes to the transcoder`() = runTest {
+        with(rig(BackendKind.JELLYFIN)) {
+            backend.initialize = { SessionBackend.streamOf(it).copy(isTranscoding = true) }
+            play(movie(backend = BackendKind.JELLYFIN))
+            open(600.0)
+            session.selectSourceTrack(TrackKind.AUDIO, 42)
+            idle()
+            assertEquals(TranscodeQualityPreset.ORIGINAL, backend.initializations.last().qualityPreset)
+            assertEquals(42, backend.initializations.last().selectedAudioStreamId)
         }
     }
 

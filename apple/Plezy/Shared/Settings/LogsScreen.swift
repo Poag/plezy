@@ -59,10 +59,21 @@ private struct LogsContent: View {
                         .listRowBackground(Color.clear)
                     }
                     Section {
+                        #if os(macOS)
+                        // One row of the form, which makes all of its rows at once: the entries come as they are scrolled to.
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(state.entries.enumerated()), id: \.offset) { index, entry in
+                                if index > 0 { Divider().padding(.vertical, 10) }
+                                LogEntryRow(entry: entry)
+                                    .accessibilityIdentifier("settings.logs.entry.\(index)")
+                            }
+                        }
+                        #else
                         ForEach(Array(state.entries.enumerated()), id: \.offset) { index, entry in
                             LogEntryRow(entry: entry)
                                 .accessibilityIdentifier("settings.logs.entry.\(index)")
                         }
+                        #endif
                     }
                 }
             }
@@ -139,8 +150,8 @@ private struct LogEntryRow: View {
     /// Errors red, warnings amber, the rest muted.
     private var levelColor: Color {
         switch entry.level.uppercased() {
-        case "ERROR", "FATAL", "E": Palette.error
-        case "WARNING", "WARN", "W": SettingsColors.warning
+        case "ERROR": Palette.error
+        case "WARN": SettingsColors.warning
         default: Palette.onSurfaceVariant
         }
     }

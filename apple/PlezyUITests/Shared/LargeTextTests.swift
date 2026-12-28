@@ -9,11 +9,6 @@ import XCTest
 final class LargeTextTests: PlezyUITestCase {
     private static let movie = "Maestro Movie"
 
-    private static var server: String {
-        let value = ProcessInfo.processInfo.environment["PLEZY_DEV_SERVER"] ?? ""
-        return value.isEmpty ? "jellyfin=maestro:maestro@http://192.168.0.15:28096" : value
-    }
-
     func testSearchRowsAndTheTracksLineFollowTheTextSize() throws {
         guard UIDevice.current.userInterfaceIdiom == .phone else {
             throw XCTSkip("typing into Search ends the app on the iPad simulator; the phones cover the rows")
@@ -68,7 +63,7 @@ final class LargeTextTests: PlezyUITestCase {
         // The player holds landscape on a phone: the device turned to match, so the shots come out upright.
         turn(to: .landscapeLeft)
         addTeardownBlock { self.turn(to: .portrait) }
-        launchDev(arguments: ["--dev-server", Self.server, "--dev-play", "jellyfin:\(Self.movie)"] + textSize(size))
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-play", "jellyfin:\(Self.movie)"] + textSize(size))
         require("player.video", timeout: 90, "the player opening on \(Self.movie)")
         let playPause = element("player.playPause")
         for _ in 0..<3 where !playPause.isHittable {
@@ -88,13 +83,11 @@ final class LargeTextTests: PlezyUITestCase {
 
     /// The movie's detail: its title's and tracks line's frames, shot as `name`.
     private func detailFrames(size: String?, name: String) -> (window: CGRect, title: CGRect, tracks: CGRect?) {
-        launchDev(arguments: ["--dev-server", Self.server, "--dev-open-item", Self.movie] + textSize(size))
+        launchDev(arguments: ["--dev-server", Self.testServer, "--dev-open-item", Self.movie] + textSize(size))
         let title = require("detail.title", timeout: 60, "\(Self.movie)'s detail")
         let tracks = element("detail.tracks")
         _ = tracks.exists(within: 30)
-        // The artwork comes over the network.
-        Thread.sleep(forTimeInterval: 3)
-        shot("\(name) detail")
+        shot("\(name) detail", settled: true)
         return (screenFrame, title.frame, tracks.exists ? tracks.frame : nil)
     }
 
@@ -103,16 +96,18 @@ final class LargeTextTests: PlezyUITestCase {
     /// simulator's: `hub.viewAll`) scrolls sideways with them, off screen like them, and isn't a heading's.
     func testHomeHeadingsKeepTheirControlsWholeAtLargeText() throws {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the phones' accessibility sizes") }
-        launchDev(arguments: ["--dev-server", Self.server, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
+        launchDev(arguments: ["--dev-server", Self.testServer, "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
         require("home.screen", timeout: 90, "Home")
         let headingViewAlls = app.buttons.matching(NSPredicate(format: "identifier ENDSWITH '.viewAll' AND identifier != 'hub.viewAll'"))
         _ = headingViewAlls.firstMatch.exists(within: 10)
         let window = app.windows.firstMatch.frame
+        var checked = 0
         for _ in 0..<3 {
             shot("ax3 home")
             let buttons = app.buttons.allElementsBoundByIndex.map(\.frame).filter { !$0.isEmpty && window.intersects($0) }
             let viewAlls = headingViewAlls.allElementsBoundByIndex.map(\.frame)
             for frame in viewAlls where window.intersects(frame) && frame.maxY < window.maxY - 120 {
+                checked += 1
                 XCTAssertTrue(window.contains(frame), "View all \(frame) whole in the window \(window)")
                 for other in buttons where other != frame && !other.contains(frame) && !frame.contains(other) {
                     XCTAssertFalse(other.intersects(frame.insetBy(dx: 0.5, dy: 0.5)), "View all \(frame) clear of \(other)")
@@ -122,13 +117,14 @@ final class LargeTextTests: PlezyUITestCase {
             // Lets the swipe's momentum settle before the next frames are read: nothing signals its end.
             Thread.sleep(forTimeInterval: 2)
         }
+        XCTAssertGreaterThan(checked, 0, "no heading's View all showed over three screens of Home")
     }
 
     /// The movie's Search result row's height and its detail's tracks line's, at AX3 or the default text size.
     private func heights(largeText: Bool) -> (row: CGFloat, tracks: CGFloat) {
         let size = largeText ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"] : []
         let name = largeText ? "ax3" : "default"
-        launchDev(arguments: ["--dev-open", "search", "--dev-server", Self.server] + size)
+        launchDev(arguments: ["--dev-open", "search", "--dev-server", Self.testServer] + size)
         require("search.screen", timeout: 90, "the Search screen")
         let field = requireSearchField("the search field")
         // XCUITest's own attribute, which its API doesn't name: the field takes the keys only once it has the focus.
@@ -138,8 +134,7 @@ final class LargeTextTests: PlezyUITestCase {
             _ = waitUntil(1, hasFocus)
         }
         field.typeText(Self.movie)
-        let result = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier BEGINSWITH 'search.result.' AND label == %@", Self.movie)).firstMatch
+        let result = searchResult(titled: Self.movie)
         if !result.exists(within: 30) { fail("typing \(Self.movie) lists no \(Self.movie)") }
         _ = waitUntil(5) { result.isHittable }
         shot("\(name) search")
@@ -147,9 +142,7 @@ final class LargeTextTests: PlezyUITestCase {
         result.tap()
         require("detail.title", timeout: 30, "\(Self.movie)'s detail")
         let tracks = require("detail.tracks", timeout: 30, "\(Self.movie)'s tracks line")
-        // The artwork comes over the network.
-        Thread.sleep(forTimeInterval: 3)
-        shot("\(name) detail")
+        shot("\(name) detail", settled: true)
         return (row, tracks.frame.height)
     }
 }

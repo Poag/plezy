@@ -1,6 +1,7 @@
 package com.edde746.plezy.seerr
 
 import com.edde746.plezy.backend.net.MockServer
+import com.edde746.plezy.data.TestClock
 import com.edde746.plezy.log.Redactor
 import com.edde746.plezy.strings.T
 import io.ktor.client.engine.mock.respond
@@ -19,6 +20,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
+import kotlinx.serialization.json.JsonPrimitive
 
 class SeerrAuthServiceTest {
     // ---- Probe ----
@@ -116,15 +118,14 @@ class SeerrAuthServiceTest {
     }
 
     @Test
-    fun anHttpsServerThatIsNoSeerrIsReportedInsteadOfFallingBackToPlainHttp() = runTest {
-        // HTTPS connected: plain HTTP is used only when the user types it.
+    fun anHttpsServerThatIsNoSeerrLeavesPlainHttpToTheUser() = runTest {
         val auth = authService(
             MockServer(this) { request ->
                 if (request.url.protocol.name == "https") json("<html></html>") else json("""{"initialized":true,"mediaServerType":2}""")
             },
         )
         val error = assertFailsWith<SeerrException.Url> { auth.probeFirstReachable("seerr.example.com") }
-        assertEquals(T.seerr.noInstanceAtUrl(url = BASE_URL, status = "200"), error.display)
+        assertEquals(T.addServer.onlyUnencrypted(url = "http://seerr.example.com"), error.display)
     }
 
     @Test
@@ -189,13 +190,11 @@ class SeerrAuthServiceTest {
     }
 
     @Test
-    fun theConnectFlowKeepsTheSessionNamedAndTypedByTheInstanceThatAnswered() = runTest {
+    fun theInstanceThatAnsweredSaysItsNameAndProduct() = runTest {
         val auth = authService(MockServer(this) { json("""{"initialized":true,"applicationTitle":"Requests","mediaServerType":2}""") })
-        val instance = auth.probeFirstReachable("https://seerr.example.com/")
-        val kept = instance.complete(session())
-        assertEquals("Requests", kept.instanceLabel)
-        assertEquals(SeerrProduct.JELLYSEERR, kept.product)
-        assertEquals(session().copy(instanceLabel = "Requests", product = SeerrProduct.JELLYSEERR), kept)
+        val settings = auth.probeFirstReachable("https://seerr.example.com/").settings
+        assertEquals("Requests", settings.instanceLabel)
+        assertEquals(SeerrProduct.JELLYSEERR, settings.product)
     }
 
     // ---- Sign-in ----
@@ -212,14 +211,18 @@ class SeerrAuthServiceTest {
             }
         }
         val session = authService(server).signInWithJellyfin("$BASE_URL/", "alice", "hunter2")
-        assertEquals(jsonObject("""{"username":"alice","password":"hunter2","serverType":2}"""), server.requests.first().bodyJson())
+        // Seerr takes a new user's email from the body and refuses a second one without: the username stands in.
+        assertEquals(
+            jsonObject("""{"username":"alice","password":"hunter2","email":"alice","serverType":2}"""),
+            server.requests.first().bodyJson(),
+        )
         assertEquals(SeerrAuthMethod.JELLYFIN, session.method)
         assertEquals(BASE_URL, session.baseUrl)
         assertEquals("fresh-cookie", session.cookie)
         assertEquals(7, session.userId)
         assertEquals("hunter2", session.secret)
         assertEquals("Alice", session.displayName)
-        assertEquals(FixedClock.now().epochSeconds, session.createdAt)
+        assertEquals(TestClock().now().epochSeconds, session.createdAt)
         assertNull(server.requests.first().cookie, "a login sends no cookie")
 
         val emby = authService(MockServer(this) { if (it.path == "/api/v1/auth/jellyfin") login() else json(user()) })
@@ -333,6 +336,16 @@ class SeerrAuthServiceTest {
         val error = assertFailsWith<SeerrException.Auth> { authService(server).reauth(session(SeerrAuthMethod.QUICK_CONNECT, secret = "")) }
         assertEquals(T.seerr.noStoredCredentials, error.display)
         assertTrue(server.requests.isEmpty())
+    }
+
+    @Test
+    fun aJellyfinAccountWithoutAPasswordSignsInAgain() = runTest {
+        for (method in listOf(SeerrAuthMethod.JELLYFIN, SeerrAuthMethod.EMBY)) {
+            val server = MockServer(this) { if (it.path == "/api/v1/auth/jellyfin") login() else json(user()) }
+            val renewed = authService(server).reauth(session(method, secret = ""))
+            assertEquals("fresh-cookie", renewed.cookie)
+            assertEquals(JsonPrimitive(""), server.requests.first().bodyJson()["password"])
+        }
     }
 
     @Test

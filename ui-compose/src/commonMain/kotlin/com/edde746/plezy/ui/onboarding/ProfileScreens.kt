@@ -93,6 +93,7 @@ import com.edde746.plezy.ui.components.groupShape
 import com.edde746.plezy.ui.components.menuGestures
 import dev.edde746.focus.overlayOpener
 import dev.edde746.focus.FocusInto
+import dev.edde746.focus.FocusMemory
 import dev.edde746.focus.RestoreFocus
 import dev.edde746.focus.focusEntry
 import dev.edde746.focus.focusRing
@@ -100,6 +101,8 @@ import dev.edde746.focus.rememberFocus
 import dev.edde746.focus.rememberFocusMemory
 import com.edde746.plezy.ui.icons.PlezyIcons
 import com.edde746.plezy.ui.probe.layoutProbe
+import com.edde746.plezy.ui.ratings.BackendLogo
+import com.edde746.plezy.ui.ratings.RatingLogos
 import com.edde746.plezy.ui.theme.LocalPlezyDimens
 import com.edde746.plezy.ui.theme.PlezyColors
 
@@ -148,7 +151,7 @@ fun ProfilePickerScreen(store: ProfilePickerStore, modifier: Modifier = Modifier
  * profiles available" when there are none, a loader until they are read. Once a switch is past its PIN the screen is
  * covered by "Switching profile…". Back leaves (a required pick: the app, [ProfilePickerStore.back]). The tiles are one
  * focus group: a move into it lands on the tile that had focus last, else the first, which takes focus as the tiles
- * show.
+ * show; back from a screen they opened (Add profile, Manage), focus returns to the tile or button that opened it.
  *
  * Harness names: `picker`, `picker.header`, `picker.tile.<i>` with `.menu` and `.manage`, `picker.menu.<i>`,
  * `picker.add`, `picker.switching`, `picker.toast`, `picker.confirm…`, `picker.link`.
@@ -158,6 +161,7 @@ fun ProfilePickerScreen(store: ProfilePickerStore, modifier: Modifier = Modifier
 fun ProfilePickerScreen(state: ProfilePickerUiState, intents: ProfilePickerIntents, modifier: Modifier = Modifier) {
     val dimens = LocalPlezyDimens.current
     val first = remember { FocusRequester() }
+    val memory = rememberFocusMemory()
     SystemBackHandler(onBack = intents.back)
     Box(modifier.fillMaxSize().background(PlezyColors.Background).layoutProbe("picker", reportsFocus = false)) {
         Column(Modifier.fillMaxSize()) {
@@ -196,11 +200,12 @@ fun ProfilePickerScreen(state: ProfilePickerUiState, intents: ProfilePickerInten
                                     enabled = !state.switching,
                                     onSelect = { intents.select(tile.id) },
                                     onAction = { intents.act(tile.id, it) },
-                                    modifier = if (index == 0) Modifier.focusRequester(first) else Modifier,
+                                    memory = memory,
+                                    modifier = Modifier.rememberFocus(memory, tileKey(tile.id), first.takeIf { index == 0 }),
                                 )
                             }
                         }
-                        AddTile(intents.addProfile, enabled = !state.switching, modifier = if (state.tiles.isEmpty()) Modifier.focusRequester(first) else Modifier)
+                        AddTile(intents.addProfile, enabled = !state.switching, modifier = Modifier.rememberFocus(memory, ADD_KEY, first.takeIf { state.tiles.isEmpty() }))
                     }
                 }
             }
@@ -221,9 +226,13 @@ fun ProfilePickerScreen(state: ProfilePickerUiState, intents: ProfilePickerInten
         )
     }
     state.link?.let { LinkDialog(it.url, it.hint, "picker.link", onCopied = intents.linkCopied, onDismiss = intents.dismissLink) }
-    // Keyboards and remotes start on the first tile once the tiles are there.
-    FocusInto(first, key = state.tiles.isNotEmpty())
+    // Keyboards and remotes start on the first tile once the tiles are there, and come back to what opened a screen.
+    RestoreFocus(memory, ready = !state.loading || state.tiles.isNotEmpty(), fallback = state.tiles.firstOrNull()?.let { tileKey(it.id) } ?: ADD_KEY)
 }
+
+private fun tileKey(id: String) = "tile.$id"
+
+private const val ADD_KEY = "add"
 
 /** The avatar size of the picker's tiles: larger on TV (10-foot viewing). */
 @Composable
@@ -243,6 +252,7 @@ private fun ProfileTileItem(
     enabled: Boolean,
     onSelect: () -> Unit,
     onAction: (ProfileAction) -> Unit,
+    memory: FocusMemory,
     modifier: Modifier = Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -283,7 +293,7 @@ private fun ProfileTileItem(
                 PlezyButton(
                     T.profiles.manage,
                     { onAction(ProfileAction.MANAGE) },
-                    Modifier.layoutProbe("picker.tile.$index.manage"),
+                    Modifier.rememberFocus(memory, "manage.${tile.id}").layoutProbe("picker.tile.$index.manage"),
                     style = ButtonStyle.TEXT,
                     icon = PlezyIcons.Edit,
                     enabled = enabled,
@@ -383,7 +393,7 @@ private fun ConnectionChipLines(chips: List<ConnectionChip>) {
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         for (chip in chips) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(OnboardingMarks.backend(chip.backend), contentDescription = null, Modifier.size(12.dp), tint = muted)
+                BackendLogo(chip.backend, size = 12.dp, tint = muted)
                 Text(
                     chip.label,
                     Modifier.padding(start = 5.dp),
@@ -620,7 +630,7 @@ private fun ConnectionRow(connection: ProfileConnectionUi, index: Int, count: In
             modifier = Modifier.layoutProbe("profile.connection.$index"),
             shape = groupShape(index, count),
             subtitle = if (connection.plexHomeAccount) T.profiles.plexHomeAccount else connection.subtitle,
-            icon = OnboardingMarks.backend(connection.backend),
+            icon = RatingLogos.backend(connection.backend).tinted,
             trailing = { Icon(PlezyIcons.MoreVert, contentDescription = T.profiles.manage) },
         )
         ItemMenu(expanded = menu, onDismiss = { menu = false }, entries = entries, probe = "profile.connection.menu", title = connection.label)
@@ -652,7 +662,7 @@ fun AddConnectionScreen(title: String, options: List<AddConnectionOption>, onOpe
                         modifier = Modifier.rememberFocus(memory, "option.$index").layoutProbe("addconnection.$index"),
                         shape = groupShape(index, options.size),
                         subtitle = option.subtitle,
-                        icon = option.backend?.let(OnboardingMarks::backend) ?: PlezyIcons.Share,
+                        icon = option.backend?.let { RatingLogos.backend(it).tinted } ?: PlezyIcons.Share,
                         trailing = { Chevron() },
                     )
                 }
@@ -696,7 +706,7 @@ fun BorrowConnectionScreen(store: BorrowStore, onBack: () -> Unit, modifier: Mod
                                 modifier = Modifier.layoutProbe("borrow.$index").then(if (index == 0) Modifier.focusRequester(first) else Modifier),
                                 shape = groupShape(index, state.candidates.size),
                                 subtitle = candidate.from,
-                                icon = OnboardingMarks.backend(candidate.backend),
+                                icon = RatingLogos.backend(candidate.backend).tinted,
                                 enabled = !state.busy,
                                 trailing = if (candidate.locked) ({ Icon(PlezyIcons.Lock, contentDescription = null, Modifier.size(18.dp)) }) else null,
                             )

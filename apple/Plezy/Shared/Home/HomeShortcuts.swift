@@ -121,17 +121,9 @@ struct HomeUserMenu: View {
 
     var body: some View {
         let state = app.userMenu.state
-        let store = app.session.userMenu
         let name = state.active?.name ?? T.shared.profiles.sectionTitle
         Menu {
-            ForEach(state.leadingActions, id: \.self) { action(store, $0) }
-            ForEach(Array(state.profiles.enumerated()), id: \.offset) { index, profile in
-                Button { store.switchTo(id: profile.id) } label: {
-                    Label(profile.name, systemImage: profile.locked ? "lock.fill" : "person.crop.circle")
-                }
-                .accessibilityIdentifier("home.userMenu.\(index)")
-            }
-            ForEach(state.trailingActions, id: \.self) { action(store, $0) }
+            ProfileMenuEntries(state: state, store: app.session.userMenu, probe: "home.userMenu")
         } label: {
             ShortcutChipLabel(title: name, systemImage: "person.crop.circle")
         }
@@ -140,14 +132,6 @@ struct HomeUserMenu: View {
         .disabled(state.switching)
         .accessibilityLabel(name)
         .accessibilityIdentifier("home.userMenu")
-    }
-
-    private func action(_ store: UserMenuStore, _ action: UserMenuAction) -> some View {
-        let (probe, symbol) = ProfileHeader.entry(action)
-        return Button(role: action == .logout ? .destructive : nil) { store.act(action: action) } label: {
-            Label(action.label, systemImage: symbol)
-        }
-        .accessibilityIdentifier("home.userMenu.\(probe)")
     }
 }
 
@@ -237,6 +221,8 @@ private struct ServerTasksPanel: View {
     let onCancel: (String, String) -> Void
 
     @Environment(\.dimens) private var dimens
+    /// The task whose ✕ has focus, by its `uuid`.
+    @FocusState private var focus: String?
 
     var body: some View {
         let unit = dimens.unit
@@ -250,18 +236,21 @@ private struct ServerTasksPanel: View {
             #if os(tvOS)
             ScrollView(.vertical) { content(unit) }
             #else
-            ViewThatFits(in: .vertical) {
-                content(unit)
-                ScrollView(.vertical) { content(unit) }
-            }
-            .frame(maxHeight: 360 * unit)
+            // As tall as the tasks whatever the popover proposes: macOS 26 kept the height it opened with, Loading…'s,
+            // when the content could do with less.
+            ScrollView(.vertical) { content(unit) }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 360 * unit)
+                .fixedSize(horizontal: false, vertical: true)
             #endif
         }
         #if os(tvOS)
         .padding(.top, 48)
         .frame(maxHeight: .infinity, alignment: .top)
-        // Nothing to focus without a task to cancel: the panel holds focus, so the remote's Menu closes it.
+        // Nothing to focus without a task to cancel: the panel holds focus, so the remote's Menu closes it. With tasks
+        // shown as it opens, the first ✕ takes focus.
         .holdsBackFocus(!state.groups.contains { $0.tasks.contains(where: \.cancellable) })
+        .firstFocus($focus, to: state.groups.lazy.flatMap(\.tasks).first(where: \.cancellable)?.uuid)
         #else
         .frame(width: 320 * unit)
         #endif
@@ -308,7 +297,9 @@ private struct ServerTasksPanel: View {
                         }
                         .padding(EdgeInsets(top: 12 * unit, leading: 16 * unit, bottom: 4 * unit, trailing: 16 * unit))
                         ForEach(group.tasks, id: \.uuid) { task in
-                            TaskRow(task: task, cancelling: state.cancelling.contains(task.uuid), unit: unit) { onCancel(group.serverId, task.uuid) }
+                            TaskRow(task: task, cancelling: state.cancelling.contains(task.uuid), unit: unit, focus: $focus) {
+                                onCancel(group.serverId, task.uuid)
+                            }
                         }
                     }
                     Spacer().frame(height: 8 * unit)
@@ -327,6 +318,7 @@ private struct TaskRow: View {
     let task: PlexActivity
     let cancelling: Bool
     let unit: CGFloat
+    let focus: FocusState<String?>.Binding
     let onCancel: () -> Void
     @Environment(\.locale) private var locale
 
@@ -354,7 +346,7 @@ private struct TaskRow: View {
                     Group {
                         if cancelling {
                             // Gray: seen on the plain circle and on Apple TV's white focused one alike.
-                            ProgressView().controlSize(.small).tint(.gray)
+                            ProgressView().controlSize(.small).tint(.gray).accessibilityHidden(true)
                         } else {
                             Image(systemName: "xmark")
                                 .font(.system(size: 12 * unit, weight: .semibold))
@@ -370,6 +362,7 @@ private struct TaskRow: View {
                 .accessibilityLabel(T.shared.common.cancel)
                 .accessibilityValue(cancelling ? T.shared.common.loading : "")
                 .accessibilityIdentifier("home.serverTasks.cancel.\(task.uuid)")
+                .focused(focus, equals: task.uuid)
             }
         }
         .padding(EdgeInsets(top: 8 * unit, leading: 16 * unit, bottom: 4 * unit, trailing: 8 * unit))

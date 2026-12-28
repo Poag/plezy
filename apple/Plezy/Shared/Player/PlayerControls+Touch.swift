@@ -4,8 +4,8 @@ import PlezyKit
 #if os(iOS)
 /// The iOS and iPadOS controls (see `PlayerOverlay`). An iPad's pointer resting on them keeps them up
 /// (`controlRegion`). A swipe up on the bottom bar opens the chapters (else the queue) as a tap on its button does
-/// (`ContentStripSwipe`: past half its 150 pt reach or flung faster than 200 pt/s; a mostly sideways drag, a scrub, is
-/// none of it).
+/// (`ContentStripSwipe`: past half its 150 pt reach or flung faster than 200 pt/s; a mostly sideways drag is none of it,
+/// nor is any that began on the timeline, a scrub).
 struct TouchControls: View {
     let playback: PlayerModel
     let state: PlayerUiState
@@ -33,7 +33,10 @@ struct TouchControls: View {
     /// The top of the bottom bar (the title lines'), global, as it last laid out: how far the scrim's bottom edge
     /// reaches (`PlayerScrim`).
     @State private var titleTop: CGFloat?
+    /// The timeline's capsule in global coordinates, as it last laid out: a drag from it scrubs (`listSwipe`).
+    @State private var timelineFrame = CGRect.zero
     @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.cornerHousing) private var housing
 
     /// An iPhone on its side: the system's menus (options, speed, the tracks) run down from the top bar as far as the
     /// screen goes, over the timeline's capsule, which steps aside while one is open.
@@ -86,6 +89,8 @@ struct TouchControls: View {
                     .accessibilityIdentifier("player.bar.top")
                     .controlRegion(store)
                     .playbackInfoObstacle()
+                    .padding(.leading, housing.topLeading)
+                    .padding(.trailing, housing.topTrailing)
                     Spacer(minLength: 0)
                     if bottomBar {
                         VStack(alignment: .leading, spacing: 10) {
@@ -107,7 +112,10 @@ struct TouchControls: View {
                                         .animation(.easeOut(duration: 0.2), value: menuOverTimeline)
                                 }
                             }
-                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { onTimelineTop($0) }
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                                timelineFrame = $0
+                                onTimelineTop($0.minY)
+                            }
                         }
                         // The text size asked for, past the overlay's hold (`PlayerOverlay`): two lines of text and the
                         // timeline's, the times above it where they don't fit beside it (`TimelineRow`).
@@ -120,6 +128,8 @@ struct TouchControls: View {
                         }
                         .controlRegion(store)
                         .playbackInfoObstacle()
+                        .padding(.leading, housing.bottomLeading)
+                        .padding(.trailing, housing.bottomTrailing)
                         .contentShape(Rectangle())
                         .simultaneousGesture(listSwipe, including: listMenu == nil ? .subviews : .all)
                         // The timeline moves as the video plays: followed while this bar shows it.
@@ -141,18 +151,51 @@ struct TouchControls: View {
     }
 }
 
+/// A sensor housing in a corner of the screen that the safe area gives as a whole edge: iOS 27.1 gives the camera in a
+/// corner of the iPhone Duo's cover, its vertical bar off for the player (`verticalBarDisabled`), as an 82 pt safe area
+/// across the top or bottom edge, whichever the corner is on. The bar along that edge stays where it is without the
+/// housing (`PlayerScreen`) and keeps clear of it at the corner's side instead, by the corner's width; the other bar
+/// doesn't move. Each width is that of a corner (`containerCornerInsets`) reaching as far in as its edge's safe area,
+/// zero elsewhere: the rounded corners of an iPad's screen reach less far than its safe area, an iPhone's none.
+struct CornerHousing: Equatable {
+    var topLeading: CGFloat = 0
+    var topTrailing: CGFloat = 0
+    var bottomLeading: CGFloat = 0
+    var bottomTrailing: CGFloat = 0
+
+    var onBottom: Bool { bottomLeading > 0 || bottomTrailing > 0 }
+
+    init() {}
+
+    init(_ proxy: GeometryProxy) {
+        guard #available(iOS 26.0, *) else { return }
+        let safeArea = proxy.safeAreaInsets
+        let corners = proxy.containerCornerInsets
+        func width(_ corner: CGSize, edge: CGFloat) -> CGFloat { edge > 0 && corner.height >= edge ? corner.width : 0 }
+        topLeading = width(corners.topLeading, edge: safeArea.top)
+        topTrailing = width(corners.topTrailing, edge: safeArea.top)
+        bottomLeading = width(corners.bottomLeading, edge: safeArea.bottom)
+        bottomTrailing = width(corners.bottomTrailing, edge: safeArea.bottom)
+    }
+}
+
+extension EnvironmentValues {
+    /// The player's corner housing (`CornerHousing`), as `PlayerScreen` last measured it.
+    @Entry var cornerHousing = CornerHousing()
+}
+
 private extension TouchControls {
     /// What a swipe up on the bottom bar opens: the chapters, else the queue; nil without either.
     var listMenu: PlayerMenu? {
         !state.chapters.isEmpty ? .chapters : !state.queue.isEmpty ? .queue : nil
     }
 
-    /// The swipe up that opens `listMenu` (`ContentStripSwipe`).
+    /// The swipe up that opens `listMenu` (`ContentStripSwipe`), from beside or above the timeline.
     var listSwipe: some Gesture {
-        DragGesture(minimumDistance: 20)
+        DragGesture(minimumDistance: 20, coordinateSpace: .global)
             .onEnded { drag in
                 let dy = drag.translation.height
-                guard let menu = listMenu, abs(dy) > abs(drag.translation.width) * 1.5 else { return }
+                guard let menu = listMenu, !timelineFrame.contains(drag.startLocation), abs(dy) > abs(drag.translation.width) * 1.5 else { return }
                 // The velocity over the drag's last moment, as SwiftUI predicts the end a quarter second on.
                 let velocity = Float((drag.predictedEndTranslation.height - dy) * 4)
                 let rule = ContentStripSwipe.shared

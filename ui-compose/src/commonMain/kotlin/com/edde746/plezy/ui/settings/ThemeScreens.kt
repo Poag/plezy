@@ -18,7 +18,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.foundation.text.input.InputTransformation
+import androidx.compose.foundation.text.input.delete
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +52,7 @@ import com.edde746.plezy.presentation.settings.SettingsPageId
 import com.edde746.plezy.presentation.settings.ThemePickerEvent
 import com.edde746.plezy.presentation.settings.ThemePickerPage
 import com.edde746.plezy.presentation.settings.ThemeRowUi
+import com.edde746.plezy.presentation.theme.Hsv
 import com.edde746.plezy.presentation.theme.Palette
 import com.edde746.plezy.settings.ThemeMode
 import com.edde746.plezy.strings.T
@@ -66,7 +68,6 @@ import com.edde746.plezy.ui.components.PosterCard
 import com.edde746.plezy.ui.components.RowSwitch
 import com.edde746.plezy.ui.components.SystemBackHandler
 import dev.edde746.focus.FocusMemory
-import dev.edde746.focus.OnTextChange
 import dev.edde746.focus.RestoreFocus
 import dev.edde746.focus.inViewAboveKeyboard
 import dev.edde746.focus.rememberFocus
@@ -172,6 +173,7 @@ internal fun CustomThemeEditorScreen(app: AppSession, route: Route) {
     val systemDark = isSystemInDarkTheme()
     val store = retainedStore(app, route, "settings.customTheme", { app.settings.customThemeEditor(systemDark) }, CustomThemeEditorPage::release) ?: return
     val state by store.state.collectAsState()
+    val memory = rememberFocusMemory()
     val toasts = remember { SettingsToasts() }
     var discard by remember { mutableStateOf(false) }
     val leave: () -> Unit = {
@@ -196,6 +198,7 @@ internal fun CustomThemeEditorScreen(app: AppSession, route: Route) {
                             { store.startFrom(state.startFromOptions[it].id) },
                             shape,
                             "settings.custom.startFrom",
+                            Modifier.rememberFocus(memory, "startFrom"),
                         )
                     },
                 ),
@@ -208,16 +211,16 @@ internal fun CustomThemeEditorScreen(app: AppSession, route: Route) {
                         GroupRow(
                             slot.label,
                             onClick = { store.selectSlot(index) },
-                            modifier = Modifier.layoutProbe("settings.custom.slot.$index"),
+                            modifier = Modifier.rememberFocus(memory, "slot.${slot.id}").layoutProbe("settings.custom.slot.$index"),
                             shape = shape,
                             value = slot.hex,
                             selected = index == state.selectedSlot,
-                            leading = { ColorDot(parseHex(slot.hex), 24) },
+                            leading = { ColorDot(Hsv.ofHex(slot.hex).color(), 24) },
                         )
                     }
                 },
             )
-            item(key = "editor") { SlotEditor(state, store) }
+            item(key = "editor") { SlotEditor(state, store, memory) }
             items(state.warnings.size, key = { "warning.$it" }) { NoteLine(state.warnings[it], SettingsIcons.Warning, Modifier.padding(horizontal = 16.dp)) }
         }
         // The foot's buttons keep to the list's edges (on TV the overscan-safe ones).
@@ -226,12 +229,13 @@ internal fun CustomThemeEditorScreen(app: AppSession, route: Route) {
             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlezyButton(T.common.reset, store::reset, Modifier.layoutProbe("settings.custom.reset"), style = ButtonStyle.TEXT, enabled = state.dirty && !state.saving)
+            PlezyButton(T.common.reset, store::reset, Modifier.rememberFocus(memory, "reset").layoutProbe("settings.custom.reset"), style = ButtonStyle.TEXT, enabled = state.dirty && !state.saving)
             Spacer(Modifier.weight(1f))
-            PlezyButton(T.common.cancel, leave, Modifier.layoutProbe("settings.custom.cancel"), style = ButtonStyle.TEXT, enabled = !state.saving)
-            PlezyButton(T.common.save, store::save, Modifier.layoutProbe("settings.custom.save"), style = ButtonStyle.PRIMARY, enabled = !state.saving)
+            PlezyButton(T.common.cancel, leave, Modifier.rememberFocus(memory, "cancel").layoutProbe("settings.custom.cancel"), style = ButtonStyle.TEXT, enabled = !state.saving)
+            PlezyButton(T.common.save, store::save, Modifier.rememberFocus(memory, "save").layoutProbe("settings.custom.save"), style = ButtonStyle.PRIMARY, enabled = !state.saving)
         }
     }
+    RestoreFocus(memory, ready = true, fallback = "startFrom")
     if (discard) {
         ConfirmDialog(
             T.themeEditor.discardTitle,
@@ -239,6 +243,7 @@ internal fun CustomThemeEditorScreen(app: AppSession, route: Route) {
             T.themeEditor.discard,
             onConfirm = {
                 discard = false
+                store.reset()
                 app.navigator.back()
             },
             onCancel = { discard = false },
@@ -250,13 +255,13 @@ internal fun CustomThemeEditorScreen(app: AppSession, route: Route) {
 
 /** A row opening [choices] in a [ChoiceMenu] at it ([probe]); a pick calls [onPick] with its index. */
 @Composable
-private fun MenuRow(title: String, subtitle: String?, choices: List<MenuChoice>, onPick: (Int) -> Unit, shape: androidx.compose.ui.graphics.Shape, probe: String) {
+private fun MenuRow(title: String, subtitle: String?, choices: List<MenuChoice>, onPick: (Int) -> Unit, shape: androidx.compose.ui.graphics.Shape, probe: String, modifier: Modifier) {
     var open by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth()) {
         GroupRow(
             title,
             onClick = { open = true },
-            modifier = Modifier.layoutProbe(probe),
+            modifier = modifier.layoutProbe(probe),
             shape = shape,
             subtitle = subtitle,
             icon = SettingIcon.PALETTE.vector,
@@ -272,12 +277,11 @@ private fun MenuRow(title: String, subtitle: String?, choices: List<MenuChoice>,
  * this slot in a menu.
  */
 @Composable
-private fun SlotEditor(state: CustomThemeEditorUiState, store: CustomThemeEditorPage) {
+private fun SlotEditor(state: CustomThemeEditorUiState, store: CustomThemeEditorPage, memory: FocusMemory) {
     val keyboard = rememberKeyboardOnSelect()
     val field = remember { TextFieldState(state.hexText) }
     // The store's text replaces the field's when it changes on its own (another slot, a slider, a swatch).
-    LaunchedEffect(state.hexText) { if (field.text.toString() != state.hexText) field.setTextAndPlaceCursorAtEnd(state.hexText) }
-    OnTextChange(field) { if (it != state.hexText) store.editHex(it) }
+    StoreText(field, state.hexText, store::editHex)
     Column(Modifier.fillMaxWidth().padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         OutlinedTextField(
             state = field,
@@ -288,23 +292,38 @@ private fun SlotEditor(state: CustomThemeEditorUiState, store: CustomThemeEditor
             supportingText = { Text(T.themeEditor.hexHint) },
             textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            inputTransformation = HexInput,
             onKeyboardAction = { store.submitHex() },
-            modifier = Modifier.fillMaxWidth().then(keyboard.modifier).remoteLeavesField(field, keyboard).inViewAboveKeyboard().layoutProbe("settings.custom.hex"),
+            modifier = Modifier.fillMaxWidth().rememberFocus(memory, "hex").then(keyboard.modifier).remoteLeavesField(field, keyboard).inViewAboveKeyboard().layoutProbe("settings.custom.hex"),
         )
-        ColorSliders(Hsv(state.hue, state.saturation, state.brightness, state.opacity), onChange = { store.setHsv(it.hue, it.saturation, it.value, it.alpha) }, opacity = true)
+        ColorSliders(Hsv(state.hue, state.saturation, state.brightness, state.opacity), onChange = { store.setHsv(it.hue, it.saturation, it.value, it.alpha) }, opacity = true) { Modifier.rememberFocus(memory, it) }
         if (state.quickSwatches.isNotEmpty()) {
             MenuRow(
                 T.themeEditor.fromOtherThemes,
                 null,
                 state.quickSwatches.map { hex ->
-                    MenuChoice(hex, hex.equals(state.hexText, ignoreCase = true), leading = { ColorDot(parseHex(hex), 20) })
+                    MenuChoice(hex, hex.equals(state.hexText, ignoreCase = true), leading = { ColorDot(Hsv.ofHex(hex).color(), 20) })
                 },
                 { store.pickSwatch(state.quickSwatches[it]) },
                 MaterialTheme.shapes.large,
                 "settings.custom.swatches",
+                Modifier.rememberFocus(memory, "swatches"),
             )
         }
     }
+}
+
+/** What the colour code's field takes: `#` and hex digits, upper case, at most 9, the cursor staying where it types. */
+internal val HexInput = InputTransformation {
+    for (i in length - 1 downTo 0) {
+        val typed = charAt(i)
+        val upper = typed.uppercaseChar()
+        when {
+            upper != '#' && upper !in '0'..'9' && upper !in 'A'..'F' -> delete(i, i + 1)
+            upper != typed -> replace(i, i + 1, upper.toString())
+        }
+    }
+    if (length > 9) delete(9, length)
 }
 
 /**
